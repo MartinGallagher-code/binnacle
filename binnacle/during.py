@@ -59,7 +59,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 PROG = os.path.basename(sys.argv[0]) or "during.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -1074,7 +1074,13 @@ def analyse(samples, meta=None):
     f["net.mbps_mean"] = _mean([_num(s, "net_mbps") for s in samples])
     f["net.if_name"] = _last("net_if")
     f["net.cc"] = _last("net_cc")
-    f["net.numa"] = _last("net_numa")
+    # A run read back from its CSV gives every field as text ("0"), and
+    # NIC_NUMA formats the node as a number.
+    numa = _last("net_numa")
+    try:
+        f["net.numa"] = int(float(numa)) if numa is not None else None
+    except (TypeError, ValueError):
+        f["net.numa"] = None
     rmem_kb = _last("net_rmem_max_kb")
     try:
         f["net.rmem_max_kb"] = float(rmem_kb) if rmem_kb is not None else None

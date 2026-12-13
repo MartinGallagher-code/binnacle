@@ -1369,6 +1369,62 @@ print("ok" if m and float(m.group(1)) < 2.0 else "bad: %s" % (m and m.group(1)))
 }
 
 echo "netmesh"
+
+t_gen_reads_stdin_and_expands_ranges() {
+    # BN-013: `manifest ... | netmesh gen --servers -` was refused
+    # ("server list not found: -"), and node[03-04] was read as one host.
+    cd "$TEST_TMPDIR"
+    printf 'node[01-03]\n# a comment\nweb1 ~vip=10.0.0.9\n' \
+        | nm gen --servers - --mesh m.csv --pps 5 >/dev/null
+    body="$(cat m.csv)"
+    assert_contains "$body" "node02=node02"
+    assert_contains "$body" "node03=node03"
+    assert_contains "$body" "web1=web1"
+    assert_contains "$body" "~vip=10.0.0.9"
+    assert_not_contains "$body" "node[01-03]"
+    nm gen 'n[1-2]=10.0.0.[1-2]' x --mesh p.csv >/dev/null
+    assert_contains "$(cat p.csv)" "n2=10.0.0.2"
+    set +e
+    out="$(nm gen 'n[1-3]=10.0.0.[1-2]' x --mesh q.csv 2>&1)"; rc=$?
+    out2="$(: | nm gen --servers - --mesh r.csv 2>&1)"; rc2=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "gives 3 name(s) and 2 address(es)"
+    [ "$rc2" -ne 0 ] || fail "an empty stdin list was accepted"
+    assert_contains "$out2" "stdin lists no hosts"
+}
+
+t_summarize_writes_a_floor_plan_overlay() {
+    # BN-013: netmesh had no floor-plan export; --overlay writes the
+    # viewer's results format, every test named netmesh_.
+    cd "$TEST_TMPDIR"
+    mkdir -p reports
+    hdr="ts,host,dir,peer,probe,size,target_pps,sent,recv,loss_pct,rtt_min_us,rtt_avg_us,rtt_p50_us,rtt_p99_us,rtt_max_us,jitter_us,path_mtu,mtu_state,agent_cpu_pct,note"
+    {
+        echo "$hdr"
+        echo "100,a,tx,b,udp,64,10,100,99,1.000,200,220,220,400,900,15,9000,confirmed,,"
+        echo "100,a,rx,b,udp,,,99,100,,,,,,,,,,,"
+    } > reports/a.csv
+    {
+        echo "$hdr"
+        echo "100,b,tx,a,udp,64,10,100,100,0.000,1800,1900,1900,8200,9000,600,1500,blackhole,,"
+        echo "100,b,rx,a,udp,,,100,100,,,,,,,,,,,"
+    } > reports/b.csv
+    out="$(nm summarize --no-collect --reports reports --mesh nonexistent.csv \
+             --overlay o.tsv --overlay-run idle)"
+    assert_contains "$out" "overlay written to o.tsv"
+    body="$(cat o.tsv)"
+    assert_contains "$body" "$(printf '!test\tnetmesh_rtt_p50_out\tunit=us')"
+    assert_contains "$body" "$(printf 'netmesh_rtt_p50_out\ta\t220\tpeers=1\trun=idle')"
+    assert_contains "$body" "$(printf 'netmesh_rtt_p50_in\ta\t1900')"
+    assert_contains "$body" "$(printf 'netmesh_loss_out\ta\t1.00')"
+    assert_contains "$body" "$(printf 'netmesh_path_mtu\tb\t1500')"
+    assert_contains "$body" "$(printf 'netmesh_peer_rtt_p50\tb\t1900\tpeer=a\trun=idle')"
+    # Every sample line names a test the file declares.
+    bad="$(awk -F'\t' '/^!test/{d[$2]=1; next} /^#/{next} !($1 in d){print}' o.tsv)"
+    assert_eq "$bad" ""
+}
+
 run_test "cli basics and generated help"       t_cli_basics
 run_test "mesh file round trip"                t_mesh_round_trip
 run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
@@ -1435,4 +1491,6 @@ run_test "phase-shifted agents split cleanly"  t_a_fleet_started_seconds_apart_s
 run_test "start-up loss is not idle loss"      t_start_up_loss_is_not_counted_as_idle_loss
 run_test "the loaded window is only the load"  t_the_loaded_window_is_only_the_load
 run_test "real agents started apart, no loss"  t_real_agents_started_apart_read_no_loss
+run_test "gen reads stdin, expands ranges"   t_gen_reads_stdin_and_expands_ranges
+run_test "summarize writes an overlay"       t_summarize_writes_a_floor_plan_overlay
 finish

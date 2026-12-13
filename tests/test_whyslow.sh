@@ -338,6 +338,14 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+
+t_help_states_the_real_top_default() {
+    # BN-013: --help said (5); the default is 3.
+    out="$(ws --help)"
+    assert_contains "$out" "evidence block (3)"
+    assert_not_contains "$out" "evidence block (5)"
+}
+
 run_test "healthy box says so"                t_healthy_box_says_so
 run_test "swap outranks cpu in the verdict"   t_swap_outranks_cpu_in_verdict
 run_test "oom kill is critical"               t_oom_is_critical
@@ -465,4 +473,5 @@ t_a_disk_whose_counters_reset_is_not_the_busiest() {
 run_test "a reset disk is not the busiest"    t_a_disk_whose_counters_reset_is_not_the_busiest
 run_test "a counter reset is unknown"          t_a_counter_reset_is_unknown_not_negative
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
+run_test "--help states the real --top default" t_help_states_the_real_top_default
 finish

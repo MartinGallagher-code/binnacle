@@ -26,7 +26,7 @@ logtriage -- /var/log/syslog, 2.1M lines, 1,847 templates, 04:00 -> 16:22
       not seen before 14:21:06; 1,204 since
 
   #2  score 6.9   NEW   sev=crit    3x       ▁▁▁▁▁▁▁▁▁▁▁▁█▁▁▁▁▁▁▁
-      kernel: Out of memory: Killed process <NUM> (java) total-vm:<NUM>kB
+      kernel: Out of memory: Killed process <NUM> (java) total-vm:<NUM><UNIT>
       first 14:22:58   last 14:24:10
 
   #3  score 3.1         sev=error   88,204x  ▄▅▄▄▅▄▅▄▄▅▄▅▄▄▅▄▅▄▄▅

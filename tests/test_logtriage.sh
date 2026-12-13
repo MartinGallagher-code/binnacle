@@ -272,6 +272,14 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+
+t_mask_sizes_run_into_kb() {
+    # BN-013: 38204206kB has a lowercase k, which the unit rule missed, so
+    # every OOM kill was a template of its own.
+    out="$(lt --mask 'Killed process 1 total-vm:38204206kB, anon-rss:287kB 4KiB 5MB' | head -1)"
+    assert_contains "$out" "total-vm:<NUM><UNIT>, anon-rss:<NUM><UNIT> <NUM><UNIT> <NUM><UNIT>"
+}
+
 run_test "--csv swallowing the log is caught" t_csv_swallowing_the_log_is_diagnosed
 run_test "uuid masked before hex"             t_mask_order_uuid_before_hex
 run_test "timestamps masked before numbers"   t_mask_timestamps_before_numbers
@@ -330,4 +338,5 @@ run_test "the timestamps still mask"          t_the_timestamps_still_mask
 run_test "an unfilterable record is disclosed" t_records_a_window_cannot_filter_are_disclosed
 run_test "a split outside the log is refused" t_a_split_outside_the_log_is_refused
 run_test "a dash is stdout, not a file" t_a_dash_is_stdout_not_a_file
+run_test "sizes ending kB are masked" t_mask_sizes_run_into_kb
 finish
