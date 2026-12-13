@@ -20,7 +20,7 @@ Options:
   --ssh-cmd CMD      the ssh to use for --ssh                (WHY_SLOW_SSH)
   --interval S       seconds between the two counter snapshots (default 2.0;
                      0 takes a single snapshot and skips every rate rule)
-  --top N            how many processes to name in the evidence block (5)
+  --top N            how many processes to name in the evidence block (3)
   --min-severity L   info | warn | critical -- hide findings below L
   --all              also list the rules that were skipped, and why
   --quiet            the verdict and the findings, nothing else
@@ -53,7 +53,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 PROG = os.path.basename(sys.argv[0]) or "why-slow.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

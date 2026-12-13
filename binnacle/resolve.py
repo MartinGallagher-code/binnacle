@@ -48,7 +48,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 PROG = os.path.basename(sys.argv[0]) or "resolve.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

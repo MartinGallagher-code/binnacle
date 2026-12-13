@@ -469,6 +469,16 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+
+t_a_recorded_numa_node_of_zero_does_not_crash() {
+    # BN-013: a run read back from its CSV gives net_numa as the text "0",
+    # and NIC_NUMA formatted it with %d: a traceback, not a finding.
+    during_samples "$TEST_TMPDIR/s.csv" 30 net_if=eth0 net_numa=0
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --all)"
+    assert_contains "$out" "NUMA node 0"
+    assert_not_contains "$out" "Traceback"
+}
+
 run_test "no ceiling means not the bottleneck" t_a_run_at_no_ceiling_says_the_box_was_not_the_bottleneck
 run_test "a pinned core is not an idle box"    t_a_pinned_core_is_not_an_idle_box
 run_test "a saturated box is cpu bound"        t_a_saturated_box_is_cpu_bound_not_serialised
@@ -739,4 +749,5 @@ run_test "no expectation says why it skipped"  t_without_an_expectation_the_link
 run_test "a reset device leaves it blank"     t_a_device_whose_counters_reset_leaves_the_row_blank
 run_test "a quiet sample is not a shift"      t_going_quiet_for_a_moment_is_not_the_limit_moving
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
+run_test "a numa node of 0 does not crash" t_a_recorded_numa_node_of_zero_does_not_crash
 finish

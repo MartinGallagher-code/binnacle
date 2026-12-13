@@ -10,7 +10,8 @@ netmesh check web01 db01                    # one-shot, cleans up after itself
 netmesh check web01 web02 db01 --for 60
 netmesh selftest                            # prove it works here first
 netmesh gen --servers prod.txt              # a mesh file for repeat runs
-netmesh run --for 300 --grid grids/
+manifest floor.dc 'room[1]' | netmesh gen --servers -   # or from a pipe
+netmesh run --for 300 --grid grids/ --overlay netmesh_overlay.tsv
 netmesh paths --compare web03:db01 web01:db01
 ```
 
@@ -194,6 +195,26 @@ so both tools' grids open in the same spreadsheet and read the same way:
 and is antisymmetric by construction, so a positive band across one row is
 that host's outbound path being slower than its inbound.
 
+### The floor plan
+
+`--overlay FILE` (on `summarize`, `run` and `check`; `NETMESH_OVERLAY`)
+writes the [Datacenter Layout Viewer](https://github.com/MartinGallagher-code/datacenter_visualization)'s
+results format, the one `iperf-orchestrator export-overlay`, `mx export`,
+`tx export` and `reckon --overlay` write, so a mesh's latency paints on the
+floor plan beside their throughput. Every test is named `netmesh_`:
+
+| Overlay | Per | What it shows |
+|---|---|---|
+| `netmesh_rtt_p50_out`, `_in` | host | median round trip to its peers, and from them (us) |
+| `netmesh_rtt_p99_out` | host | worst p99 round trip to a peer (us) |
+| `netmesh_jitter_out` | host | median jitter to its peers (us) |
+| `netmesh_loss_out`, `_in` | host | probes lost to its peers, and from them (%) |
+| `netmesh_path_mtu` | host | smallest path MTU to a peer (bytes) |
+| `netmesh_peer_rtt_p50`, `netmesh_peer_loss` | pair | on the source, with `peer=` the destination |
+
+`--overlay-run LABEL` tags every sample `run=LABEL`, so an idle run and a
+loaded one can share a file.
+
 ## What summarize computes
 
 - **Only the span every agent was running.** `start` and `stop` reach the
@@ -243,10 +264,10 @@ that host's outbound path being slower than its inbound.
 | Verb | What it does |
 |---|---|
 | `check HOST...` | the headline: gen → deploy → probe → summarize → clean |
-| `gen` | write `mesh.csv` for repeatable runs |
+| `gen` | write `mesh.csv` for repeatable runs; `--servers -` reads stdin, and ranges such as `node[01-04]` are expanded |
 | `start` / `stop` | deploy and run agents / stop them, keeping reports |
 | `status` | one line per host: the live ticker, or `NOT-RUNNING` |
-| `summarize` | collect and diagnose; `--grid DIR` for the N×N CSVs |
+| `summarize` | collect and diagnose; `--grid DIR` for the N×N CSVs, `--overlay FILE` for the floor plan |
 | `clean` | stop and remove every trace |
 | `run --for N` | start, hold, summarize, stop |
 | `collect` / `logs` | fetch reports or agent logs without analysing |

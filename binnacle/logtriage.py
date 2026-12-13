@@ -54,7 +54,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 PROG = os.path.basename(sys.argv[0]) or "logtriage.py"
 
 MAX_BUCKETS = 4096
@@ -191,7 +191,7 @@ BASE_MASKS = [
     ("hex", re.compile(r"\b0x[0-9a-fA-F]+\b|\b[0-9a-fA-F]{8,}\b"), "<HEX>"),
     ("quoted", re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"), "<STR>"),
     ("unit", re.compile(
-        r"\b\d+(?:\.\d+)?\s?(?:ns|us|ms|sec|s|min|m|h|[KMGTP]i?B?)\b"),
+        r"\b\d+(?:\.\d+)?\s?(?:ns|us|ms|sec|s|min|m|h|[kKMGTP]i?B?)\b"),
      "<NUM><UNIT>"),
     ("number", re.compile(r"[+-]?\b\d+(?:\.\d+)?\b"), "<NUM>"),
 ]

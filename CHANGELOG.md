@@ -4,6 +4,41 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-13
+
+shared_tools BN-013: the five quirks the fleet-tools book (books IO-015)
+found while describing binnacle 0.12.1.
+
+### Added
+
+- **`netmesh --overlay FILE`**, on `summarize`, `run` and `check`
+  (`NETMESH_OVERLAY`): the Datacenter Layout Viewer's results format, as
+  `iperf-orchestrator export-overlay`, `mx export`, `tx export` and
+  `reckon --overlay` write it, so a mesh's latency paints on the floor
+  plan. Per host: `netmesh_rtt_p50_out` and `_in`, `netmesh_rtt_p99_out`,
+  `netmesh_jitter_out`, `netmesh_loss_out` and `_in`, `netmesh_path_mtu`;
+  per pair, `netmesh_peer_rtt_p50` and `netmesh_peer_loss` with `peer=`.
+  `--overlay-run LABEL` tags every sample `run=LABEL`.
+
+### Fixed
+
+- **`netmesh gen --servers -` reads stdin**, so `manifest floor.dc
+  'room[1]' | netmesh gen --servers -` works; it said `server list not
+  found: -`. A line may hold several tokens.
+- **`netmesh gen` and `check` expand ranges** (`node[01-04]`,
+  `node[1,3]`, `rack[a-b]-node[1-2]`), as every other tool here does. A
+  range read as one host name was a host that never answered, and
+  `reachable` writes ranges back compact. A range in `name=address`
+  expands on both sides in step, and refuses unequal counts.
+- **`during` no longer crashes on a recorded NUMA node of 0.** A run read
+  back with `--from-samples` gives `net_numa` as text, and `NIC_NUMA`
+  formatted it as a number: a traceback instead of the finding.
+- **`logtriage` masks sizes written with a lowercase k** (`38204206kB`).
+  The size rule took `KB`, `MB` and `KiB` but not `kB`, so every OOM kill
+  was a template of its own. Template ids of lines holding such sizes
+  change.
+- **`why-slow --help` states `--top`'s real default, 3**; it said 5.
+
 ## [0.12.1] - 2026-11-17
 
 shared_tools BN-012.

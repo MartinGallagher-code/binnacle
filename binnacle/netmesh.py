@@ -53,7 +53,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -670,16 +670,89 @@ def write_mesh(path, hosts, addrs, ports, pingonly, rate, cfg):
 
 
 def read_servers(path):
-    if not os.path.isfile(path):
-        die("server list not found: %s" % path)
+    """Host tokens from a list file, or from stdin when PATH is '-', so
+    `manifest floor.dc 'room[1]' | netmesh gen --servers -` works.  One or
+    more tokens per line; '#' starts a comment."""
+    if path == "-":
+        text = sys.stdin.read()
+        name = "stdin"
+    else:
+        if not os.path.isfile(path):
+            die("server list not found: %s" % path)
+        with io.open(path, encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+        name = path
     out = []
-    with io.open(path, encoding="utf-8-sig", errors="replace") as f:
-        for line in f:
-            line = line.split("#", 1)[0].strip()
-            if line:
-                out.append(line)
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.extend(line.split())
     if not out:
-        die("%s lists no hosts" % path)
+        die("%s lists no hosts" % name)
+    return out
+
+
+# Ranges, as every other tool here takes them: node[01-24],
+# node[1,3,5-8], rack[a-c]-node[01-04] (cartesian).  `reachable` leaves a
+# range compact when every host in it answers, so a list it wrote reaches
+# gen as node[03-04]; read as one host name that is a host that never
+# answers.  canonical copy: binnacle/agree.py expand_range.
+RANGE_RE = re.compile(r"\[([^\]]+)\]")
+
+
+def expand_range(spec):
+    m = RANGE_RE.search(spec)
+    if not m:
+        return [spec]
+    # [::1] is an address, not a range (and parse_token refuses IPv6).
+    if ":" in m.group(1):
+        return [spec]
+    before, body, after = spec[:m.start()], m.group(1), spec[m.end():]
+    items = []
+    for part in body.split(","):
+        part = part.strip()
+        if "-" in part and not part.startswith("-"):
+            a, b = part.split("-", 1)
+            a, b = a.strip(), b.strip()
+            if a.isdigit() and b.isdigit():
+                width = len(a) if a.startswith("0") else 0
+                for v in range(int(a), int(b) + 1):
+                    items.append(str(v).zfill(width) if width else str(v))
+                continue
+            if len(a) == 1 and len(b) == 1 and a.isalpha() and b.isalpha():
+                for c in range(ord(a), ord(b) + 1):
+                    items.append(chr(c))
+                continue
+            die("cannot expand range %r in %r" % (part, spec))
+        else:
+            items.append(part)
+    out = []
+    for it in items:
+        out.extend(expand_range(before + it + after))
+    return out
+
+
+def expand_tokens(tokens):
+    """Every range in a list of host tokens, expanded.  A range in a
+    name=address token must expand to the same count on both sides, and
+    pairs up in order (node[1-2]=10.0.0.[1-2]); a range in only the name
+    gives every host the same address, which is refused."""
+    out = []
+    for tok in tokens:
+        lead = "~" if tok.startswith("~") else ""
+        body = tok[len(lead):]
+        if "=" in body:
+            name, addr = body.split("=", 1)
+            names, addrs = expand_range(name), expand_range(addr)
+            if len(names) == 1 and len(addrs) == 1:
+                out.append(tok)
+            elif len(names) == len(addrs):
+                out.extend("%s%s=%s" % (lead, n, a) for n, a in zip(names, addrs))
+            else:
+                die("range in %r gives %d name(s) and %d address(es)"
+                    % (tok, len(names), len(addrs)))
+        else:
+            out.extend(lead + n for n in expand_range(body))
     return out
 
 
@@ -2024,6 +2097,7 @@ def cmd_gen(args):
         tokens += read_servers(DEFAULT_SERVERS)
     if not tokens:
         die("no hosts given (use: %s gen HOST HOST... or --servers FILE)" % PROG)
+    tokens = expand_tokens(tokens)
     cfg = {"size": args.size, "port": args.port, "pps": "%g" % args.pps,
            "pmtu": "0" if args.no_pmtu else "1",
            "mtu_ceiling": args.mtu_ceiling,
@@ -3576,9 +3650,112 @@ def cmd_summarize(args, mesh=None, fleet=None):
     if args.grid:
         _write_grids(args.grid, pairs, hosts)
         log("[%s] grids written to %s/" % (PROG, args.grid))
+    if getattr(args, "overlay", None):
+        with _WriteGuard(args.overlay):
+            n = write_overlay(args.overlay, measured, hosts,
+                              getattr(args, "overlay_run", None))
+        log("[%s] overlay written to %s: %d sample(s) on %d host(s)"
+            % (PROG, args.overlay, n, len(hosts)))
     if args.json:
         _emit_json(measured, med, jit, sent, recv, black, trim)
     return 1 if uncollected else 0
+
+
+# The floor plan: the Datacenter Layout Viewer's results format, the one
+# `iperf-orchestrator export-overlay`, `mx export`, `tx export` and
+# `reckon --overlay` already write, so a mesh's latency paints beside their
+# throughput with no importer.  One line per sample, `!test` lines first to
+# say what each overlay is; every name starts netmesh_, so one file can hold
+# all of them.  Per host, out (as the source) and in (as the destination);
+# per pair, on the source with peer= the destination.
+
+OVERLAY_TESTS = [
+    ("rtt_p50_out", 'unit=us\thigher=bad\tagg=median\tdecimals=0\t'
+                    'short=RTT\tlabel="Median round trip to its peers"'),
+    ("rtt_p50_in", 'unit=us\thigher=bad\tagg=median\tdecimals=0\t'
+                   'short=RTTin\tlabel="Median round trip from its peers"'),
+    ("rtt_p99_out", 'unit=us\thigher=bad\tagg=max\tdecimals=0\t'
+                    'short=P99\tlabel="Worst p99 round trip to a peer"'),
+    ("jitter_out", 'unit=us\thigher=bad\tagg=median\tdecimals=0\t'
+                   'short=JIT\tlabel="Median jitter to its peers"'),
+    ("loss_out", 'unit=%\thigher=bad\tagg=max\tdecimals=2\t'
+                 'short=LOSS\tlabel="Probes lost to its peers"'),
+    ("loss_in", 'unit=%\thigher=bad\tagg=max\tdecimals=2\t'
+                'short=LOSSin\tlabel="Probes lost from its peers"'),
+    ("path_mtu", 'unit=bytes\thigher=good\tagg=min\tdecimals=0\t'
+                 'short=MTU\tlabel="Smallest path MTU to a peer"'),
+    ("peer_rtt_p50", 'unit=us\thigher=bad\tagg=median\tdecimals=0\t'
+                     'short=RTT\tlabel="Median round trip, one peer"'),
+    ("peer_loss", 'unit=%\thigher=bad\tagg=max\tdecimals=2\t'
+                  'short=LOSS\tlabel="Probes lost, one peer"'),
+]
+
+
+def _overlay_value(v):
+    v = str(v)
+    if re.search(r'[\s,"\']', v):
+        return '"%s"' % v.replace('"', "'")
+    return v
+
+
+def _median(values):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def write_overlay(path, measured, hosts, run_label=None):
+    """Write the overlay file; return how many samples it holds."""
+    lines = ["# netmesh %s -- round trip, jitter, loss and path MTU per host "
+             "and per pair" % VERSION,
+             "# %d hosts, %d measured pairs" % (len(hosts), len(measured))]
+    for name, meta in OVERLAY_TESTS:
+        lines.append("!test\tnetmesh_%s\t%s" % (name, meta))
+    extra = ("\trun=%s" % _overlay_value(run_label)) if run_label else ""
+    count = [0]
+
+    def sample(test, target, value, **meta):
+        if value is None:
+            return
+        bits = "".join("\t%s=%s" % (k, _overlay_value(v))
+                       for k, v in sorted(meta.items()) if v not in (None, ""))
+        lines.append("netmesh_%s\t%s\t%s%s%s" % (test, target, value, bits,
+                                                  extra))
+        count[0] += 1
+
+    def num(v, dec):
+        return None if v is None else "%.*f" % (dec, v)
+
+    for h in hosts:
+        out = [p for p in measured if p.src == h]
+        inn = [p for p in measured if p.dst == h]
+        sample("rtt_p50_out", h, num(_median(_pair_p50(p) for p in out), 0),
+               peers=len(out) or None)
+        sample("rtt_p50_in", h, num(_median(_pair_p50(p) for p in inn), 0),
+               peers=len(inn) or None)
+        p99 = [p.p99.mean for p in out if p.p99.n]
+        sample("rtt_p99_out", h, num(max(p99) if p99 else None, 0))
+        sample("jitter_out", h, num(_median(p.jitter.mean for p in out
+                                            if p.jitter.n), 0))
+        for test, group in (("loss_out", out), ("loss_in", inn)):
+            sent = sum(p.sent for p in group)
+            if sent:
+                sample(test, h, "%.2f" % loss_of(sent,
+                                                 sum(p.recv for p in group)))
+        mtus = [p.path_mtu for p in out if p.path_mtu]
+        sample("path_mtu", h, min(mtus) if mtus else None)
+    for p in sorted(measured, key=lambda q: (q.src, q.dst)):
+        probe = "ping" if p.probe == "ping" else None
+        sample("peer_rtt_p50", p.src, num(_pair_p50(p), 0), peer=p.dst,
+               probe=probe)
+        if p.loss_pct is not None:
+            sample("peer_loss", p.src, "%.2f" % p.loss_pct, peer=p.dst,
+                   probe=probe)
+    with io.open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return count[0]
 
 
 def _write_grids(outdir, pairs, hosts):
@@ -3713,7 +3890,7 @@ def cmd_run(args, mesh=None, fleet=None):
 
 def cmd_check(args):
     """The headline: probe a handful of hosts and clean up after itself."""
-    tokens = list(args.hosts)
+    tokens = expand_tokens(list(args.hosts))
     if len(tokens) < 2 and not args.include_self:
         die("check needs at least two hosts (or one plus --include-self)")
     workdir = tempfile.mkdtemp(prefix="netmesh-")
@@ -4151,6 +4328,12 @@ def _add_summary_flags(p):
                    help="how many rows in each ranked list")
     p.add_argument("--grid", metavar="DIR", help="also write N*N grid CSVs")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--overlay", metavar="FILE",
+                   default=_env("OVERLAY", None) or None,
+                   help="also write the floor-plan viewer's results file "
+                        "(netmesh_ overlays)")
+    p.add_argument("--overlay-run", metavar="LABEL", default=None,
+                   help="tag every overlay sample run=LABEL")
     p.add_argument("--no-collect", action="store_true",
                    help="analyse the reports already on disk")
     p.add_argument("--asym-us", type=float, default=50.0,
@@ -4200,7 +4383,9 @@ def build_parser():
 
     g = sub.add_parser("gen", help="write a mesh file")
     g.add_argument("hosts", nargs="*", metavar="HOST")
-    g.add_argument("--servers", metavar="FILE")
+    g.add_argument("--servers", metavar="FILE",
+                   help="host list, one or more per line ('-' reads stdin); "
+                        "ranges such as node[01-04] are expanded")
     g.add_argument("--mesh", default=_env("MESH", DEFAULT_MESH))
     _add_probe_flags(g)
     g.set_defaults(func=cmd_gen)
