@@ -22,21 +22,24 @@ the arguments are handed straight to the agree beside it.
 ## What you get
 
 ```text
-binnacle 0.6.0 -- the housing, and what is in it
+binnacle 0.14.0 -- the housing, and what is in it
 
-  why-slow   0.6.0  why is this box slow?
-  agree      0.6.0  which hosts in this fleet disagree with the rest?
-  logtriage  0.6.0  which ten lines of this log matter?
-  netmesh    0.6.0  is it the network, and which link is sick?
-  reachable  0.6.0  which entries in this server list are still real?
-  resolve    0.6.0  is it DNS, and which resolver is wrong?
-  during     0.6.0  what limited this run, and can you trust the number?
-  skew       0.6.0  does this box know what time it is?
-  muster     0.6.0  who has which of these, and what is still outstanding?
-  manifest   0.6.0  which servers are those, in the layout?
-  dredge     0.6.0  bring that file back from every host, kept apart
+  why-slow   0.14.0  why is this box slow?
+  agree      0.14.0  which hosts in this fleet disagree with the rest?
+  logtriage  0.14.0  which ten lines of this log matter?
+  netmesh    0.14.0  is it the network, and which link is sick?
+  reachable  0.14.0  which entries in this server list are still real?
+  resolve    0.14.0  is it DNS, and which resolver is wrong?
+  during     0.14.0  what limited this run, and can you trust the number?
+  skew       0.14.0  does this box know what time it is?
+  muster     0.14.0  who has which of these, and what is still outstanding?
+  manifest   0.14.0  which servers are those, in the layout?
+  dredge     0.14.0  bring that file back from every host, kept apart
+  rig        0.14.0  run that command with the settings in this file
+  reckon     0.14.0  what should this run have reached, and where did it fall short?
+  plumb      0.14.0  does what this box reads match what is on its disk?
 
-  11 instruments, all at 0.6.0.
+  14 instruments, all at 0.14.0.
 
   binnacle help        every instrument's --help, in one page
   binnacle help TOOL   just that one
