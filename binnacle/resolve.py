@@ -8,23 +8,33 @@ Usage: resolve.py                        check the configured resolvers
        resolve.py db01 api.internal      several names at once
        resolve.py --server 10.0.0.53     ask one resolver instead
        resolve.py --csv                  one row per finding, for fleet use
-       resolve.py --rules                every rule and its thresholds
+       resolve.py --rules                every rule and what it needs
        resolve.py --explain RULE_ID      why one rule exists
 
 Options:
   -S, --server ADDR[:PORT]  ask this resolver instead of resolv.conf
-                      (repeatable)
-  --type LIST        record types to ask for            (default A,AAAA)
-  --timeout S        per-query timeout, seconds         (default 2.0)
-  --attempts N       tries per query before giving up   (default 1)
-  --no-search        do not measure the search-domain cost
+                     (repeatable; replaces RESOLVE_SERVERS, a comma-
+                     separated list, rather than adding to it)
+  --type LIST        record types to ask for (default A,AAAA)
+                                                            (RESOLVE_TYPES)
+  --timeout S        per-query timeout, seconds (default 2.0)
+                                                          (RESOLVE_TIMEOUT)
+  --attempts N       tries per query before giving up (default 1)
+                                                         (RESOLVE_ATTEMPTS)
+  --no-search        ask for each name as typed: no search list, as the
+                     stub would apply it, and so no search-list cost
   --no-stub          do not time getaddrinfo (the path applications take)
-  --min-severity L   info | warn | critical -- hide findings below L
+  --min-severity L   info | warn | critical -- print no finding below L.
+                     Printing only: the verdict, CSV, JSON and --exit-code
+                     still count every finding     (RESOLVE_MIN_SEVERITY)
   --all              also list the rules that were skipped, and why
-  --quiet            the verdict and the findings, nothing else
+  --quiet            the verdict, the findings and what to do next, without
+                     the resolvers and names; like --min-severity, printing
+                     only
   --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
-  --csv [PATH]       findings as CSV (stdout if PATH is - or left out)
-  --json [PATH]      meta + facts + findings + skipped (stdout likewise)
+  --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
+                     out; written to PATH, the report still prints
+  --json [PATH]      meta + facts + findings + skipped, the same way
   --facts            print the fact dictionary and exit
   --from-facts FILE  run the rules against a saved fact file, resolving
                      nothing -- this is how the rules are tested
@@ -53,6 +63,7 @@ PROG = os.path.basename(sys.argv[0]) or "resolve.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
 SEVERITY_ORDER = {CRITICAL: 3, WARN: 2, INFO: 1}
+SEVERITIES = ("info", "warn", "critical")
 
 RESOLV_CONF = "/etc/resolv.conf"
 HOSTS_FILE = "/etc/hosts"
@@ -161,6 +172,29 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("RESOLVE_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default, cast=float):
+    """A number from RESOLVE_<name>, refused by name when it is not one:
+    argparse never checks a default, so RESOLVE_TIMEOUT=abc was a
+    ValueError traceback -- even for --help, which builds the parser."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("RESOLVE_%s is not a number: %r" % (name, v))
+
+
+def _env_choice(name, default, choices):
+    """One of CHOICES from RESOLVE_<name>, refused naming them otherwise:
+    argparse's choices= is never applied to a default."""
+    v = _env(name, default)
+    if v not in choices:
+        die("RESOLVE_%s is not one of %s: %r"
+            % (name, ", ".join(choices), v))
+    return v
 
 
 def _read(path, default=None):
@@ -657,27 +691,68 @@ def collect_facts(args, names):
     live = [(a, p) for (a, p) in servers
             if f["srv.all"]["%s:%d" % (a, p) if p != 53 else a]["alive"]]
 
+    # `options ndots:0` is a real setting, not an absent one, so only None
+    # falls back to the stub's default of 1.
+    ndots = f["res.ndots"] if f["res.ndots"] is not None else 1
+    search = [] if args.no_search else (f["res.search"] or [])
+    # What the search list cost on the first live resolver, the one the
+    # stub asks first, for the names it puts the search domains in front
+    # of (fewer dots than ndots): each domain tried in vain before the
+    # name that answered, the queries they took, and the time.
+    unqualified = set(n for n in names
+                      if n.count(".") < ndots and not n.endswith("."))
+    walked = bool(unqualified and live and search)
+    wasted, wasted_queries, wasted_ms = 0, 0, 0.0
+
+    def ask(addr, port, key, qname):
+        per_type = {}
+        for tname in args.types:
+            qtype = QTYPES[tname]
+            r = query_udp(addr, port, qname, qtype, args.timeout,
+                          args.attempts)
+            per_type[tname] = {
+                "ok": r.ok, "rtt_ms": r.rtt_ms, "rcode": r.rcode,
+                "answers": _answer_key(r, (tname, "CNAME")) if r.ok else [],
+                "truncated": r.truncated, "error": r.error}
+            if r.ok and r.truncated:
+                t = query_tcp(addr, port, qname, qtype, args.timeout)
+                per_type[tname]["tcp_ok"] = t.ok
+                if not t.ok and key not in f["tcp.blocked"]:
+                    f["tcp.blocked"].append(key)
+        return per_type
+
     for name in names:
-        entry = {"by_server": {}, "answers": {}, "hosts": None}
+        tried = candidates(name, search, ndots)
+        entry = {"by_server": {}, "answers": {}, "hosts": None,
+                 "tried": tried, "as": {}}
         if hosts is not None:
             entry["hosts"] = hosts.get(name.lower())
         for addr, port in live:
             key = "%s:%d" % (addr, port) if port != 53 else addr
-            per_type = {}
-            for tname in args.types:
-                qtype = QTYPES[tname]
-                r = query_udp(addr, port, name, qtype, args.timeout,
-                              args.attempts)
-                per_type[tname] = {
-                    "ok": r.ok, "rtt_ms": r.rtt_ms, "rcode": r.rcode,
-                    "answers": _answer_key(r, (tname, "CNAME")) if r.ok else [],
-                    "truncated": r.truncated, "error": r.error}
-                if r.ok and r.truncated:
-                    t = query_tcp(addr, port, name, qtype, args.timeout)
-                    per_type[tname]["tcp_ok"] = t.ok
-                    if not t.ok and key not in f["tcp.blocked"]:
-                        f["tcp.blocked"].append(key)
-            entry["by_server"][key] = per_type
+            # Each name the stub would try, in its order, until one has an
+            # answer.  Asking only for the name as typed reported a short
+            # name as resolving nowhere while getaddrinfo found it.
+            asked = []
+            hit = None
+            for qname in tried:
+                per_type = ask(addr, port, key, qname)
+                asked.append((qname, per_type))
+                if any(v["answers"] for v in per_type.values()):
+                    hit = qname
+                    break
+            entry["as"][key] = hit
+            entry["by_server"][key] = (asked[-1][1] if hit is not None
+                                       else dict(asked)[name])
+            if walked and name in unqualified and (addr, port) == live[0]:
+                for qname, per_type in asked:
+                    if qname in (hit, name):
+                        continue
+                    wasted += 1
+                    wasted_queries += len(per_type)
+                    # The stub sends the types side by side, so a name
+                    # costs the slowest of its queries, not their sum.
+                    wasted_ms += max([v["rtt_ms"] or 0.0
+                                      for v in per_type.values()] or [0.0])
             # One comparable answer set per server: the union across the
             # types asked for, so a server answering A but not AAAA differs
             # from one answering both.
@@ -715,33 +790,9 @@ def collect_facts(args, names):
     # --- the search list, measured rather than assumed ---------------------
     f["search.count"] = len(f["res.search"]) if f["res.search"] is not None \
         else None
-    f["search.wasted"] = None
-    f["search.wasted_ms"] = None
-    # `or 1` read a real `options ndots:0` as ndots:1 -- and 0 is not an
-    # absent setting, it is the standard fix for exactly the latency this
-    # tool is pointed at: try every name absolute first, never walk the
-    # search list. A box that had already solved the problem was told it
-    # still had it, and the measurement went out and sent the queries to
-    # prove it. None is the only absent value here; it means resolv.conf
-    # could not be read at all.
-    ndots = f["res.ndots"] if f["res.ndots"] is not None else 1
-    unqualified = [n for n in names
-                   if n.count(".") < ndots
-                   and not n.endswith(".")]
-    if unqualified and live and f["res.search"] and not args.no_search:
-        addr, port = live[0]
-        wasted = 0
-        wasted_ms = 0.0
-        for name in unqualified:
-            for suffix in f["res.search"]:
-                r = query_udp(addr, port, "%s.%s" % (name, suffix),
-                              QTYPES["A"], args.timeout, args.attempts)
-                if r.ok and r.rcode == "NOERROR" and r.answers:
-                    break
-                wasted += 1
-                wasted_ms += r.rtt_ms or 0.0
-        f["search.wasted"] = wasted
-        f["search.wasted_ms"] = wasted_ms
+    f["search.wasted"] = wasted if walked else None
+    f["search.wasted_queries"] = wasted_queries if walked else None
+    f["search.wasted_ms"] = wasted_ms if walked else None
 
     # --- what the application actually does --------------------------------
     f["stub.all"] = {}
@@ -772,6 +823,22 @@ def collect_facts(args, names):
         f["budget.worst_s"] = (f["res.timeout"] * f["res.attempts"]
                                * f["res.nameserver_count"])
     return f
+
+
+def candidates(name, search, ndots):
+    """The names the stub tries for NAME, in the order it tries them.
+
+    glibc's rule: a trailing dot means the name exactly as written; a name
+    with at least NDOTS dots is tried as written first and then with each
+    search domain; a shorter one with each search domain first and as
+    written last.  `ndots:0` puts every name in the second group.
+    """
+    if name.endswith(".") or not search:
+        return [name]
+    expanded = ["%s.%s" % (name, domain.rstrip(".")) for domain in search]
+    if name.count(".") >= ndots:
+        return [name] + expanded
+    return expanded + [name]
 
 
 DATA_SUFFIXES = ("csv", "json", "tsv", "txt", "out", "log", "dat", "tmp")
@@ -1078,9 +1145,9 @@ def _ns_slow():
         return None
 
     def say(f):
-        return ("%s answered in %.0fms%s"
-                % (f.get("srv.slowest"), f["srv.slowest_ms"],
-                   " (fastest was %.0fms)" % f["srv.fastest_ms"]
+        return ("%s answered in %s%s"
+                % (f.get("srv.slowest"), _ms(f["srv.slowest_ms"]),
+                   " (fastest was %s)" % _ms(f["srv.fastest_ms"])
                    if f.get("srv.fastest_ms") is not None else ""))
 
     def fix(f):
@@ -1151,10 +1218,12 @@ def _search_cost():
         return None
 
     def say(f):
+        # One name tried in vain is a query for each type asked, sent side
+        # by side; the count is the queries, the threshold the names.
+        n = _g(f, "search.wasted_queries", f["search.wasted"])
         return ("%d wasted quer%s before the real one%s"
-                % (f["search.wasted"], "y" if f["search.wasted"] == 1
-                   else "ies",
-                   ", costing %.0fms" % f["search.wasted_ms"]
+                % (n, "y" if n == 1 else "ies",
+                   ", costing %s" % _ms(f["search.wasted_ms"])
                    if f.get("search.wasted_ms") else ""))
 
     def fix(f):
@@ -1211,9 +1280,9 @@ def _stub_slow():
         return INFO if gap >= 200 else None
 
     def say(f):
-        return ("getaddrinfo took %.0fms where the fastest resolver "
-                "answered in %.0fms"
-                % (f["stub.slowest_ms"], f["srv.fastest_ms"]))
+        return ("getaddrinfo took %s where the fastest resolver "
+                "answered in %s"
+                % (_ms(f["stub.slowest_ms"]), _ms(f["srv.fastest_ms"])))
 
     def fix(f):
         return ("The resolver is not the slow part -- the path to it is "
@@ -1375,6 +1444,29 @@ class Colors(object):
         return self._c("1", s)
 
 
+def _ms(ms):
+    """Milliseconds as a person reads them.  "%.0fms" printed a 0.3ms
+    local resolver as "0ms", which reads as not measured at all."""
+    if ms < 1:
+        return "%.2fms" % ms
+    if ms < 10:
+        return "%.1fms" % ms
+    return "%.0fms" % ms
+
+
+def _finding_line(tag, title, detail, style=None, title_width=26):
+    """`  TAG  title  detail`, with the detail wrapped at its own column.
+    A title as long as its column ran into the detail with one space
+    between them; such a title now has its line to itself."""
+    col = 2 + 8 + 2 + title_width + 1
+    body = _wrap(detail, col)
+    if style:
+        body = style(body)
+    if len(title) >= title_width:
+        return "  %s  %s\n%s%s" % (tag, title, " " * col, body)
+    return "  %s  %-*s %s" % (tag, title_width, title, body)
+
+
 def _wrap(text, indent, width=76):
     words, lines, cur = text.split(), [], ""
     for w in words:
@@ -1413,7 +1505,7 @@ def render_human(facts, findings, skipped, passed, args, C):
     for f in shown:
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
-        out.append("  %s  %-26s %s" % (tag, f.rule.title, f.say))
+        out.append(_finding_line(tag, f.rule.title, f.say))
     if passed and not args.quiet:
         titles = sorted(set(r.title for r in passed))
         names = ", ".join(titles[:5])
@@ -1422,8 +1514,8 @@ def render_human(facts, findings, skipped, passed, args, C):
         out.append("  %s        %s" % (C.dim("ok"), C.dim(_wrap(names, 12))))
     if args.all:
         for r, why in skipped:
-            out.append("  %s   %-26s %s" % (C.dim("skipped"), r.title,
-                                            C.dim(why)))
+            out.append(_finding_line(C.dim("skipped") + " ", r.title, why,
+                                     C.dim))
     out.append("")
 
     if not args.quiet:
@@ -1449,21 +1541,27 @@ def render_human(facts, findings, skipped, passed, args, C):
             out.append("  %s" % C.bold("NAMES"))
             for name in facts.get("probe.names") or []:
                 entry = names_all.get(name) or {}
+                as_ = entry.get("as") or {}
                 for srv, answers in sorted((entry.get("answers") or {}).items()):
-                    out.append("    %-22s %-18s %s"
+                    # The search list found it under a longer name: say
+                    # which, since that is the name the zone must hold.
+                    hit = as_.get(srv)
+                    out.append("    %-22s %-18s %s%s"
                                % (name[:22], srv[:18],
                                   ", ".join(answers) if answers
-                                  else "no answer"))
+                                  else "no answer",
+                                  "  (as %s)" % hit
+                                  if hit and hit != name else ""))
                 if entry.get("hosts"):
                     out.append("    %-22s %-18s %s"
                                % (name[:22], "/etc/hosts",
                                   ", ".join(entry["hosts"])))
                 stub = (facts.get("stub.all") or {}).get(name)
                 if stub:
-                    out.append("    %-22s %-18s %s  (%.0fms)"
+                    out.append("    %-22s %-18s %s  (%s)"
                                % (name[:22], "getaddrinfo",
                                   ", ".join(stub["addrs"]) or stub.get("error")
-                                  or "no answer", stub["ms"]))
+                                  or "no answer", _ms(stub["ms"])))
             out.append("")
 
     out.append("  %s" % C.bold("WHAT TO DO NEXT"))
@@ -1483,11 +1581,12 @@ def render_human(facts, findings, skipped, passed, args, C):
                 "slower than the resolvers are. Look at the box and the "
                 "network next.", 4))
             out.append("")
-            out.append("    %s" % _wrap(
-                "why-slow                               (is it the box?)", 4))
-            out.append("    %s" % _wrap(
-                "netmesh check <this host> <the peer>   (is it the network?)",
-                4))
+            # Laid out by hand and short enough not to wrap: _wrap would
+            # collapse the spaces that line the questions up.
+            out.append("    why-slow                               "
+                       "(is it the box?)")
+            out.append("    netmesh check <this host> <the peer>   "
+                       "(is it the network?)")
     else:
         for f in shown[:4]:
             out.append("    * %s" % _wrap(f.fix, 6))
@@ -1555,17 +1654,21 @@ def build_parser():
                        "This is free software: you are free to change and redistribute it.\n"
                        "There is no warranty, to the extent permitted by law."
                    ) % (PROG, VERSION))
+    # No default here: an append action adds to its default list, so
+    # `-S` added to RESOLVE_SERVERS instead of replacing it.  The
+    # environment is read after parsing, only when no -S was given.
     p.add_argument("-S", "--server", action="append", dest="servers",
-                   metavar="ADDR[:PORT]",
-                   default=(_env("SERVERS").split(",") if _env("SERVERS")
-                            else None))
+                   metavar="ADDR[:PORT]")
     p.add_argument("--type", dest="types", default=_env("TYPES", "A,AAAA"))
-    p.add_argument("--timeout", type=float, default=float(_env("TIMEOUT", 2.0)))
-    p.add_argument("--attempts", type=int, default=int(_env("ATTEMPTS", 1)))
+    p.add_argument("--timeout", type=float,
+                   default=_env_num("TIMEOUT", 2.0))
+    p.add_argument("--attempts", type=int,
+                   default=_env_num("ATTEMPTS", 1, int))
     p.add_argument("--no-search", action="store_true")
     p.add_argument("--no-stub", action="store_true")
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
-                   choices=["info", "warn", "critical"])
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY", "info", SEVERITIES),
+                   choices=SEVERITIES)
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--exit-code", action="store_true")
@@ -1613,6 +1716,10 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+
+    if args.servers is None and _env("SERVERS"):
+        args.servers = [s.strip() for s in _env("SERVERS").split(",")
+                        if s.strip()]
 
     if args.rules:
         return cmd_rules()
@@ -1686,7 +1793,11 @@ def _main(argv=None):
     if args.json is not None:
         with _WriteGuard(args.json or None) as wg:
             render_json(facts, findings, skipped, wg.target)
-    if args.csv is None and args.json is None:
+    # A document on stdout has stdout to itself, so it can be piped; one
+    # written to a file leaves stdout free, and the report goes there as
+    # it would without the flag.  Writing a file used to silence the
+    # report entirely, which the help never said.
+    if args.csv != "" and args.json != "":
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())
         sys.stdout.write(render_human(facts, findings, skipped, passed, args,
