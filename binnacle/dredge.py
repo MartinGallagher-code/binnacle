@@ -25,15 +25,19 @@ Options:
                       spelling, `--suffix=-raw`          (DREDGE_SUFFIX)
   -S, --server TOKEN  servers, repeatable; ranges expand (`web[01-40]`)
       --servers FILE  a server list, one per line -- reachable's output works
-  -d, --dir DIR       where collected files land   (default: dredge-<stamp>)
+  -d, --dir DIR       where collected files land
+                                     (DREDGE_DIR, default: dredge-<stamp>)
       --head N        only the first N lines of each file
       --tail N        only the last N lines of each file
-      --since T       only files modified since T: -30m, 14:20, an ISO stamp
+      --since T       only files modified since T: -30m, 14:20, an ISO stamp.
+                      Worked out by this machine's clock and time zone;
+                      a stamp with Z or an offset is taken as written
   -f, --follow        only what is new since the last pass: each file is
                       resumed from the byte it stopped at
       --daemon        keep going -- a pass, a wait, another pass, until you
                       stop it            (implies --follow, not with --tsv)
-      --every T       how long between passes: 30s, 5m, 2h  (DREDGE_EVERY, 5m)
+      --every T       how long a daemon waits between passes: 30s, 5m, 2h
+                      (implies --daemon)                (DREDGE_EVERY, 5m)
       --passes N      stop after N passes                  (0: until stopped)
       --state FILE    where a --follow run keeps its marks
                                        (DREDGE_STATE, DIR/dredge-state.json)
@@ -43,8 +47,10 @@ Options:
                       --follow, where --append is).  All three are for
                       collected files: a --tsv table is always appended to
       --mark         write a marker line where old meets new
-      --max-bytes N   skip a file larger than this  (default 100M, 0 none)
-      --max-files N   stop after this many files per host   (default 500)
+      --max-bytes N   skip a file larger than N: 300K, 100M, 2G, or bytes
+                                     (DREDGE_MAX_BYTES, 100M; 0: no limit)
+      --max-files N   stop after this many files per host
+                                                   (DREDGE_MAX_FILES, 500)
   -j, --jobs N        hosts contacted at once               (DREDGE_JOBS, 20)
       --timeout S     ssh timeout per host                  (DREDGE_TIMEOUT)
       --user NAME     ssh user                              (DREDGE_USER)
@@ -53,7 +59,10 @@ Options:
                       pass,unchanged  (appended to under --daemon)
       --tsv [PATH]    a table of the variables --cmd printed: date, host,
                       then a column each, one row per host per pass,
-                      appended across runs                 (DREDGE_TSV)
+                      appended across runs
+                      (DREDGE_TSV, for a --cmd run that does not --follow)
+                      Either one on stdout (- or no PATH) has it alone:
+                      the report is not printed
       --parse HOW     the shape they arrive in: kv (name=value, the
                       default), json, row (a header line then a values
                       line), values (bare, named by --columns)
@@ -69,13 +78,16 @@ Options:
                                                (DREDGE_RELAY_PYTHON)
       --keep-relay    leave the spool on the jump box, to look at
       --dry-run       print the remote command and stop
-      --quiet         no progress and no summary, just the findings
+      --quiet         no progress, and no report unless something went
+                      wrong: then the report, less its list of files.
+                      It changes what is printed, never the exit status
 
 Exit status
   0   every host answered, everything asked for came back, and any
       command exited zero
   1   a host failed, a path was missing, a command exited non-zero, a
-      ceiling was hit, a name collided, or nothing was collected
+      ceiling was hit (OVERSIZE, TRUNCATED), a name collided, or nothing
+      was collected
   2   usage error
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/dredge.html
@@ -84,6 +96,7 @@ Full manual: https://binnacle.readthedocs.io/en/latest/tools/dredge.html
 import argparse
 import base64
 import binascii
+import calendar
 import csv
 import io
 import json
@@ -227,6 +240,66 @@ def _env_num(name, default, cast=float):
         return cast(raw)
     except (TypeError, ValueError):
         die("DREDGE_%s is not a number: %r" % (name, raw))
+
+
+SIZE_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?$", re.I)
+SIZE_UNITS = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40}
+
+
+def parse_size(text):
+    """`100M`, `300K`, `1.5G` or a plain number of bytes -> bytes, or None.
+
+    The help has always said the default is `100M`, and that spelling was
+    refused: only a bare integer got through, on the flag and in
+    DREDGE_MAX_BYTES alike.  Powers of 1024, as `fmt_bytes` prints them
+    back, so the OVERSIZE line names the ceiling in the units it was given.
+    """
+    m = SIZE_RE.match((text or "").strip())
+    if not m:
+        return None
+    return int(float(m.group(1)) * SIZE_UNITS[m.group(2).lower()])
+
+
+def _size_arg(text):
+    size = parse_size(text)
+    if size is None:
+        raise argparse.ArgumentTypeError(
+            "%r is not a size (try 300K, 100M, 2G, or a number of bytes)"
+            % text)
+    return size
+
+
+def _env_size(name, default):
+    raw = _env(name)
+    if raw is None:
+        return default
+    size = parse_size(raw)
+    if size is None:
+        die("DREDGE_%s is not a size: %r (try 300K, 100M, 2G, or a number "
+            "of bytes)" % (name, raw))
+    return size
+
+
+def _env_interval(name):
+    """An interval from the environment, refused by name if it is not one."""
+    raw = _env(name)
+    if raw is None:
+        return None
+    secs = _interval(raw)
+    if secs is None or secs <= 0:
+        die("DREDGE_%s is not an interval: %r (try 30s, 5m, 2h, or a plain "
+            "number of seconds)" % (name, raw))
+    return secs
+
+
+def _env_choice(name, default, choices):
+    raw = _env(name)
+    if raw is None:
+        return default
+    if raw not in choices:
+        die("DREDGE_%s is %r, which is not one of %s"
+            % (name, raw, ", ".join(choices)))
+    return raw
 
 
 # canonical copy: binnacle/agree.py progress/progress_done.
@@ -464,10 +537,21 @@ def collect_hosts(args):
 # When
 # ---------------------------------------------------------------------------
 
+# An ISO stamp, to the minute or the second, with or without a zone.
+ISO_WHEN = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?"
+    r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$")
+
+
 # canonical copy: binnacle/logtriage.py parse_when.  Kept to the same three
 # spellings on purpose: `--since -30m` means the same thing in both tools.
 def parse_when(s, ref=None):
-    """'14:20', an ISO stamp, or a relative '-30m' / '-2h'."""
+    """'14:20', an ISO stamp, or a relative '-30m' / '-2h'.
+
+    By this machine's clock and in its time zone: `-30m` is half an hour
+    before now, and `14:20` is today's 14:20 here.  An ISO stamp with `Z`
+    or an offset names its moment outright, whatever the zone here is.
+    """
     if not s:
         return None
     s = s.strip()
@@ -478,15 +562,31 @@ def parse_when(s, ref=None):
     m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
     if m:
         base = datetime.fromtimestamp(ref or time.time())
-        dt = base.replace(hour=int(m.group(1)), minute=int(m.group(2)),
-                          second=int(m.group(3) or 0), microsecond=0)
-        return time.mktime(dt.timetuple())
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
-            return time.mktime(datetime.strptime(s, fmt).timetuple())
+            dt = base.replace(hour=int(m.group(1)), minute=int(m.group(2)),
+                              second=int(m.group(3) or 0), microsecond=0)
+            return time.mktime(dt.timetuple())
         except ValueError:
-            continue
+            # 25:00 is the shape of a time and not one; it used to reach
+            # the clock arithmetic and come back as a traceback.
+            pass
+    m = ISO_WHEN.match(s)
+    if m:
+        try:
+            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                          int(m.group(4) or 0), int(m.group(5) or 0),
+                          int(m.group(6) or 0))
+            zone = m.group(7)
+            if not zone:
+                return time.mktime(dt.timetuple())
+            off = 0
+            if zone not in ("Z", "z"):
+                digits = zone[1:].replace(":", "")
+                off = int(digits[:2]) * 3600 + int(digits[2:4] or 0) * 60
+                off = -off if zone[0] == "-" else off
+            return float(calendar.timegm(dt.timetuple()) - off)
+        except (ValueError, OverflowError):
+            pass
     die("cannot understand time %r (try HH:MM, an ISO stamp, or -30m)" % s)
 
 
@@ -697,19 +797,27 @@ class Marks(object):
             die("cannot write the follow marks to %s: %s" % (self.path, exc))
 
 
+def _interval(s):
+    """Seconds, or None if S is not an interval."""
+    text = (s or "").strip().lower()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([smhd]?)$", text)
+    if not m:
+        return None
+    mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
 def parse_interval(s):
     """'30s', '5m', '2h', '1d', or a bare number of seconds.
 
     Spelled the way `--since -30m` is spelled, because a person who has
     just typed one should not have to look up the other.
     """
-    text = (s or "").strip().lower()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([smhd]?)$", text)
-    if not m:
+    secs = _interval(s)
+    if secs is None:
         die("cannot understand an interval of %r (try 30s, 5m, 2h, or a "
             "plain number of seconds)" % s)
-    mult = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
-    return float(m.group(1)) * mult
+    return secs
 
 
 def fmt_interval(secs):
@@ -1289,8 +1397,9 @@ def _clean_suffix(suffix):
 def default_tag(cmd):
     """A tag for a command nobody named: the command's own first word.
 
-    `--cmd 'ss -s'` lands as `web01~ss`, which is what somebody reading
-    the directory later would have called it anyway.
+    `--cmd 'ss -s'` lands as `ss~web01` -- the tag leads, as it does for
+    every tagged run -- which is what somebody reading the directory
+    later would have called it anyway.
     """
     first = (cmd or "").strip().split()
     return _clean_tag(first[0].rsplit("/", 1)[-1]) if first else "cmd"
@@ -1859,7 +1968,16 @@ def _frame_consumer(args, host):
                 state = None
             elif line.startswith(mark + " EXIT "):
                 raw_st = line[len(mark) + 6:].strip()
-                r.exit_status = int(raw_st) if raw_st.isdigit() else raw_st
+                st = int(raw_st) if raw_st.isdigit() else raw_st
+                if st == 141 and args.cmd and args.head:
+                    # SIGPIPE: --head had its lines and stopped reading,
+                    # and the command died writing the next one.  That is
+                    # this side's decision, as a --max-files stop is, and
+                    # what the command would have exited with was never
+                    # measured -- so it is blank, not a NONZERO that came
+                    # and went with the scheduler.
+                    st = None
+                r.exit_status = st
             elif line == mark + " END":
                 if path is not None:
                     try:
@@ -2023,6 +2141,12 @@ def _render_findings(out, results, args, compact=False):
     # sub-line sits under the list of hosts that had nothing new, and a
     # total that included the busy hosts' untouched files would be read
     # as belonging to the quiet ones.
+    if args.follow:
+        # A host whose local copy went missing had nothing carried this
+        # pass either, but "nothing new" is the one thing not to say
+        # about it: RESYNC below names it, and the next pass brings the
+        # file back whole.
+        empty = [r for r in empty if not r.resynced]
     steady = sum(r.unchanged for r in empty)
     if empty and args.follow:
         names = " ".join(r.host.name for r in empty[:6])
@@ -2200,9 +2324,10 @@ def _render_findings(out, results, args, compact=False):
     skipped = [(r.host, s) for r in results for s in r.skipped]
     if skipped:
         out.append("  OVERSIZE  %d file%s larger than --max-bytes (%s), left "
-                   "where they are:"
+                   "where %s:"
                    % (len(skipped), "" if len(skipped) == 1 else "s",
-                      fmt_bytes(args.max_bytes)))
+                      fmt_bytes(args.max_bytes),
+                      "it is" if len(skipped) == 1 else "they are"))
         for host, (size, path) in skipped[:5]:
             out.append("            %-12s %8s  %s"
                        % (host.name, fmt_bytes(size), path))
@@ -2303,6 +2428,8 @@ def write_csv(results, args, path, append=False):
 # one-liner -- to read it as a time series rather than as forty files.
 
 TSV_META = ("date", "host")
+
+PARSE_CHOICES = ("kv", "json", "row", "values")
 
 # The shapes --parse reads, and what a command has to print to be one.
 PARSE_SHAPES = {
@@ -2584,10 +2711,19 @@ def pass_failed(args, results):
     spends most of its life having nothing to say.  A tail that exits 1
     every time the log is quiet is a tail nothing can be built on.
     """
-    if any(r.outcome != OK or r.collisions or r.truncated
+    # A file left behind for --max-bytes is a file not collected, the same
+    # as one past --max-files: both are a ceiling that was hit, and the
+    # exit status has always promised to say so.  OVERSIZE alone left it
+    # at 0.
+    if any(r.outcome != OK or r.collisions or r.truncated or r.skipped
            or r.exit_status not in (None, 0) for r in results):
         return True
     return not args.follow and not sum(len(r.files) for r in results)
+
+
+def stdout_is_a_document(args):
+    """Whether --csv or --tsv was sent to stdout, which is then theirs."""
+    return args.csv == "-" or args.tsv == "-"
 
 
 def report_pass(args, results, elapsed, compact=False):
@@ -2595,13 +2731,24 @@ def report_pass(args, results, elapsed, compact=False):
 
     Quiet means the same thing in both shapes: a failure is still a
     finding and still gets said, because a daemon that swallows an
-    unreachable host is a daemon you cannot leave running.  So is a
-    host that answered but has no row in the table, or a name the
-    table had no column for: that is the table being wrong, and a
-    quiet run is the one nobody is watching for it.
+    unreachable host is a daemon you cannot leave running.  A failure is
+    whatever makes the exit status 1 -- an OVERSIZE or a TRUNCATED as
+    much as a host that did not answer -- so --quiet never hides the
+    reason for the status it returns.  So is a host that answered but
+    has no row in the table, or a name the table had no column for: that
+    is the table being wrong, and a quiet run is the one nobody is
+    watching for it.  What is said is the report less its list of files,
+    under the heading that names the collection: a finding with no
+    "which run" on it, in a mail from cron, is half a finding.
+
+    With --csv or --tsv on stdout there is no report at all: stdout is
+    that document's, and the rows carry the outcome.
     """
-    if args.quiet and not any(r.outcome != OK or r.parse_error
-                              or r.unknown_vars for r in results):
+    if stdout_is_a_document(args):
+        return
+    if args.quiet and not (pass_failed(args, results)
+                           or any(r.parse_error or r.unknown_vars
+                                  for r in results)):
         return
     sys.stdout.write(render(results, args, elapsed, compact=compact))
     sys.stdout.flush()
@@ -3038,6 +3185,10 @@ def run_relay(args, hosts, relay):
     rr.detail = rr.detail or result.detail
     _relay_sweep(args, relay)
     elapsed = time.monotonic() - t0
+    # With a table on stdout the report stays off it; a relay that could
+    # not deliver the table at all still has to be heard, so that goes
+    # to stderr instead of nowhere.
+    loud = sys.stderr if stdout_is_a_document(args) else sys.stdout
 
     if result.outcome != OK and rr.status is None:
         # What came down the stream is believed over what ssh made of
@@ -3047,16 +3198,17 @@ def run_relay(args, hosts, relay):
         # something that is wrong in the login.
         trouble = rr.trouble or ("the jump box itself did not answer: %s"
                                  % (result.detail or "?"))
-        sys.stdout.write(
+        loud.write(
             "%s -- %s via %s\n        %s (%s)\n"
             % (PROG, args.cmd if args.cmd else args.path, relay.name,
                trouble, result.outcome))
         for line in (result.remote_says or [])[:3]:
-            sys.stdout.write("        %s\n" % line[:120])
-        sys.stdout.flush()
+            loud.write("        %s\n" % line[:120])
+        loud.flush()
         return 1
 
-    if not args.quiet or rr.status not in (0, None):
+    if not stdout_is_a_document(args) and \
+            (not args.quiet or rr.status not in (0, None)):
         sys.stdout.write("%s -- %d host%s via %s, %d file%s (%s) in %.1fs\n"
                          % (PROG, len(hosts), "" if len(hosts) == 1 else "s",
                             relay.name, rr.files,
@@ -3071,9 +3223,9 @@ def run_relay(args, hosts, relay):
             sys.stdout.write("  ! %s\n" % line[:150])
         sys.stdout.flush()
     if rr.status is None:
-        sys.stdout.write("%s: %s\n"
-                         % (PROG, rr.trouble or "the jump box ran but sent "
-                                                "no exit status back"))
+        loud.write("%s: %s\n"
+                   % (PROG, rr.trouble or "the jump box ran but sent "
+                                          "no exit status back"))
         return 1
     return 1 if rr.status else 0
 
@@ -3119,11 +3271,17 @@ def build_parser():
     p.add_argument("--mark", action="store_true")
     p.add_argument("-f", "--follow", action="store_true")
     p.add_argument("--daemon", action="store_true")
-    p.add_argument("--every", metavar="T", default=_env("EVERY"))
+    # --every and --tsv are left unset unless given, and their variables
+    # are kept to one side: either one in a profile used to change runs
+    # that never asked for it.  DREDGE_EVERY turned every one-off
+    # collection into a loop, and DREDGE_TSV refused every PATH run --
+    # a table is made of a command's variables, and a file has none.
+    p.add_argument("--every", metavar="T")
+    p.set_defaults(env_every=_env_interval("EVERY"), env_tsv=_env("TSV"))
     p.add_argument("--passes", type=int, default=0, metavar="N")
     p.add_argument("--state", metavar="FILE", default=_env("STATE"))
-    p.add_argument("--max-bytes", type=int,
-                   default=int(_env_num("MAX_BYTES", DEFAULT_MAX_BYTES, int)))
+    p.add_argument("--max-bytes", type=_size_arg, metavar="N",
+                   default=_env_size("MAX_BYTES", DEFAULT_MAX_BYTES))
     p.add_argument("--max-files", type=int,
                    default=int(_env_num("MAX_FILES", DEFAULT_MAX_FILES, int)))
     p.add_argument("-j", "--jobs", type=int,
@@ -3134,12 +3292,11 @@ def build_parser():
     p.add_argument("--ssh", default=_env("SSH", "ssh"))
     p.add_argument("--csv", nargs="?", const="-", metavar="PATH")
     p.add_argument("--tsv", nargs="?", const="-", metavar="PATH",
-                   default=_env("TSV"),
                    help="append a row per host to a TSV: the time of the "
                         "pass, the host, then the variables its command "
                         "printed")
-    p.add_argument("--parse", metavar="HOW", default=_env("PARSE", "kv"),
-                   choices=("kv", "json", "row", "values"),
+    p.add_argument("--parse", metavar="HOW", choices=PARSE_CHOICES,
+                   default=_env_choice("PARSE", "kv", PARSE_CHOICES),
                    help="the shape the command prints its variables in: "
                         "kv (name=value, the default), json, row (a "
                         "header line then a values line), or values "
@@ -3221,6 +3378,16 @@ def _main(argv=None):
         die("--since selects among files by age, and --cmd has no files to "
             "select from -- it has one command and one answer")
     args.tag = args.tag or (default_tag(args.cmd) if args.cmd else None)
+    # DREDGE_TSV is a table for the runs a table can be made of: a --cmd
+    # that is not a --follow.  Anywhere else it is the profile talking,
+    # not this command, and refusing the run over it -- as it did, every
+    # `dredge PATH` exiting 2 -- punishes a setting for being set.
+    if args.tsv is None and args.env_tsv and args.cmd and not args.follow:
+        args.tsv = args.env_tsv
+    # Two documents on one stdout is neither of them.
+    if args.csv == "-" and args.tsv == "-":
+        die("--csv and --tsv both want standard output, where only one "
+            "document can go: give one of them a path")
     if args.tsv is not None:
         # The table is a row of *variables*, and a file has none: it has
         # bytes. What produces named values is a command, so that is what
@@ -3269,6 +3436,15 @@ def _main(argv=None):
     if len([f for f in (args.append, args.prepend, args.replace) if f]) > 1:
         die("--append, --prepend and --replace are three ways of landing "
             "the same bytes: pick one")
+    # --every is the daemon's timer, so asking for one is asking for the
+    # daemon.  On its own it used to repeat the run without --follow,
+    # fetching every file whole on every pass -- the denial of service
+    # the next rule exists to prevent, reached by the other door.
+    # DREDGE_EVERY is only ever the interval of a --daemon run.
+    if args.every is not None:
+        args.daemon = True
+    elif args.daemon:
+        args.every = args.env_every
     # A daemon that re-fetched every file in full every five minutes would
     # be a denial of service against the fleet it is watching, so the
     # timer brings the incremental collection with it.
@@ -3340,8 +3516,10 @@ def _main(argv=None):
     if args.passes and not (args.daemon or args.every):
         die("--passes counts the passes of a repeating run, so it needs "
             "--daemon or --every")
-    args.every = parse_interval(args.every) if args.every else (
-        DEFAULT_INTERVAL if args.daemon else None)
+    if isinstance(args.every, str):
+        args.every = parse_interval(args.every)
+    elif args.every is None and args.daemon:
+        args.every = DEFAULT_INTERVAL
     if args.every is not None and args.every <= 0:
         die("--every wants a positive interval, got %g seconds: a pass "
             "that starts the moment the last one ended is not a timer, "
@@ -3356,6 +3534,8 @@ def _main(argv=None):
     # never lands on top of yesterday's.
     if not args.dir:
         args.dir = default_dir()
+    # Worked out here, by this machine's clock and time zone, and sent as
+    # one moment: every host is asked about the same instant.
     args.since_epoch = parse_when(args.since) if args.since else None
     # Which pass this is, for the report and the CSV. 0 until a repeating
     # run starts counting.

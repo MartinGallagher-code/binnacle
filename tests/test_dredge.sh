@@ -1949,4 +1949,176 @@ run_test "an unreachable jump box says so"    t_a_jump_box_that_cannot_be_reache
 run_test "a relay cannot resume"              t_a_relay_cannot_resume_what_it_does_not_keep
 run_test "a dry run via a jump box is dry"    t_a_dry_run_through_a_jump_box_contacts_nothing
 run_test "a file comes back through it too"   t_a_file_comes_back_through_a_jump_box_too
+# --- BN-016 -----------------------------------------------------------------
+
+t_dredge_tsv_in_the_environment_leaves_a_file_run_alone() {
+    # A table is made of a command's variables. DREDGE_TSV in a profile
+    # refused every `dredge PATH` with exit 2, for a flag nobody typed.
+    seed
+    cd "$TEST_TMPDIR"
+    DREDGE_TSV=m.tsv dr logs/app.log -S web01 -d out --quiet
+    assert_file_exists "out/web01~logs~app.log"
+    assert_no_file "m.tsv"
+    # A --cmd run is what it is for, and still gets one.
+    DREDGE_TSV=m.tsv dr --cmd 'echo "a=1"' -S web01 -d out2 --quiet
+    assert_contains "$(cat m.tsv)" "web01"
+}
+
+t_every_is_the_daemons_timer() {
+    # --every on its own repeated the whole collection, every file whole
+    # every pass -- the denial of service --daemon's implied --follow is
+    # there to prevent. It is the daemon's timer, and brings the daemon.
+    seed
+    cd "$TEST_TMPDIR"
+    out="$(dr logs/app.log -S web01 -d out --every 1s --passes 2)"
+    assert_contains "$out" "pass 2    0 new"
+    assert_file_exists "out/dredge-state.json"
+    # And DREDGE_EVERY is the daemon's interval, not a reason to loop: a
+    # one-off run with it set is still one pass.
+    set +e
+    out="$(DREDGE_EVERY=1s timeout 8 "$PY" "$DR" --ssh "$FAKE_BIN/ssh" \
+             logs/app.log -S web01 -d once 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 0
+    assert_not_contains "$out" "pass 2"
+}
+
+t_a_file_over_the_ceiling_is_a_ceiling_hit() {
+    # A file left behind for --max-bytes is a file not collected, as one
+    # past --max-files is: exit 1, which the help always promised -- and
+    # --quiet does not hide the reason for the status it returns.
+    install_fake_ssh
+    fake_host web01
+    mkdir -p "$FAKE_ROOT/web01/logs"
+    "$PY" -c "open(__import__('sys').argv[1], 'wb').write(b'x' * 20000)" \
+        "$FAKE_ROOT/web01/logs/big.log"
+    printf 'small\n' > "$FAKE_ROOT/web01/logs/small.log"
+    cd "$TEST_TMPDIR"
+    set +e
+    out="$(dr logs -S web01 -d out --max-bytes 1000 --quiet 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "OVERSIZE"
+    assert_contains "$out" "left where it is"
+    # TRUNCATED was hidden under --quiet the same way.
+    mkdir -p "$FAKE_ROOT/web01/many"
+    for i in 1 2 3 4; do printf '%s\n' "$i" > "$FAKE_ROOT/web01/many/f$i"; done
+    set +e
+    out="$(dr many -S web01 -d out2 --max-files 2 --tail 1 --quiet 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "TRUNCATED"
+}
+
+t_a_resync_host_is_not_also_unchanged() {
+    # In the same pass it was named under RESYNC and as a host that "had
+    # nothing new" -- the one thing not to say about a copy that is gone.
+    seed
+    cd "$TEST_TMPDIR"
+    dr logs/app.log -S web01 -d out --follow --quiet
+    rm "out/web01~logs~app.log"
+    out="$(dr logs/app.log -S web01 -d out --follow)"
+    assert_contains "$out" "RESYNC"
+    assert_not_contains "$out" "UNCHANGED"
+}
+
+t_since_takes_a_zone_and_refuses_an_impossible_time() {
+    # The cutoff is worked out here; a stamp with a zone names its moment
+    # whatever the zone here is, and 25:00 is refused, not a traceback.
+    seed
+    cd "$TEST_TMPDIR"
+    for zone in UTC America/New_York; do
+        out="$(TZ=$zone dr logs -S web01 --since 2026-01-07T00:00:00Z --dry-run)"
+        assert_contains "$out" "@1767744000"
+    done
+    set +e
+    out="$(dr logs -S web01 -d out --since 25:00 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "cannot understand time"
+    assert_not_contains "$out" "Traceback"
+}
+
+t_max_bytes_takes_a_size() {
+    # The help said "default 100M", and 100M was refused.
+    install_fake_ssh
+    fake_host web01
+    mkdir -p "$FAKE_ROOT/web01/logs"
+    "$PY" -c "open(__import__('sys').argv[1], 'wb').write(b'x' * 20000)" \
+        "$FAKE_ROOT/web01/logs/big.log"
+    cd "$TEST_TMPDIR"
+    set +e
+    out="$(dr logs -S web01 -d a --max-bytes 10K 2>&1)"
+    out2="$(DREDGE_MAX_BYTES=10k dr logs -S web01 -d b 2>&1)"
+    set -e
+    assert_contains "$out" "OVERSIZE"
+    assert_contains "$out" "(10.0KB)"
+    assert_contains "$out2" "(10.0KB)"
+    # Something that is not a size is refused by name, --help included.
+    set +e
+    out="$(DREDGE_MAX_BYTES=10X "$PY" "$DR" --help 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "DREDGE_MAX_BYTES"
+}
+
+t_a_table_on_stdout_has_it_alone() {
+    # With --csv on stdout the report was printed into the middle of it.
+    seed
+    cd "$TEST_TMPDIR"
+    out="$(dr logs/app.log -S web01 -d out --csv)"
+    assert_eq "$(printf '%s\n' "$out" | head -1)" \
+        "host,source,local_path,bytes,outcome,exit_status,pass,unchanged,gap_bytes"
+    assert_not_contains "$out" "dredge.py --"
+    # To a file, the report still prints.
+    out="$(dr logs/app.log -S web01 -d out2 --csv c.csv)"
+    assert_contains "$out" "1 file from 1 of 1 host"
+    set +e
+    dr --cmd 'echo a=1' -S web01 -d out3 --csv --tsv >/dev/null 2>&1; rc=$?
+    set -e
+    assert_status $rc 2
+}
+
+t_a_bad_parse_in_the_environment_is_refused_by_name() {
+    # An unknown shape reached the parser table as a KeyError traceback.
+    set +e
+    out="$(DREDGE_PARSE=yaml "$PY" "$DR" --help 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "DREDGE_PARSE"
+    assert_contains "$out" "kv, json, row, values"
+    set +e
+    out="$(DREDGE_EVERY=soon "$PY" "$DR" --help 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "DREDGE_EVERY"
+}
+
+t_a_command_cut_by_head_did_not_fail() {
+    # --head stops reading once it has its lines, and a command still
+    # writing dies of SIGPIPE: exit 141, reported as NONZERO and exit 1
+    # whenever the scheduler let it write before head had gone.  Its own
+    # status was never measured, so it is blank.
+    seed
+    cd "$TEST_TMPDIR"
+    set +e
+    out="$(dr --cmd 'seq 1 200000' -S web01 -d h --head 1 --csv c.csv 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 0
+    assert_not_contains "$out" "NONZERO"
+    assert_eq "$(cat h/seq~web01)" "1"
+    assert_contains "$(cat c.csv)" ",ok,,1,"
+}
+
+run_test "DREDGE_TSV leaves a file run alone" t_dredge_tsv_in_the_environment_leaves_a_file_run_alone
+run_test "--every is the daemon's timer"      t_every_is_the_daemons_timer
+run_test "an oversize file is a ceiling hit"  t_a_file_over_the_ceiling_is_a_ceiling_hit
+run_test "a resync host is not unchanged"     t_a_resync_host_is_not_also_unchanged
+run_test "--since takes a zone, not 25:00"    t_since_takes_a_zone_and_refuses_an_impossible_time
+run_test "--max-bytes takes a size"           t_max_bytes_takes_a_size
+run_test "a table on stdout has it alone"     t_a_table_on_stdout_has_it_alone
+run_test "a bad env choice is named"          t_a_bad_parse_in_the_environment_is_refused_by_name
+run_test "a command cut by --head did not fail" t_a_command_cut_by_head_did_not_fail
 finish
