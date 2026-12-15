@@ -6,28 +6,258 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.14.0] - 2026-12-15
 
-shared_tools BN-016: the rough edges the binnacle book (BN-014) found in
-0.13.0, each fixed, documented or left with its reason. The rules the
-tools now share are in the manual's Conventions page.
+shared_tools BN-016: the 116 rough edges the binnacle book (BN-014) found in
+0.13.0, each fixed, documented or left with its reason. The rules every tool
+now keeps alike are on the manual's Conventions page.
 
 ### Changed
 
-- **Every output file is replaced whole.** `--csv`, `--json`,
-  `--overlay`, `--flows`, `--samples`, `--merge-csv`, `--save-templates`,
-  `agree`'s baselines and `muster`'s pool are written beside the file and
-  renamed over it when complete. A write that fails part way (a full disk,
-  a quota) leaves the previous file as it was; it used to be deleted with
-  the partial one. A rerun keeps the file's mode and owner, and writes
-  through a symlink instead of replacing it.
+- **Every output file is replaced whole.** `--csv`, `--json`, `--overlay`,
+  `--flows`, `--samples`, `--merge-csv`, `--save-templates`, `agree`'s
+  baselines and `muster`'s pool are written beside the file and renamed
+  over it when complete. A write that fails part way (a full disk, a quota)
+  leaves the previous file as it was; it used to be deleted with the
+  partial one. A rerun keeps the file's mode and owner, and writes through
+  a symlink instead of replacing it.
+- **A flag replaces its environment variable; it no longer adds to it.**
+  `agree -S`/`--servers`/`--server` replace `AGREE_SERVERS`, `resolve -S`
+  replaces `RESOLVE_SERVERS` and `skew -S` replaces `SKEW_SERVERS`.
+- **An environment value that should be a number, and is not, is refused by
+  name with exit status 2**, before anything runs and `--help` included,
+  in every tool that read one with a traceback before: `agree`, `reachable`,
+  `muster`, `why-slow`, `plumb`, `resolve`, `skew`, `during` and
+  `logtriage`. So is a value an enumerated variable does not take
+  (`PLUMB_MIN_SEVERITY=bad`, `RECKON_IPERF_MODE`, `DREDGE_PARSE`), naming the
+  ones it does; a bad `MUSTER_LEASE` is refused as not a duration.
+- **CSV or JSON on stdout is all that is on stdout; written to a file, it
+  leaves the report printed.** `netmesh --json` sends its report and
+  progress to stderr, so stdout is valid JSON. `plumb`, `why-slow`,
+  `resolve`, `skew`, `during`, `logtriage` and `reachable` print their
+  report beside `--csv FILE` and `--json FILE` (plumb printed nothing, and
+  `reachable` dropped the list). `dredge --csv -` and `--tsv -` have stdout
+  to themselves. Asking for two documents on stdout at once is refused.
+- `agree --csv -`, `--json -` and `--merge-csv -` write to stdout, never a
+  file called `-`; `agree watch` reads `-b -` as stdin and writes
+  `record -b -` and `check --json -` to stdout.
+- `dredge` exits 1 when a file is left behind for `--max-bytes` (OVERSIZE),
+  as it does for TRUNCATED, and `--quiet` still prints the report for
+  anything that makes the status 1. `--every` now implies `--daemon`.
+- `muster take --item` is all or nothing: if any named item cannot be
+  taken, none is. `muster take` exits 1 when it takes nothing, so
+  `while muster take ...; do ...; done` stops; the empty ticket is still
+  written.
+- `reachable`: an empty host list is a usage error (status 2).
+- `why-slow`'s verdict names the cause, not the loudest symptom: rule
+  precedence decides whatever the severity, so swap thrashing leads the CPU
+  saturation it causes, and INFO findings come last. `--exit-code` still
+  reports the worst severity.
+- `netmesh doctor` prints `remote-dir=` (it checks the `--remote-dir` it was
+  given; `writable=` always checked `/var/tmp`) and `python=` gives the
+  remote interpreter's version, not its path.
+- `logtriage` refuses an output path it would write over a log, and says so
+  with status 2 (see Fixed).
+- `skew` says how long chronyd takes to slew a large offset away (83 ms a
+  second unless `makestep` allows a step) and names ntpd's 1000-second
+  panic threshold past that.
+- `during --settle`: the header's window covers only the samples analysed.
+- `manifest`: counts in messages agree with their nouns ("373 elements").
 
 ### Fixed
 
 - **Ctrl-C on an installed tool prints `interrupted` and exits 130**, as
-  `python3 FILE` always did; it printed a traceback. The console scripts
-  call `main()` directly and never reached the handler. The same reason
-  made `reckon --flows - | head` (and `dredge`, `logtriage`, `manifest`,
-  `muster` and `binnacle` piped into `head`) end in a `BrokenPipeError`
+  `python3 FILE` always did; it printed a traceback, because the console
+  scripts call `main()` directly and never reached the handler. For the same
+  reason `reckon --flows - | head` (and `dredge`, `logtriage`, `manifest`,
+  `muster` and `binnacle` into `head`) ended in a `BrokenPipeError`
   traceback.
+- `agree`:
+  - WHAT TO DO NEXT covers up to three differing groups and names every
+    host of each in the line to paste; it stopped at two groups and three
+    hosts.
+  - When the largest groups tie, no group is the baseline: the report says
+    it is a tie and tells you to fix neither side.
+  - A command that exits 124 by itself is `exit:124`, not agree's
+    `timeout`; under `script` and `--push` a host ssh cannot reach is
+    `unreachable`, not `push-failed`.
+  - `--stderr separate` shows each group's stderr beside it (it behaved
+    like `ignore`); a run with only `--scrub` no longer warns about masked
+    numbers; one of anything is singular.
+  - `agree doctor` compares byte for byte as it says, and leaves out
+    uptime, which split every fleet into one group per host.
+  - `--trim` is accepted, as `--help` says; `--help` names `AGREE_LIMIT`
+    and the `SSH_USER` fallback; `watch check` checks the baseline's hosts
+    even when `AGREE_SERVERS` is set.
+  - Host ranges whose ends share letters before the number expand
+    (`node[a01-a04]`), as in `reachable`, `muster` and `manifest`.
+- `reachable`:
+  - `--require ping|both`: a host that answers ssh but not ping is
+    commented out as `no-ping`, counted, and never called kept;
+    `--require ping` with no ping to run is refused.
+  - The date on a commented-out host says when it went bad, kept across
+    rechecks; a range split by a partial failure is put back together when
+    the rest heals.
+- `muster`: `release --item` without `--as` releases items held by your
+  user on this host (it refused every one); `--help` names
+  `MUSTER_LOCK_TIMEOUT` and `MUSTER_STALE_LOCK`.
+- `why-slow`:
+  - `--boot-window` reaches dmesg: raw, `-T`, syslog and ISO stamps are
+    aged against uptime, and a line whose age cannot be read is kept.
+  - The kernel's thermal-throttling lines, collected and never judged, are
+    judged by a new rule, THERMAL_EVENTS (thirty-one rules).
+  - Run over ssh from stdin it calls itself `why-slow`, not `-`, and its
+    advice names a rerun that works.
+  - The generic verdict keeps CPU, TCP, I/O, OOM, PID, FD and ARP in
+    capitals, and a long title no longer runs into its detail.
+  - `--rules` and `--explain` state when each rule fires.
+- `plumb`:
+  - One flipped bit in a privileged file is no longer put down to
+    hardware: the finding says it fits failing memory only where EDAC
+    errors or an M taint say so, that one bit is also all a targeted write
+    needs, and to keep the evidence. `--explain CACHE_CORRUPT` agrees.
+  - "Whole pages" is measured against the file's own size, so a small
+    privileged file emptied in the cache counts; whole pages of other data
+    say what else they fit rather than one cause with certainty.
+  - The advice names the command as it was run, and under `--all` points at
+    the NOT CHECKED list on the screen.
+- `resolve`:
+  - A short name is asked for the way the system resolver asks it: the
+    search list in glibc's order (trailing dot, `ndots`) on every server,
+    before a name is called unresolved. The report shows which name
+    answered.
+  - The search-list cost is measured for every configured type, counts
+    queries and takes the slowest name; sub-millisecond times print as
+    `0.42ms`, not `0ms`.
+- `skew`:
+  - A fast clock is "ahead" of its sources; the sentence had ahead and
+    behind the wrong way round.
+  - Sources that say they are unsynchronised (stratum 16, leap 3) are left
+    out of the offset, spread and stratum.
+  - Time sources are read as their daemons read them: timesyncd drop-ins
+    under `/etc`, `/run`, `/usr/local/lib` and `/usr/lib` (an empty `NTP=`
+    resets the list), an all-commented `timesyncd.conf` as timesyncd's
+    built-in servers rather than "no sync configured", and chrony's
+    `include`, `confdir` and `sourcedir`.
+  - An unreadable process table (`hidepid`) is "could not tell", not "no
+    time daemon running"; 600 seconds no longer prints as "9m 59s".
+- `netmesh`:
+  - `check --hops N` and `NETMESH_HOPS` take effect.
+  - `--dry-run` prints every ssh and scp command under the host it is for,
+    and says no agent was started instead of "2/2 agents running";
+    `check --dry-run` no longer waits out `--for`.
+  - `doctor` checks the `--remote-dir` it was given; the agent logs what it
+    probes when it starts and stops, so `status` shows more than a pid.
+  - "Slow pairs cross between two groups" can fire: hosts are grouped by
+    the /24 of their mesh address, and the groups are named.
+  - `paths --compare` counts tracepath's repeated first hop once, leaves
+    each route's own destination out, and refuses two pairs that share
+    neither end.
+  - WORST PAIRS ranks by loss, then p99, and says so.
+  - A forward/return loss split that only disagreeing host clocks could
+    produce is withheld for that pair, with a note pointing at `skew`.
+  - WHAT TO DO NEXT names `why-slow` and `netmesh run --baseline`, not tools
+    that are not here.
+- `reckon`:
+  - A link faster than the layout says leads the verdict with the layout
+    and the hosts disagreeing, not with a link below its hardware.
+  - A short rack that already declares its uplinks is told to check them
+    at the switch; the overlay never writes `-0.0`; HOSTS and FLOWS put
+    anything above its hardware first.
+- `during`:
+  - `--settle` applies to `--from-samples`.
+  - The header's window is what the samples span, and "1 sample" is
+    singular; `--all` no longer says per-process sampling was off when it
+    was on and found no one busy.
+  - A run that was a third or more warmup leads its verdict with that.
+- `reckon`, `during`: when `--min-severity` hides every finding, the report
+  says how many it hid, and WHAT TO DO NEXT no longer says there is nothing
+  to chase.
+- `logtriage`:
+  - It no longer writes a CSV, JSON or digest over a log: it refuses an
+    output path that is one of its inputs or reads as a log, and, with no
+    file named, an existing file it did not write, showing the order that
+    reads it instead (`logtriage app.log --csv`).
+  - A Java exception line printed flush left, with no time of its own,
+    stays with the error it belongs to; lines that open with an ISO stamp
+    get their time.
+  - A time with `Z` or an offset is read as written; a log over more than
+    one day prints dates; bucket widths print as `8m32s` or `1h08m`.
+  - Severity comes from the record's level word (`ERROR`, `[warn]`,
+    `level=`) before the words in the message.
+  - Templates print whole, up to `--max-template-len`, and every sparkline
+    shares one time axis.
+  - NEW means never seen before; a template that was there and is now more
+    frequent is RISING, judged by its rate.
+  - Durations written as one word (`1h2m3s`) are masked; the hints count
+    what they name; `--mask` gives the id the report gives; an untimed
+    template has blank `first_seen` and `last_seen` in the CSV; a saved
+    digest used as the baseline is named in the header.
+  - `--split-at 25:00` (and `--since`/`--until`) is refused with a message
+    rather than a traceback, as is `dredge --since 25:00`.
+- `dredge`:
+  - `DREDGE_TSV` in the environment no longer makes every `dredge PATH`
+    exit 2, and `DREDGE_EVERY` no longer turns every run into an endless
+    loop: each applies only where it means something.
+  - `--max-bytes` and `DREDGE_MAX_BYTES` take `300K`, `100M` or `2G`, as
+    the help always said; `--since` takes an ISO stamp with `Z` or an
+    offset.
+  - A RESYNC host is no longer also listed as unchanged, and a command cut
+    off by `--head` is no longer reported as failed.
+- `manifest`:
+  - `rack[a01-a04]` expands, where it stopped with "cannot expand range".
+  - `web[05-08]`, when the layout has no kind called `web`, selects the
+    machines named web05 to web08.
+  - A `.dc` file given first is the layout even when `MANIFEST_LAYOUT` is
+    set; `--layout` and a `.dc` file first together are refused as two
+    layouts.
+  - `--count` gives its reason on stderr beside a `0`, and a `role=tor`
+    selector picks what `--role tor` picks.
+- `rig --init`:
+  - `(default: stdout)` no longer becomes a value, so uncommenting the line
+    no longer writes a file called `stdout`.
+  - A flag whose choices appear only in argparse's list (`reachable
+    --require`) becomes a choice; `--servers FILE|SPEC`, `--ssh CMD` and
+    `--head N` become settings that take a value, not switches.
+- `rig`: `{print $1}` is refused like `{print}`, with the same advice to
+  double the braces.
+- The manual's `binnacle` sample shows the fourteen instruments of today,
+  not eleven at 0.6.0.
+
+### Documented
+
+- **`--min-severity` and `--quiet` shape only what is printed**: the verdict,
+  CSV, JSON and `--exit-code` count every finding (each tool's `--help` and
+  manual, and the Conventions page). `logtriage` is the exception and says
+  so: its `--min-severity` and `--min-count` are filters the CSV and JSON
+  follow, and only `--top` shapes the report alone.
+- **Every tool lists in `--help` the environment variables it reads**, and
+  the CLI reference points there instead of a table of its own, which had
+  fallen behind four tools.
+- `netmesh`: the run window, the forward/return split and `--load-split`
+  read each host's wall clock (RTT never does), and `skew` checks clocks.
+- `reckon`: a rack's uplinks are one pool, so a mixed set is declared by its
+  total; `LOSS_BELOW_CAPACITY` reads paced flows only; `--baseline`
+  compares efficiency only; "nothing to compare" (exit 1) still prints the
+  report, because its findings say why.
+- `during`: the intruder check sees the busiest process in each sample, and
+  no rule reads `tcp_retrans_pct`.
+- `logtriage --since`/`--until` are read by this machine's clock and
+  `--split-at` counts back from the log's last record; `dredge --since` is
+  worked out by this machine's clock and zone; `dredge --quiet` keeps the
+  report, less its list of files, when something went wrong.
+- `why-slow`'s manual no longer claims per-process I/O; `resolve`'s says the
+  search-list cost is measured on the first resolver on purpose; `skew`'s
+  says where sources are read from.
+- `rig`: `--init -- git commit` reads `git commit --help`, which git answers
+  with its man page, and then `-h`.
+- `binnacle`: exit 1 for "no instruments found", and `binnacle watch` exits
+  as `agree watch` does.
+
+### Left
+
+- `reckon --baseline` compares efficiency only. Comparing loss and queueing
+  across runs needs rules and thresholds of its own: a feature, not a fix.
+- `netmesh`: the trim of the run window still reads each host's clock; the
+  forward/return split is protected, the trim is not.
 
 ## [0.13.0] - 2026-12-13
 
