@@ -17,16 +17,19 @@ Usage: binnacle                    the instruments installed here, and their ver
 Options:
       --paths         name the file each instrument was loaded from, in
                       place of the question it answers
-      --quiet         the table alone: no heading, no verdict, no hints
+      --quiet         the table alone: no heading, no verdict, no hints;
+                      the exit status is the same
   -d, --dir DIR       with copy, where the files land (default: here)
       --force         with copy, overwrite a file that is already there
 
 Exit status
   0   every instrument loaded and agreed on a version; or, for copy,
       every named file is now here
-  1   an instrument could not be loaded, or a version disagrees; or, for
-      copy, a file could not be written or would have overwritten one
+  1   an instrument could not be loaded, a version disagrees, or no
+      instruments were found beside this command; or, for copy, a file
+      could not be written or would have overwritten one
   2   usage error -- an unknown verb, or a tool that is not installed
+  watch exits as agree watch does
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/binnacle.html
 """
