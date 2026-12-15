@@ -19,13 +19,14 @@ Examples:
 Options:
   --servers FILE|SPEC server list: a file, a range like node[01-24], or -
                       for stdin                            (AGREE_SERVERS)
-  -S, --server a,b,c  servers inline, repeatable
+  -S, --server a,b,c  servers inline, repeatable.  Either flag replaces
+                      AGREE_SERVERS; it never adds to it
   --jobs N            hosts contacted at once                 (AGREE_JOBS)
   --timeout S         per-host command timeout, seconds; a command past
                       it is stopped on the host too         (AGREE_TIMEOUT)
   --max-output BYTES  per-host output cap; a command past it is stopped
                       on the host and reported, not grouped (AGREE_MAX_OUTPUT)
-  --user NAME         ssh user                                (AGREE_USER)
+  --user NAME         ssh user                (AGREE_USER, else SSH_USER)
   --ssh CMD/--scp CMD transports                     (AGREE_SSH / AGREE_SCP)
   --keep-preamble     keep what a host's login shell prints before the
                       command (a greeting from ~/.bashrc, a setlocale
@@ -45,14 +46,20 @@ Options:
   --limit N           refuse to run wider than N hosts without --yes; both
                       of these want at least 1, because a guard that reads
                       a zero as "not given" is a guard that is not there
+                                                          (AGREE_LIMIT)
   --dry-run           print the ssh command per host and stop
   --yes               proceed past the mutation guard
   --full              print each group's output instead of diffing it
   --show-hosts        list every host in a group, not just the first few
   --max-diff-lines N  truncate a long diff                    (40)
-  --stderr MODE       separate | merge | ignore               (separate)
+  --stderr MODE       separate: compare stdout, and show what a group
+                      wrote on stderr beside it (the default); merge:
+                      compare both as one; ignore: show only a failure's
   --csv PATH / --json PATH / --merge-csv PATH
-  --quiet             groups only, no progress
+                      a PATH of - is stdout, which then carries only that;
+                      to a file, the report still prints
+  --quiet             no progress meter; the report and exit status are
+                      the same
 
 Normalization (outputs almost never match byte for byte):
   --loose             trim + squeeze-ws + mask-times + mask-hosts + numbers
@@ -294,6 +301,23 @@ def _env(name, default=None):
     return v if v not in (None, "") else default
 
 
+def _env_num(name, default, cast=float):
+    """AGREE_<NAME> as a number, or DEFAULT when it is unset.
+
+    These are read while the parser is built, before a single argument is
+    looked at, so a value that is not a number used to end every command
+    -- --help included -- in a traceback.  It is refused by name instead,
+    as netmesh refuses its own."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("AGREE_%s is not a %s: %r"
+            % (name, "whole number" if cast is int else "number", v))
+
+
 def progress(msg):
     if sys.stderr.isatty():
         sys.stderr.write("\r\033[K[%s] %s" % (PROG, msg))
@@ -508,9 +532,20 @@ def read_host_file(path):
     return out
 
 
+def given_hosts(args):
+    """Did the command line name a fleet?  AGREE_SERVERS does not count."""
+    return bool(args.servers or args.server)
+
+
 def collect_hosts(args):
     tokens = []
-    for spec in (args.servers or []):
+    specs = list(args.servers or [])
+    # The environment's list is the fleet only when the command line names
+    # none: a flag replaces it, never adds to it.
+    env = getattr(args, "servers_env", None)
+    if env and not given_hosts(args):
+        specs = [env]
+    for spec in specs:
         from_file = read_host_file(spec)
         if from_file is not None:
             tokens.extend(from_file)
@@ -1074,7 +1109,12 @@ class Runner(object):
         if push:
             rc, err = self.push_files(host, push)
             if rc != 0:
-                r.outcome = PUSH_FAILED
+                # The push's first step is an ssh like any other, so a host
+                # that cannot be reached at all fails here -- and is
+                # unreachable, as it would be without a push, not a copy
+                # that went wrong on a host that answered.
+                r.outcome = (UNREACHABLE if _ssh_failed(rc, "", err)
+                             else PUSH_FAILED)
                 r.rc = rc
                 r.stderr = err
                 if cleanup:
@@ -1109,19 +1149,30 @@ class Runner(object):
             r.cleanup_error = self.cleanup(host)
         r.duration = time.monotonic() - t0
 
-        if rc == 124:
+        # By what agree did, not by the number: a command that exits 124
+        # itself (timeout(1) does, and so does anything wrapping it)
+        # answered, and failed, and is not "never answered".
+        if isinstance(rc, TimedOut):
             r.outcome = TIMEOUT
-        elif rc == 255 or (rc == 127 and not out):
-            # 255 is ssh's own failure code; anything from the remote shell
-            # comes back as that command's status instead.
-            low = (err or "").lower()
-            r.outcome = UNREACHABLE if (
-                "connect" in low or "resolve" in low or "route" in low
-                or "refused" in low or "timed out" in low
-                or "permission denied" in low or not out) else FAILED
+        elif _ssh_failed(rc, out, err):
+            r.outcome = UNREACHABLE
         elif rc != 0:
             r.outcome = FAILED
         return r
+
+
+def _ssh_failed(rc, out, err):
+    """Did ssh fail to reach the host, rather than the command fail on it?
+
+    255 is ssh's own failure code; anything from the remote shell comes
+    back as that command's status instead.  127 with nothing on stdout is
+    an ssh that could not be started at all."""
+    if not (rc == 255 or (rc == 127 and not out)):
+        return False
+    low = (err or "").lower()
+    return ("connect" in low or "resolve" in low or "route" in low
+            or "refused" in low or "timed out" in low
+            or "permission denied" in low or not out)
 
 
 def guarded_rm(work_dir, run_id):
@@ -1263,29 +1314,67 @@ def group_results(results, args):
             r.group = gid
         groups.append(g)
     # The baseline is the largest *successful* group; a fleet where most
-    # hosts failed should still diff against the ones that worked.
-    for g in groups:
-        if g.outcome == OK:
-            g.baseline = True
-            break
+    # hosts failed should still diff against the ones that worked.  Only
+    # when it is the largest outright: on a tie -- four hosts one way, four
+    # the other -- the first to answer used to become the baseline, and the
+    # advice then told you to "fix" the other half, which may well be the
+    # half that is right.  A tie has no baseline (see tied_groups).
+    ok = [g for g in groups if g.outcome == OK]
+    if ok and (len(ok) == 1 or ok[1].size < ok[0].size):
+        ok[0].baseline = True
     return groups
+
+
+def tied_groups(groups):
+    """The successful groups sharing the largest size, when more than one
+    does: a fleet split with no majority.  [] otherwise."""
+    ok = [g for g in groups if g.outcome == OK]
+    if len(ok) < 2 or ok[1].size < ok[0].size:
+        return []
+    return [g for g in ok if g.size == ok[0].size]
+
+
+def _stderr_beside(g, args):
+    """What a successful group's hosts wrote on stderr, under --stderr
+    separate: one line, beside the group.
+
+    It is not part of the comparison -- hosts agreeing on stdout agree --
+    but it is not thrown away either.  Until it was shown, `separate`
+    did exactly what `ignore` did: a host that answered and warned on the
+    way looked no different from one that only answered.  merge has
+    already folded it into the answer, and ignore is how to say it is not
+    wanted."""
+    if args.stderr_mode != "separate":
+        return []
+    said = [r for r in g.results if (r.stderr or "").strip()]
+    if not said:
+        return []
+    first = said[0].stderr.strip().splitlines()[0]
+    return ["    stderr (%d of %s): %s"
+            % (len(said), _n(g.size, "host"), first[:150])]
 
 
 def render_groups(groups, args, meta):
     out = []
     total = sum(g.size for g in groups)
     biggest = max((g.size for g in groups if g.outcome == OK), default=0)
-    out.append("%s -- %d hosts, %d group%s, %d agree      [normalized: %s]"
-               % (PROG, total, len(groups), "" if len(groups) == 1 else "s",
-                  biggest, ", ".join(meta["norms"])))
+    out.append("%s -- %s, %s, %d agree%s      [normalized: %s]"
+               % (PROG, _n(total, "host"), _n(len(groups), "group"),
+                  biggest, "s" if biggest == 1 else "",
+                  ", ".join(meta["norms"])))
     out.append("        %s%s"
                % (meta["command"][:60],
-                  "   %.1fs, %d jobs" % (meta["elapsed"], meta["jobs"])))
+                  "   %.1fs, %s" % (meta["elapsed"], _n(meta["jobs"], "job"))))
     out.append("")
 
     baseline = next((g for g in groups if g.baseline), None)
+    tied = tied_groups(groups)
+    # With no majority the others are still diffed, against the first of
+    # the tied groups -- named as itself, never as the baseline.
+    ref = baseline or (tied[0] if tied else None)
     for g in groups:
-        tag = "   <- baseline" if g.baseline else ""
+        tag = ("   <- baseline" if g.baseline else
+               "   <- tied, no majority" if g in tied else "")
         label = g.outcome if g.outcome != OK else "ok"
         extra = ""
         if g.outcome == FAILED:
@@ -1307,25 +1396,26 @@ def render_groups(groups, args, meta):
             out.append("")
             continue
 
-        if args.full or baseline is None or g is baseline:
+        if args.full or ref is None or g is ref:
             body = g.sample.norm.splitlines()
             for l in body[:args.max_diff_lines]:
                 out.append("    %s" % l[:160])
             if len(body) > args.max_diff_lines:
-                out.append("    ... (%d more lines, --full)"
-                           % (len(body) - args.max_diff_lines))
+                out.append("    ... (%s, --full)"
+                           % _n(len(body) - args.max_diff_lines, "more line"))
         else:
             diff = list(difflib.unified_diff(
-                baseline.sample.norm.splitlines(),
+                ref.sample.norm.splitlines(),
                 g.sample.norm.splitlines(),
-                fromfile="baseline", tofile="group %d" % g.id, lineterm="",
-                n=1))
+                fromfile="baseline" if ref is baseline else "group %d" % ref.id,
+                tofile="group %d" % g.id, lineterm="", n=1))
             shown_d = diff[:args.max_diff_lines]
             for l in shown_d:
                 out.append("    %s" % l[:160])
             if len(diff) > len(shown_d):
-                out.append("    ... (%d more lines, --full)"
-                           % (len(diff) - len(shown_d)))
+                out.append("    ... (%s, --full)"
+                           % _n(len(diff) - len(shown_d), "more line"))
+        out.extend(_stderr_beside(g, args))
         out.append("")
 
     emptied = [r for g in groups for r in g.results if r.emptied]
@@ -1385,51 +1475,111 @@ def render_groups(groups, args, meta):
     return "\n".join(out)
 
 
+def _some(names, most=3):
+    """NAMES as a phrase: the first MOST of them, and how many more there
+    are.  A sentence naming three hosts of a group of five has to say
+    there are five, or the other two read as fine."""
+    names = list(names)
+    shown, rest = names[:most], len(names) - most
+    if rest > 0:
+        return "%s and %d more" % (", ".join(shown), rest)
+    if len(shown) < 2:
+        return "".join(shown)
+    return "%s and %s" % (", ".join(shown[:-1]), shown[-1])
+
+
+def _label(g):
+    return "exit:%d" % g.sample.rc if g.outcome == FAILED else g.outcome
+
+
+# How many groups WHAT TO DO NEXT goes into one by one, of those that
+# differ and of those that failed.  The rest are still named, together in
+# one line, so no group in the report is missing from the advice.
+HINT_GROUPS = 3
+
+
 def _hints(groups, args, meta):
     out = ["  WHAT TO DO NEXT"]
     ok_groups = [g for g in groups if g.outcome == OK]
     bad = [g for g in groups if g.outcome != OK]
-    minorities = [g for g in ok_groups if not g.baseline]
+    base = next((g for g in ok_groups if g.baseline), None)
+    tied = tied_groups(groups)
+    minorities = [g for g in ok_groups if g is not base] if base else []
 
     gone = [r for g in groups for r in g.results if r.emptied]
 
     if len(groups) == 1 and not bad and not gone:
         norms = meta["norms"]
-        if any(n.startswith(("mask-numbers", "scrub")) for n in norms):
-            out.append("    * Every host agrees -- but you masked numbers to "
-                       "get there, so hosts differing only in a version or a "
-                       "count would look identical.  Re-run with --strict to "
-                       "check that is what you wanted.")
+        masked = "mask-numbers" in norms
+        scrubbed = any(n.startswith("scrub") for n in norms)
+        if masked or scrubbed:
+            out.append("    * Every host agrees -- but you %s to get there, so "
+                       "hosts differing only in %s would look identical.  "
+                       "Re-run with --strict to check that is what you "
+                       "wanted."
+                       % (" and ".join(x for x in (
+                           masked and "masked numbers",
+                           scrubbed and "scrubbed text with --scrub") if x),
+                          "a version or a count" if not scrubbed else
+                          "what --scrub replaced" if not masked else
+                          "a number or what --scrub replaced"))
         else:
             out.append("    * Every host gave the same answer.  Nothing to "
                        "chase here.")
-    for g in minorities[:2]:
+    if tied:
+        # Nobody is told to fix anything: four hosts against four is not a
+        # majority and a minority, and the half that answered first is no
+        # likelier to be the right one.
+        out.append("    * No majority: %s have %s each and give different "
+                   "answers, so the count cannot say which is right.  Decide "
+                   "that from the diff above, then fix the hosts that do not "
+                   "give it."
+                   % (_some(["GROUP %d" % g.id for g in tied]),
+                      _n(tied[0].size, "host")))
+    for g in minorities[:HINT_GROUPS]:
         out.append("    * %s %s from the other %d.  If this is a version or "
-                   "config check, those are the ones to fix:"
-                   % (" and ".join(g.hosts[:3]),
-                      "differs" if g.size == 1 else "differ",
-                      sum(x.size for x in ok_groups if x.baseline)))
-        out.append("      %s -S %s -- <the fix>"
-                   % (PROG, ",".join(g.hosts[:3])))
-    for g in bad[:2]:
+                   "config check, %s to fix:"
+                   % (_some(g.hosts), "differs" if g.size == 1 else "differ",
+                      base.size, "that is the one" if g.size == 1 else
+                      "those are the ones"))
+        # Every host of the group, never the first few: this is the line
+        # that gets pasted, and a fix pasted from it reaches only what it
+        # names.
+        out.append("      %s -S %s -- <the fix>" % (PROG, ",".join(g.hosts)))
+    rest = minorities[HINT_GROUPS:]
+    if rest:
+        out.append("    * %s differ%s from the baseline too: %s.  Each is "
+                   "diffed above."
+                   % (_n(len(rest), "more group"), "s" if len(rest) == 1 else "",
+                      "; ".join("%s (GROUP %d)" % (_some(g.hosts, 2), g.id)
+                                for g in rest)))
+    for g in bad[:HINT_GROUPS]:
         if g.outcome in (UNREACHABLE, TIMEOUT):
             out.append("    * %s never answered.  That is not \"fine because "
                        "it produced no output\" -- it is unknown.  Fix it or "
                        "take it out of the list."
-                       % " ".join(g.hosts[:4]))
+                       % _some(g.hosts, 4))
         elif g.outcome == PUSH_FAILED:
             out.append("    * Could not copy files to %s, so the command "
-                       "never ran there."% " ".join(g.hosts[:4]))
+                       "never ran there." % _some(g.hosts, 4))
         else:
             err = (g.sample.stderr or "").lower()
             if "password" in err and "sudo" in err:
-                out.append("    * %s need a sudo password, so they were not "
-                           "checked.  That is a configuration difference in "
-                           "itself." % " ".join(g.hosts[:4]))
+                out.append("    * %s %s a sudo password, so %s not checked.  "
+                           "That is a configuration difference in itself."
+                           % (_some(g.hosts, 4),
+                              "needs" if g.size == 1 else "need",
+                              "it was" if g.size == 1 else "they were"))
             else:
                 out.append("    * %s exited %d.  Read the error above before "
                            "trusting the groups."
-                           % (" ".join(g.hosts[:4]), g.sample.rc))
+                           % (_some(g.hosts, 4), g.sample.rc))
+    rest = bad[HINT_GROUPS:]
+    if rest:
+        out.append("    * %s failed too: %s.  Each is shown above."
+                   % (_n(len(rest), "more group"),
+                      "; ".join("%s (%s)" % (_some(g.hosts, 2), _label(g))
+                                for g in rest)))
     if gone:
         out.append("    * %d host%s agree on nothing: what they said was "
                    "normalized away, so what" % (len(gone),
@@ -1442,20 +1592,20 @@ def _hints(groups, args, meta):
         out.append("    * %s gave up on the command on %s and could not "
                    "confirm it stopped there.  It may still be running: "
                    "look before running it again."
-                   % (PROG, " ".join(r.host.name for r in running[:4])))
+                   % (PROG, _some((r.host.name for r in running), 4)))
     pulls = [r for g in groups for r in g.results if r.pull_error]
     if pulls:
         out.append("    * --pull brought nothing back from %s.  The command "
                    "still ran and its answer above is real; what is missing "
                    "is the files."
-                   % " ".join(r.host.name for r in pulls[:4]))
+                   % _some((r.host.name for r in pulls), 4))
     left = [r for g in groups for r in g.results if r.cleanup_error]
     if left:
         out.append("    * This run's directory is still on %s.  %s removes "
                    "only a directory it made and marked, so it refused, or "
                    "could not, there.  Read why above before removing it "
                    "by hand."
-                   % (" ".join(r.host.name for r in left[:4]), PROG))
+                   % (_some((r.host.name for r in left), 4), PROG))
     if len(out) == 1:
         out.append("    * Nothing needs attention.")
     out.append("")
@@ -1470,9 +1620,17 @@ CSV_FIELDS = ["host", "group_id", "outcome", "exit_code", "duration_s",
               "digest", "stdout_bytes", "stderr_bytes", "is_baseline"]
 
 
+def _opened(path, newline=None):
+    """PATH to write, or stdout when there is none (`-`).  -> (fh, close)"""
+    if path:
+        return io.open(path, "w", newline=newline, encoding="utf-8"), True
+    return sys.stdout, False
+
+
 def write_csv(results, groups, path):
     base = {g.id for g in groups if g.baseline}
-    with io.open(path, "w", newline="", encoding="utf-8") as fh:
+    fh, close = _opened(path, newline="")
+    try:
         w = csv.DictWriter(fh, fieldnames=CSV_FIELDS, lineterminator="\n")
         w.writeheader()
         for r in results:
@@ -1483,6 +1641,9 @@ def write_csv(results, groups, path):
                 "stdout_bytes": len(r.stdout), "stderr_bytes": len(r.stderr),
                 "is_baseline": "1" if r.group in base else "0",
             })
+    finally:
+        if close:
+            fh.close()
 
 
 def write_json(results, groups, path, meta):
@@ -1496,8 +1657,12 @@ def write_json(results, groups, path, meta):
                    "outcome": r.outcome, "exit_code": r.rc,
                    "duration_s": round(r.duration, 3)} for r in results],
     }
-    with io.open(path, "w", encoding="utf-8") as fh:
+    fh, close = _opened(path)
+    try:
         fh.write(json.dumps(doc, indent=2, sort_keys=True, default=str) + "\n")
+    finally:
+        if close:
+            fh.close()
 
 
 def write_merged_csv(results, path):
@@ -1563,11 +1728,15 @@ def write_merged_csv(results, path):
     if skewed:
         sys.stderr.write("[%s] column skew across hosts (mixed tool "
                          "versions?): %s\n" % (PROG, " / ".join(skewed)))
-    with io.open(path, "w", newline="", encoding="utf-8") as fh:
+    fh, close = _opened(path, newline="")
+    try:
         w = csv.DictWriter(fh, fieldnames=header, restval="",
                            extrasaction="ignore", lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
+    finally:
+        if close:
+            fh.close()
     return len(rows)
 
 
@@ -1631,18 +1800,24 @@ def cmd_hosts(args):
     return 0
 
 
+# Only what decides whether a host can be used, so that hosts which can
+# be used the same way are one group.  There was an `uptime` line too, and
+# its clock, uptime and load are different on every host: every doctor
+# came back one group per host and exit 1, whatever the fleet's state.
 DOCTOR_SCRIPT = (
     "printf 'python3='; command -v python3 >/dev/null 2>&1 && echo yes || "
     "echo MISSING; "
     "printf 'sudo='; sudo -n true >/dev/null 2>&1 && echo nopasswd || "
     "echo needs-password; "
-    "printf 'writable='; [ -w /var/tmp ] && echo yes || echo NO; "
-    "printf 'uptime='; uptime 2>/dev/null | sed 's/^ *//'")
+    "printf 'writable='; [ -w /var/tmp ] && echo yes || echo NO")
 
 
 def cmd_doctor(args):
-    args.command = DOCTOR_SCRIPT
-    args.strict = True
+    # The answers are lines this script printed itself, so they are
+    # compared byte for byte.  apply_presets has run by now, so setting
+    # args.strict here -- as this once did -- changed nothing: the
+    # normalizations are turned off directly instead.
+    _strict(args)
     return run_fleet(args, DOCTOR_SCRIPT, label="doctor")
 
 
@@ -1744,18 +1919,24 @@ def run_fleet(args, command, label=None):
             "jobs": args.jobs, "hosts": len(hosts),
             "norms": active_normalizations(args), "label": label or "run"}
 
-    if args.merge_csv:
-        with _WriteGuard(args.merge_csv) as wg:
+    # `-` is stdout ("" here, from _main), and then stdout carries that
+    # document and nothing else: the report beside it would make it
+    # unparseable.  Written to a file, the report still prints as usual.
+    if args.merge_csv is not None:
+        with _WriteGuard(args.merge_csv or None) as wg:
             n = write_merged_csv(results, wg.target)
-        sys.stderr.write("[%s] merged %d rows into %s\n"
-                         % (PROG, n, args.merge_csv))
-    if args.csv:
-        with _WriteGuard(args.csv) as wg:
+        sys.stderr.write("[%s] merged %s %s\n"
+                         % (PROG, _n(n, "row"),
+                            "into " + args.merge_csv if args.merge_csv
+                            else "to stdout"))
+    if args.csv is not None:
+        with _WriteGuard(args.csv or None) as wg:
             write_csv(results, groups, wg.target)
-    if args.json:
-        with _WriteGuard(args.json) as wg:
+    if args.json is not None:
+        with _WriteGuard(args.json or None) as wg:
             write_json(results, groups, wg.target, meta)
-    sys.stdout.write(render_groups(groups, args, meta) + "\n")
+    if "" not in (args.merge_csv, args.csv, args.json):
+        sys.stdout.write(render_groups(groups, args, meta) + "\n")
 
     failed = any(g.outcome != OK for g in groups)
     # A pull that brought nothing back is a failed run of what was asked
@@ -1818,8 +1999,8 @@ Usage: agree watch record --baseline FILE [OPTIONS]  save every host's answers
 `record` runs a set of probes across the fleet -- BIOS, CPU microcode,
 kernel, NIC driver and firmware, NIC settings (ethtool) -- one ssh per host,
 and saves each host's answers in FILE.  `check` runs the probes saved in
-FILE again, on the hosts saved in FILE unless --servers/-S names others,
-and reports:
+FILE again, on the hosts saved in FILE unless --servers/-S names others
+(AGREE_SERVERS does not), and reports:
 
   CHANGED SINCE THE BASELINE   a host's answer is not what it was
   DISAGREES WITH ITS PEERS     a host's answer is not the majority's, by
@@ -1836,14 +2017,17 @@ Examples:
         --probes probes.txt -b fleet.json --servers prod.txt
 
 Options (and every host and transport option of `agree run`):
-  -b, --baseline FILE   the baseline to write (record) or read (check)
+  -b, --baseline FILE   the baseline to write (record) or read (check);
+                        - is stdout (record, which then prints nothing
+                        else) or stdin (check)
   --probes FILE         probes from FILE, one NAME = COMMAND per line, run
                         by sh, '#' comments; repeatable
   --probe NAME=COMMAND  one more probe; repeatable.  A probe of a name
                         already there replaces it
   --no-defaults         only the probes given, not the built-in set
   --skip NAME           leave a probe out; repeatable
-  --json PATH           (check) the findings as JSON as well
+  --json PATH           (check) the findings as JSON as well; - is
+                        stdout, in place of the report
   --max-diff-lines N    truncate a long changed answer            (40)
   Normalization: as for `agree run` -- --loose, --strict, --sort-lines,
   --mask-numbers, --scrub RE ... -- applied to every probe's answer.
@@ -2026,7 +2210,7 @@ def _show(answer, args, host):
     lines = normalize(answer["out"], host, args).splitlines()
     shown = '"%s"' % lines[0][:100] if lines else "(nothing)"
     if len(lines) > 1:
-        shown += " (+%d more lines)" % (len(lines) - 1)
+        shown += " (+%s)" % _n(len(lines) - 1, "more line")
     if answer["rc"]:
         return "exit %d, %s" % (answer["rc"], shown)
     return shown
@@ -2043,23 +2227,31 @@ def _compare(a, a_host, b, b_host, args, indent):
            if not l.startswith(("---", "+++", "@@"))]
     if len(out) > args.max_diff_lines:
         out = out[:args.max_diff_lines] + [
-            "... %d more lines" % (len(out) - args.max_diff_lines)]
+            "... %s" % _n(len(out) - args.max_diff_lines, "more line")]
     return [indent + l for l in out]
 
 
 def _write_json(path, doc):
     """Written beside the target and renamed over it, so a baseline is
-    never half there: a check reading one mid-record sees the old one."""
+    never half there: a check reading one mid-record sees the old one.
+    `-` (or "") is stdout."""
+    text = json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False)
+    if path in ("", "-"):
+        sys.stdout.write(text + "\n")
+        return
     with _WriteGuard(path) as wg:
         with io.open(wg.target, "w", encoding="utf-8") as f:
-            f.write(json.dumps(doc, indent=1, sort_keys=True,
-                               ensure_ascii=False) + "\n")
+            f.write(text + "\n")
 
 
 def load_baseline(path):
     try:
-        with io.open(path, encoding="utf-8") as f:
-            doc = json.load(f)
+        if path == "-":
+            # what `watch record -b -` wrote, piped or redirected back in
+            doc = json.loads(sys.stdin.read().lstrip("\ufeff"))
+        else:
+            with io.open(path, encoding="utf-8") as f:
+                doc = json.load(f)
     except (OSError, ValueError) as exc:
         die("cannot read baseline %s: %s" % (path, exc))
     if not isinstance(doc, dict) or doc.get("format") != WATCH_FORMAT:
@@ -2083,7 +2275,10 @@ def drift_of(probed, probes, args):
         groups = group_results(results, args)
         if len(groups) < 2:
             continue
-        major = next((g for g in groups if g.baseline), groups[0])
+        # A tie has no baseline; the first successful group stands in for
+        # the majority here, as it always has in watch.
+        major = next((g for g in groups if g.baseline), None) or next(
+            (g for g in groups if g.outcome == OK), groups[0])
         others = [r for g in groups if g is not major for r in g.results]
         found.append((name, major, others))
     return found
@@ -2121,15 +2316,18 @@ def cmd_watch_record(args):
                    "answers": a} for h, _r, a in probed],
     })
 
+    if args.baseline == "-":
+        # The baseline went to stdout, and stdout carries it alone.
+        return 3 if down else 0
     out = ["%s watch -- recorded %d of %s, %s, in %s      [normalized: %s]"
            % (PROG, len(hosts) - len(down), _n(len(hosts), "host"),
               _n(len(probes), "probe"), args.baseline,
               ", ".join(active_normalizations(args))), ""]
     drift = drift_of(probed, probes, args)
     for name, major, others in drift:
-        out.append("  %-14s %d agree; %d differ%s: %s"
-                   % (name, major.size, len(others),
-                      "s" if len(others) == 1 else "",
+        out.append("  %-14s %d agree%s; %d differ%s: %s"
+                   % (name, major.size, "s" if major.size == 1 else "",
+                      len(others), "s" if len(others) == 1 else "",
                       ", ".join(r.host.name for r in others[:8])
                       + (" ..." if len(others) > 8 else "")))
     if drift:
@@ -2150,10 +2348,12 @@ def cmd_watch_check(args):
             "record again")
     doc, probes, base = load_baseline(args.baseline)
     then_of = dict((h.name, a) for h, a in base)
-    if args.servers or args.server:
+    if given_hosts(args):
         hosts = collect_hosts(args)
     else:
-        # The baseline's own fleet, in its order, addresses and all.
+        # The baseline's own fleet, in its order, addresses and all --
+        # AGREE_SERVERS included: a list in a profile is a default for
+        # runs that name no fleet, and a baseline names one.
         hosts = [h for h, _a in base]
         if args.first is not None:
             hosts = hosts[:args.first]
@@ -2204,8 +2404,9 @@ def cmd_watch_check(args):
         for name, major, others in drift:
             s = major.sample
             most = {"rc": s.rc, "out": s.stdout}
-            out.append("  %s: %d agree on %s" % (name, major.size,
-                                                 _show(most, args, s.host)))
+            out.append("  %s: %d agree%s on %s"
+                       % (name, major.size, "s" if major.size == 1 else "",
+                          _show(most, args, s.host)))
             for r in others:
                 mine = {"rc": r.rc, "out": r.stdout}
                 lines = _compare(most, s.host, mine, r.host, args, "      ")
@@ -2250,7 +2451,7 @@ def cmd_watch_check(args):
     else:
         out.append("no drift: every host matches its baseline and its peers")
 
-    if args.json:
+    if args.json is not None:
         _write_json(args.json, {
             "baseline": args.baseline, "recorded": doc.get("recorded"),
             "changed": [{"host": h.name, "probe": name, "was": t, "now": w}
@@ -2264,7 +2465,9 @@ def cmd_watch_check(args):
             "not_in_baseline": [h.name for h in new],
             "not_checked": absent,
         })
-    sys.stdout.write("\n".join(out) + "\n")
+    if args.json != "":
+        # --json - put the findings on stdout, and they go there alone.
+        sys.stdout.write("\n".join(out) + "\n")
     if changed or drift:
         return 1
     return 3 if down else 0
@@ -2284,17 +2487,22 @@ def cmd_watch_probes(args):
 
 def _add_reach(p):
     """Which hosts, and how to reach them: every verb that runs anything."""
-    listed = _env("SERVERS")
-    p.add_argument("--servers", "-f", dest="servers",
-                   action="append",
-                   default=([listed] if listed else None))
+    # AGREE_SERVERS is kept apart from the flag rather than made its
+    # default.  As the default of an `append` it was added to: --servers
+    # b.txt with AGREE_SERVERS=a.txt in the profile ran both fleets, and
+    # `watch check` could not tell a list typed on the command line from
+    # one inherited from the profile, so the profile's won over the
+    # baseline's own.  A flag replaces the variable (collect_hosts).
+    p.add_argument("--servers", "-f", dest="servers", action="append")
     p.add_argument("-S", "--server", dest="server", action="append",
                    metavar="TOKEN")
+    p.set_defaults(servers_env=_env("SERVERS"))
     p.add_argument("--jobs", "-j", type=int,
-                   default=int(_env("JOBS", min(32, 4 * (os.cpu_count() or 4)))))
-    p.add_argument("--timeout", type=float, default=float(_env("TIMEOUT", 60)))
+                   default=_env_num("JOBS", min(32, 4 * (os.cpu_count() or 4)),
+                                    int))
+    p.add_argument("--timeout", type=float, default=_env_num("TIMEOUT", 60.0))
     p.add_argument("--max-output", type=int,
-                   default=int(_env("MAX_OUTPUT", 16 * 1024 * 1024)))
+                   default=_env_num("MAX_OUTPUT", 16 * 1024 * 1024, int))
     p.add_argument("--user", "-u", default=_env("USER", os.environ.get(
         "SSH_USER")))
     p.add_argument("--ssh", default=_env("SSH", "ssh"))
@@ -2307,7 +2515,7 @@ def _add_reach(p):
                    default=_env("KEEP_PREAMBLE", "0") != "0")
     p.add_argument("--first", type=int)
     p.add_argument("--limit", type=int,
-                   default=int(_env("LIMIT", 0)) or None)
+                   default=_env_num("LIMIT", 0, int) or None)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--quiet", action="store_true")
@@ -2320,6 +2528,9 @@ def _add_norm(p, slices=True):
     p.add_argument("--loose", action="store_true")
     p.add_argument("--fleet-csv", action="store_true")
     p.add_argument("--strict", action="store_true")
+    # --trim is on by default, and --help lists it, so it is accepted:
+    # the parser used to refuse the flag its own help offered.
+    p.add_argument("--trim", dest="trim", action="store_true", default=True)
     p.add_argument("--no-trim", dest="trim", action="store_false", default=True)
     p.add_argument("--no-strip-ansi", dest="strip_ansi",
                    action="store_false", default=True)
@@ -2438,6 +2649,17 @@ def build_parser():
     return p, sub
 
 
+def _strict(args):
+    """--strict: no normalization at all, a byte-exact comparison.  The
+    slices (--grep, --head ...) stay: they choose what is compared, not
+    how."""
+    for f in ("trim", "strip_ansi", "squeeze_ws", "sort_lines",
+              "ignore_case", "drop_empty", "mask_hosts", "mask_times",
+              "mask_numbers"):
+        setattr(args, f, False)
+    args.scrub = None
+
+
 def apply_presets(args):
     # Numbers that cannot mean what they say, refused before anything is
     # contacted.  Two of these guard the fleet rather than the run, and
@@ -2493,11 +2715,7 @@ def apply_presets(args):
         args.mask_hosts = True
         args.mask_times = True
     if args.strict:
-        for f in ("trim", "strip_ansi", "squeeze_ws", "sort_lines",
-                  "ignore_case", "drop_empty", "mask_hosts", "mask_times",
-                  "mask_numbers"):
-            setattr(args, f, False)
-        args.scrub = None
+        _strict(args)
     elif args.loose:
         args.trim = True
         args.squeeze_ws = True
@@ -2548,6 +2766,12 @@ def _main(argv=None):
 
     args = parser.parse_args(argv)
     args.command_argv = command_argv
+    # `-` is stdout, as it is in every other tool here, and never a file:
+    # taken literally it left a file called `-` in the current directory
+    # (BN-012).  "" is how the writers are told stdout.
+    for key in ("csv", "json", "merge_csv"):
+        if getattr(args, key, None) == "-":
+            setattr(args, key, "")
     if getattr(args, "func", None) is None:
         if args.cmd == "watch":
             sys.stderr.write(WATCH_HELP)

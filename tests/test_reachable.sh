@@ -317,6 +317,135 @@ t_a_port_outside_the_range_is_refused() {
     assert_contains "$out" "out of range"
 }
 
+# -- BN-016: the rough edges the book found ---------------------------------
+
+t_require_ping_says_why_and_never_says_kept() {
+    # Under --require ping or both, a host that answers ssh and not ping is
+    # commented out -- and was written up as ssh saw it: "reachable" as
+    # the reason in the file, no line in the summary (which has none for
+    # ok), and counted in the advice among the hosts that were "kept".
+    install_fake_probes
+    printf 'web01\nweb07\n' > "$TEST_TMPDIR/h.txt"
+    printf 'web01\nweb07\n' > "$TEST_TMPDIR/ssh_ok"
+    printf 'web01\n' > "$TEST_TMPDIR/ping_ok"
+    for req in ping both; do
+        set +e
+        err="$(re "$TEST_TMPDIR/h.txt" -o "$TEST_TMPDIR/out.txt" \
+               --require "$req" 2>&1 >/dev/null)"
+        rc=$?
+        set -e
+        assert_status $rc 1
+        body="$(cat "$TEST_TMPDIR/out.txt")"
+        assert_contains "$body" "# web07  #[unreachable] answers ssh, not ping (--require $req)"
+        assert_not_contains "$body" "] reachable"
+        assert_contains "$err" "no-ping   web07"
+        assert_not_contains "$err" "kept"
+    done
+    # A gate on a probe that cannot run would comment out every host.
+    rc=0; err="$(re "$TEST_TMPDIR/h.txt" --require ping --no-ping 2>&1)" \
+        || rc=$?
+    assert_status $rc 2
+    assert_contains "$err" "--require ping needs ping"
+}
+
+t_the_date_says_since_when() {
+    # The date on a commented-out line was rewritten to today on every
+    # run, so a file run from cron changed daily with nothing in the
+    # fleet changed, and never said how long a host had been gone.
+    install_fake_probes
+    printf 'web01\n# db07  #[unreachable] no ping, no ssh - 2026-01-01\n' \
+        > "$TEST_TMPDIR/h.txt"
+    printf 'web01\n' > "$TEST_TMPDIR/ssh_ok"
+    set +e
+    re "$TEST_TMPDIR/h.txt" -o "$TEST_TMPDIR/out.txt" --quiet
+    set -e
+    assert_contains "$(cat "$TEST_TMPDIR/out.txt")" \
+        "# db07  #[unreachable] no ping, no ssh - 2026-01-01"
+}
+
+t_a_split_range_is_put_back_when_it_heals() {
+    # A range with mixed results is split into one line per host, and was
+    # never put back: once every host answered again the file still held
+    # three lines where the user had written one range.
+    install_fake_probes
+    printf '# web tier\nnode[01-03]  # the slow ones\ndb01\n' \
+        > "$TEST_TMPDIR/h.txt"
+    cp "$TEST_TMPDIR/h.txt" "$TEST_TMPDIR/orig.txt"
+    printf 'node02\ndb01\n' > "$TEST_TMPDIR/ssh_ok"
+    set +e
+    re "$TEST_TMPDIR/h.txt" -i --no-backup --quiet
+    set -e
+    body="$(cat "$TEST_TMPDIR/h.txt")"
+    assert_contains "$body" "#[split] node[01-03]  # the slow ones"
+    assert_eq "$(grep -cx 'node02  # the slow ones' "$TEST_TMPDIR/h.txt")" "1"
+    assert_contains "$body" "# node01  # the slow ones  #[unreachable]"
+    # still mixed: the same file again, byte for byte
+    cp "$TEST_TMPDIR/h.txt" "$TEST_TMPDIR/split.txt"
+    set +e
+    re "$TEST_TMPDIR/h.txt" -i --no-backup --quiet
+    set -e
+    assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/split.txt")"
+    # --recheck-only tries the two that are out, and not node02
+    printf 'node01\nnode03\ndb01\n' > "$TEST_TMPDIR/ssh_ok"
+    re "$TEST_TMPDIR/h.txt" -o "$TEST_TMPDIR/re.txt" --quiet --recheck-only
+    assert_eq "$(cat "$TEST_TMPDIR/re.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
+    # all three back: the range is put back as it was written
+    printf 'node01\nnode02\nnode03\ndb01\n' > "$TEST_TMPDIR/ssh_ok"
+    err="$(re "$TEST_TMPDIR/h.txt" -i --no-backup 2>&1)"
+    assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
+    assert_contains "$err" "restored 2 that came back: node01 node03"
+    # a block edited since is left as the lines it now is
+    printf '#[split] web[01-02]\nweb01  # rebooted\n# web02  #[unreachable] ssh timed out - 2026-01-01\n' \
+        > "$TEST_TMPDIR/e.txt"
+    printf 'web01\nweb02\n' > "$TEST_TMPDIR/ssh_ok"
+    re "$TEST_TMPDIR/e.txt" -o "$TEST_TMPDIR/eo.txt" --quiet
+    assert_eq "$(cat "$TEST_TMPDIR/eo.txt")" \
+        "$(printf '#[split] web[01-02]\nweb01  # rebooted\nweb02')"
+}
+
+t_an_empty_list_is_a_usage_error() {
+    # A list with no hosts in it exited 1 -- the status cron reads as
+    # "something is down".  And --recheck-only on a list with nothing
+    # commented out is nothing to do, not a failure.
+    install_fake_probes
+    printf '# nothing here yet\n\n' > "$TEST_TMPDIR/empty.txt"
+    rc=0; out="$(re "$TEST_TMPDIR/empty.txt" 2>&1)" || rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "no host entries"
+    printf 'web01\n' > "$TEST_TMPDIR/h.txt"
+    rc=0; out="$(re "$TEST_TMPDIR/h.txt" --recheck-only 2>/dev/null)" || rc=$?
+    assert_status $rc 0
+    assert_eq "$out" "web01"
+}
+
+t_a_variable_that_is_not_a_number_is_refused_by_name() {
+    for v in REACHABLE_JOBS REACHABLE_TIMEOUT; do
+        rc=0; out="$(env "$v=lots" "$PY" "$RE" --help 2>&1)" || rc=$?
+        assert_status $rc 2
+        assert_contains "$out" "$v is not a"
+        assert_contains "$out" "'lots'"
+        assert_not_contains "$out" "Traceback"
+    done
+}
+
+t_a_csv_written_to_a_file_leaves_the_list_on_stdout() {
+    # With --csv FILE the list vanished from stdout, though only stdout
+    # going to the CSV is a reason for it to.
+    install_fake_probes
+    printf 'web01\nweb02\n' > "$TEST_TMPDIR/h.txt"
+    printf 'web01\nweb02\n' > "$TEST_TMPDIR/ssh_ok"
+    out="$(re "$TEST_TMPDIR/h.txt" --quiet --csv "$TEST_TMPDIR/r.csv")"
+    assert_eq "$out" "$(printf 'web01\nweb02')"
+    assert_contains "$(cat "$TEST_TMPDIR/r.csv")" "web02,web02,"
+    out="$(re "$TEST_TMPDIR/h.txt" --quiet --json "$TEST_TMPDIR/r.json")"
+    assert_eq "$out" "$(printf 'web01\nweb02')"
+    # and to stdout, the CSV is all there is
+    out="$(re "$TEST_TMPDIR/h.txt" --quiet --csv)"
+    assert_eq "$(printf '%s\n' "$out" | head -1)" \
+        "host,addr,ping,ssh,usable,outcome,detail,duration_s"
+    assert_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "3"
+}
+
 echo "reachable"
 t_rewriting_keeps_the_file_it_was_given() {
     # This is the one tool that edits a file you already had, so the file
@@ -382,4 +511,10 @@ run_test "rewriting keeps the file given"     t_rewriting_keeps_the_file_it_was_
 run_test "inline comment survives a split" t_an_inline_comment_survives_a_split_range
 run_test "a port outside the range is refused" t_a_port_outside_the_range_is_refused
 run_test "a dash is stdout, not a file" t_a_dash_is_stdout_not_a_file
+run_test "--require ping says why, not kept"  t_require_ping_says_why_and_never_says_kept
+run_test "the date says since when"           t_the_date_says_since_when
+run_test "a healed split range is put back"   t_a_split_range_is_put_back_when_it_heals
+run_test "an empty list is a usage error"     t_an_empty_list_is_a_usage_error
+run_test "a non-numeric variable is refused"  t_a_variable_that_is_not_a_number_is_refused_by_name
+run_test "--csv FILE leaves the list"         t_a_csv_written_to_a_file_leaves_the_list_on_stdout
 finish

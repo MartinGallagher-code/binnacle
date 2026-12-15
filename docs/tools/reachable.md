@@ -42,6 +42,7 @@ cache02  # the slow one
 # auth01  #[unreachable] ssh refused your key - 2026-08-15
 # ghost  #[unreachable] name does not resolve - 2026-08-15
 noicmp   # ICMP blocked here by policy
+#[split] node[01-03]
 # node01  #[unreachable] no route to host - 2026-08-15
 node02
 # node03  #[unreachable] no route to host - 2026-08-15
@@ -49,7 +50,11 @@ node02
 
 Blank lines, your comments, inline notes and the order of entries all
 survive. The only changes are a leading `#` on failures and a marker saying
-why.
+why, and since when: the date is the day the line was first commented out,
+and stays while it is out, so a list run from cron does not change from one
+day to the next with nothing in the fleet changed. The reason is the latest
+run's. (`node[01-03]` was a range with mixed results; see
+[Ranges](#ranges).)
 
 ## Why it exists
 
@@ -85,6 +90,7 @@ Outcomes are distinguished rather than lumped into "failed":
 | `no-route` | no route to the host |
 | `timeout` | ssh timed out |
 | `down` | no ping and no ssh |
+| `no-ping` | answers ssh but not ping, under `--require ping` or `both` |
 
 A probe that **could not be run** is reported as unknown, never as a
 failure: if `ping` is missing on this machine, that is said, not silently
@@ -93,6 +99,14 @@ treated as a down host.
 `--require` changes the gate: `ssh` (default), `ping`, `both`, or `any`.
 `--keep-auth` keeps hosts whose only problem is your key, since those are a
 provisioning gap rather than dead boxes.
+
+Under `--require ping` or `both`, a host that answers ssh but not ping is
+commented out as `no-ping` (`answers ssh, not ping (--require both)` in the
+file), and one whose ping could not be run as `unknown`; the summary lists
+it, and the advice says `--require ssh` keeps it, rather than counting it
+among the hosts kept because ICMP is blocked. `--require ping` or `both`
+with `--no-ping`, or with no `ping` on this machine, is refused (exit 2):
+every host would fail on a probe that never ran.
 
 ## Running it again is the point
 
@@ -111,7 +125,8 @@ direction, which makes it safe to run on a schedule. Running it twice with
 no change to the fleet produces a byte-identical file.
 
 `--recheck-only` narrows a run to just the already-commented entries, which
-is the cheap version to run often.
+is the cheap version to run often. On a list with nothing commented out it
+has nothing to do, says so and exits 0.
 
 ## Your comments are never touched
 
@@ -133,7 +148,8 @@ checked. If a range comes back **mixed**, the line is expanded into one line
 per host so the failures can be commented individually:
 
 ```text
-node[01-03]     ->    # node01  #[unreachable] no route to host - 2026-08-15
+node[01-03]     ->    #[split] node[01-03]
+                      # node01  #[unreachable] no route to host - 2026-08-15
                       node02
                       # node03  #[unreachable] no route to host - 2026-08-15
 ```
@@ -142,6 +158,16 @@ A range cannot be half-commented, and the alternatives are both wrong:
 leaving it live keeps dead hosts in the fan-out, and commenting the whole
 line drops a working one. If every host in the range is fine, the line stays
 compact.
+
+The `#[split]` line above the hosts is the range as you wrote it, inline
+comment and all -- a comment to every other tool that reads the list. It is
+how a later run puts the range back: once every host in it answers again,
+the block becomes the one line it was; while they are still mixed, it is
+written out the same way again, byte for byte; if they all fail, it is one
+commented-out range. `--recheck-only` re-tests only the hosts in it that
+are commented out. A block you have edited since -- a host moved or added,
+a note on one line -- is left as the lines it now is, and its `#[split]`
+line is then only a comment.
 
 ## Writing safely
 
@@ -163,10 +189,17 @@ host,addr,ping,ssh,usable,outcome,detail,duration_s
 ```
 
 `--json` adds a summary block. Both write to stdout when the path is left
-out or is `-`, and to the file named otherwise.
+out or is `-`, and to the file named otherwise. On stdout, the document
+takes the list's place there; written to a file, the list still goes to
+stdout as usual (and with `-o` or `-i` it goes to its file either way).
 
 Exit `0` if everything is usable, `1` if anything was not, `2` for a usage
-error — so cron can tell the difference.
+error -- a list with no host entries in it included -- so cron can tell
+the difference.
+
+The summary and the advice go to stderr, and `--quiet` leaves them out
+along with the progress lines. It changes nothing else: the list, the
+files and the exit status are the same with it.
 
 The summary groups failures by outcome and says what to do about each:
 
@@ -182,6 +215,15 @@ The summary groups failures by outcome and says what to do about each:
     * 1 host answered ssh but not ping -- kept, because ICMP is blocked on
       plenty of healthy networks.
 ```
+
+## Environment
+
+`REACHABLE_JOBS` (`--jobs`), `REACHABLE_TIMEOUT` (`--timeout`),
+`REACHABLE_USER` (`--user`), `REACHABLE_SSH` (`--ssh`) and
+`REACHABLE_PING` (`--ping`) are the defaults for their flags; a flag given
+replaces its variable. A value that is not a number where a number belongs
+is refused by name, with exit status 2, before anything else -- `--help`
+included.
 
 ## In a pipeline
 
