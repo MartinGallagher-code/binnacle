@@ -111,6 +111,11 @@ report down never turns a CRITICAL into a clean exit status, and a script
 that reads the CSV sees what the tool saw. To act only on the worst, filter
 the CSV's `severity` column.
 
+`logtriage` is the exception, and says so in its `--help`: it ranks
+templates rather than judging a box, has no verdict and no `--exit-code`,
+and its `--min-severity` and `--min-count` are filters that the CSV and
+JSON follow as well. Only `--top` shapes the report alone there.
+
 ## Ctrl-C is a stop, not a crash
 
 An interrupted tool says `interrupted` and exits 130, the shell's own status
