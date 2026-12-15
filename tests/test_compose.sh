@@ -672,10 +672,10 @@ t_an_unreachable_host_is_a_group_not_an_error() {
     out="$(fleet why_slow.py "${FLEET_NORM[@]}" \
              -- --from-facts facts.json --csv 2>&1 || true)"
     assert_contains "$out" "node03"
-    # Under `script` the copy is what failed, and the group says so rather
-    # than reporting the vaguer "unreachable".
-    assert_contains "$out" "push-failed"
-    assert_contains "$out" "never ran there"
+    # Under `script` the push is the first ssh, and a host it cannot
+    # reach is unreachable there too, not a copy that went wrong.
+    assert_contains "$out" "unreachable"
+    assert_contains "$out" "node03 never answered"
     # The hosts that did answer are still grouped by what is wrong.
     assert_contains "$out" "node01 node02"
 }

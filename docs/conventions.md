@@ -67,8 +67,8 @@ yesterday's against today's — and so a fleet's results can be grouped at all.
 ## Every knob has a flag and an environment variable
 
 So a setting can live in a profile or a unit file instead of on every
-command line. See the [CLI reference](cli.md) for the full table, and each
-tool's `--help`, which lists the variables that tool reads.
+command line. Each tool's `--help`, gathered in the
+[CLI reference](cli.md), lists the variables that tool reads.
 
 A flag given on the command line **replaces** the variable's value; it never
 adds to it. `RESOLVE_SERVERS=a,b resolve -S c` asks `c` alone, and

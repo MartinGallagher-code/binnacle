@@ -135,35 +135,11 @@ def _generate_cli_reference():
         "",
         "Every flag has a matching environment variable, so a setting can",
         "live in a profile or a unit file instead of every command line.",
-        "",
-        "| Tool | Variables |",
-        "|---|---|",
-        "| `why-slow` | `WHY_SLOW_INTERVAL`, `WHY_SLOW_TOP`, "
-        "`WHY_SLOW_MIN_SEVERITY`, `WHY_SLOW_BOOT_WINDOW`, `WHY_SLOW_PROC`, "
-        "`WHY_SLOW_SYS`, `NO_COLOR` |",
-        "| `agree` | `AGREE_SERVERS`, `AGREE_JOBS`, `AGREE_TIMEOUT`, "
-        "`AGREE_USER` (falls back to `SSH_USER`), `AGREE_SSH`, `AGREE_SCP`, "
-        "`AGREE_REMOTE_DIR`, `AGREE_LIMIT` |",
-        "| `logtriage` | `LOGTRIAGE_TOP`, `LOGTRIAGE_MAX_TEMPLATES`, "
-        "`LOGTRIAGE_BUCKET`, `LOGTRIAGE_BASELINE`, `LOGTRIAGE_WEIGHTS` |",
-        "| `netmesh` | `NETMESH_MESH`, `NETMESH_USER`, `NETMESH_JOBS`, "
-        "`NETMESH_REMOTE_DIR`, `NETMESH_PYTHON`, `NETMESH_SSH`, "
-        "`NETMESH_SCP`, `NETMESH_REPORTS`, `NETMESH_PPS`, `NETMESH_SIZE`, "
-        "`NETMESH_PORT` |",
-        "| `reachable` | `REACHABLE_JOBS`, `REACHABLE_TIMEOUT`, "
-        "`REACHABLE_USER`, `REACHABLE_SSH`, `REACHABLE_PING` |",
-        "| `during` | `DURING_SECONDS`, `DURING_INTERVAL`, `DURING_SETTLE`, "
-        "`DURING_MIN_SEVERITY`, `DURING_PROC`, `DURING_SYS`, `NO_COLOR` |",
-        "| `muster` | `MUSTER_POOL`, `MUSTER_LEASE`, `MUSTER_AS`, "
-        "`MUSTER_LOCK_TIMEOUT`, `MUSTER_STALE_LOCK` |",
-        "| `manifest` | `MANIFEST_LAYOUT`, `MANIFEST_ROLE` |",
-        "| `dredge` | `DREDGE_DIR`, `DREDGE_JOBS`, `DREDGE_TIMEOUT`, "
-        "`DREDGE_USER`, `DREDGE_SSH`, `DREDGE_MAX_BYTES`, "
-        "`DREDGE_MAX_FILES`, `DREDGE_EVERY`, `DREDGE_STATE`, "
-        "`DREDGE_SUFFIX` |",
-        "| `resolve` | `RESOLVE_SERVERS`, `RESOLVE_TYPES`, "
-        "`RESOLVE_TIMEOUT`, `RESOLVE_ATTEMPTS`, `RESOLVE_MIN_SEVERITY`, "
-        "`RESOLVE_CONF`, `RESOLVE_HOSTS`, `NO_COLOR` |",
+        "Each tool's `--help`, above, lists the variables it reads; this page",
+        "kept a table of its own once, and it fell behind the tools. A flag",
+        "given on the command line replaces its variable's value, and a",
+        "variable that should hold a number and does not is refused by name",
+        "with status 2 ([Conventions](conventions.md)).",
         "",
     ]
     with open(os.path.join(DOCS_DIR, "cli.md"), "w") as f:
