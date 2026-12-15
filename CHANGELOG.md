@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-15
+
+shared_tools BN-015: a contributor licence agreement.
+
+### Added
+
+- **`CLA.md`, a contributor licence agreement**: contributors keep their
+  copyright and license their work to the maintainer under any terms, so
+  it can be offered under commercial licences as well as
+  GPL-3.0-or-later. It is shared_tools' `templates/CLA.md`, unchanged.
+  A new `CONTRIBUTING.md` and pull request template ask each contributor
+  to agree to it, and the README links them.
+
 ## [0.13.0] - 2026-12-13
 
 shared_tools BN-013: the five quirks the fleet-tools book (books IO-015)
@@ -2766,6 +2779,8 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.13.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.0...v0.13.1
+[0.13.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.10.2...v0.11.0
