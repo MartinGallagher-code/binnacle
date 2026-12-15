@@ -128,7 +128,8 @@ know nothing about.
 ```text
 --paths      name the file each instrument was loaded from, in place of the
              question it answers -- which install am I actually running?
---quiet      the table alone: no heading, no verdict, no hints
+--quiet      the table alone: no heading, no verdict, no hints; the exit
+             status still says what the verdict would have
 -d, --dir    with copy, where the files land (default: here)
 --all        with copy, every installed instrument
 --force      with copy, overwrite a file already there
@@ -142,12 +143,14 @@ know nothing about.
 | Code | Meaning |
 |---|---|
 | `0` | every instrument loaded and agreed on a version; or, for `copy`, every named file is now here |
-| `1` | an instrument could not be loaded, or a version disagrees; or, for `copy`, a file could not be written or would have overwritten one |
+| `1` | an instrument could not be loaded, a version disagrees, or no instruments were found beside `binnacle` at all; or, for `copy`, a file could not be written or would have overwritten one |
 | `2` | usage error — an unknown verb, or a tool that is not installed |
 
 The non-zero cases are both *"this install is not self-consistent"*, which
 makes `binnacle >/dev/null` a usable post-install check in a Dockerfile or a
-configuration-management run.
+configuration-management run. `--quiet` changes only what is printed, so
+`binnacle --quiet` is the same check with the table to look at.
+`binnacle watch` exits as `agree watch` does.
 
 ## Why this one file may read its siblings
 

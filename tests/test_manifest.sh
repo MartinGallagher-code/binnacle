@@ -7,6 +7,8 @@
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.bash"
 MF="$BINNACLE_DIR/manifest.py"
+# The caller's own layout and role must not change a result.
+unset MANIFEST_LAYOUT MANIFEST_ROLE
 
 mf() { "$PY" "$MF" "$@"; }
 
@@ -218,14 +220,17 @@ t_nothing_matched_is_exit_one() {
 
 t_matching_only_containers_says_so() {
     # `--role server` over a selector that only picks switches is a real
-    # question with an empty answer; the way out is named.
+    # question with an empty answer; the way out is named -- the role they
+    # do have, and --role any.
     write_layout
     cd "$TEST_TMPDIR"
     set +e
-    out="$(mf dc.dc 'role=tor' 2>&1)"; rc=$?
+    out="$(mf dc.dc 'role=tor' --role server 2>&1)"; rc=$?
     set -e
     assert_status $rc 1
     assert_contains "$out" "--role any"
+    assert_contains "$out" "--role tor"
+    assert_contains "$out" "12 elements matched"
 }
 
 t_a_missing_layout_is_refused() {
@@ -440,7 +445,7 @@ t_explain_shows_what_each_selector_named() {
     # The elements it named, by path, and the servers left at the end.
     assert_contains "$err" "SITE/wr01/A/r01"
     assert_contains "$err" "SITE/gpu1/A/g01"
-    assert_contains "$err" "6 server(s)"
+    assert_contains "$err" "6 servers"
 }
 
 t_explain_is_stderr_only() {
@@ -465,7 +470,94 @@ t_explain_names_a_selector_that_matched_nothing() {
     set -e
     assert_status $rc 1
     assert_contains "$err" "nothing carries that"
-    assert_contains "$err" "0 server(s)"
+    assert_contains "$err" "0 servers"
+}
+
+t_a_word_that_is_no_kind_is_a_range_of_names() {
+    # `web[05-08]` is how every other tool here writes four hosts.  With
+    # no kind called web in the layout, reading it as kind[ids] could only
+    # ever answer nothing; it is a range of names instead.
+    write_layout
+    cd "$TEST_TMPDIR"
+    out="$(mf dc.dc 'wr01Ar01u[02-04]' 2>/dev/null)"
+    assert_eq "$(printf '%s\n' "$out" | tr '\n' ' ')" \
+        "wr01Ar01u02 wr01Ar01u03 wr01Ar01u04 "
+    # A kind the layout has is still kind[ids], forgiveness and all.
+    assert_eq "$(mf dc.dc 'rack[1]' --count 2>/dev/null)" "16"
+    # Names that are not there say both halves: no such kind, and
+    # nothing by those names either.
+    set +e
+    err="$(mf dc.dc 'web[05-08]' 2>&1 >/dev/null)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$err" "no web in dc.dc"
+    assert_contains "$err" "named web[05-08]"
+}
+
+t_a_range_may_carry_letters() {
+    # rack[r01-r02] is a range of r-numbered racks, as rack[r01,r02] is a
+    # list of them; the letters were refused before they were read.
+    write_layout
+    cd "$TEST_TMPDIR"
+    assert_eq "$(mf dc.dc 'rack[r01-r02]' --count 2>/dev/null)" "32"
+    assert_eq "$(mf dc.dc 'rack[r01..r02]' --count 2>/dev/null)" "32"
+    assert_eq "$(mf dc.dc 'rack[r01,r02]' --count 2>/dev/null)" "32"
+    # Different letters at the two ends are not one range.
+    set +e
+    out="$(mf dc.dc 'rack[a01-b02]' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "cannot expand range"
+}
+
+t_a_layout_given_first_wins_over_the_environment() {
+    # MANIFEST_LAYOUT is a default.  A .dc file named first is the layout
+    # meant, not a selector that names nothing in some other building.
+    write_layout
+    write_mixed_layout
+    cd "$TEST_TMPDIR"
+    assert_eq "$(MANIFEST_LAYOUT=mixed.dc mf dc.dc 'rack[1]' --count 2>/dev/null)" \
+              "16"
+    assert_eq "$(MANIFEST_LAYOUT=mixed.dc mf 'rack[1]' --count 2>/dev/null)" "6"
+    # Two layouts given outright is a question about which one.
+    set +e
+    out="$(mf --layout mixed.dc dc.dc 'rack[1]' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "two layouts"
+}
+
+t_count_says_why_it_is_zero() {
+    # A 0 is the answer a script stops on; the reason belongs beside it,
+    # on stderr, the same as without --count.
+    write_layout
+    cd "$TEST_TMPDIR"
+    set +e
+    out="$(mf dc.dc 'cage[1]' --count 2>/dev/null)"; rc=$?
+    err="$(mf dc.dc 'cage[1]' --count 2>&1 >/dev/null)"
+    set -e
+    assert_status $rc 1
+    assert_eq "$out" "0"
+    assert_contains "$err" "no cage in dc.dc"
+    set +e
+    err="$(mf dc.dc 'rack[99]' --count 2>&1 >/dev/null)"
+    set -e
+    assert_contains "$err" "nothing matched"
+}
+
+t_a_role_selector_says_which_role_counts() {
+    # `role=tor` is the question --role tor asks; filtering what it
+    # picked by the default role as well would leave nothing.
+    write_layout
+    cd "$TEST_TMPDIR"
+    assert_eq "$(mf dc.dc 'role=tor' --count 2>/dev/null)" "12"
+    assert_eq "$(mf dc.dc 'role=tor' --sort 2>/dev/null)" \
+              "$(mf dc.dc --role tor --sort 2>/dev/null)"
+    assert_eq "$(mf dc.dc 'room[1]' 'role=t*' --count 2>/dev/null)" "6"
+    # It answers in place of MANIFEST_ROLE, which is only a default...
+    assert_eq "$(MANIFEST_ROLE=server mf dc.dc 'role=tor' --count 2>/dev/null)" "12"
+    # ...and a negated one only excludes: the default still counts.
+    assert_eq "$(mf dc.dc '!role=tor' --count 2>/dev/null)" "48"
 }
 
 echo "manifest"
@@ -509,4 +601,9 @@ run_test "--explain shows what was named"     t_explain_shows_what_each_selector
 run_test "--explain stays on stderr"          t_explain_is_stderr_only
 run_test "--explain names the empty step"     t_explain_names_a_selector_that_matched_nothing
 run_test "--version matches the house format" t_version_matches_the_house_format
+run_test "no such kind is a range of names"   t_a_word_that_is_no_kind_is_a_range_of_names
+run_test "a range may carry letters"          t_a_range_may_carry_letters
+run_test "a layout given first wins"          t_a_layout_given_first_wins_over_the_environment
+run_test "--count says why it is zero"        t_count_says_why_it_is_zero
+run_test "role= says which role counts"       t_a_role_selector_says_which_role_counts
 finish

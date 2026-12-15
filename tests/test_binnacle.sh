@@ -240,6 +240,32 @@ t_quiet_is_the_table_alone() {
 }
 
 
+t_no_instruments_is_the_exit_status_the_help_gives() {
+    # The housing on its own, with nothing beside it: exit 1, and --help
+    # says so among the other ways an install is not self-consistent.
+    mkdir -p "$TEST_TMPDIR/alone"
+    cp "$BINNACLE_DIR/binnacle.py" "$TEST_TMPDIR/alone/"
+    set +e
+    out="$("$PY" "$TEST_TMPDIR/alone/binnacle.py" 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "no instruments found"
+    assert_contains "$(bn --help)" "instruments were found"
+}
+
+t_quiet_keeps_the_exit_status() {
+    # --quiet drops the verdict from the page, not from the exit status:
+    # a skewed install is still exit 1 with only the table printed.
+    bn_copy="$(sandbox_pkg)"
+    sed -i 's/^VERSION = ".*"$/VERSION = "0.0.1"/' "$TEST_TMPDIR/pkg/netmesh.py"
+    set +e
+    out="$("$PY" "$bn_copy" --quiet 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_not_contains "$out" "SKEW"
+}
+
+
 # --- copy: getting a file out of site-packages and into your hand ----------
 
 # A directory to copy into, fresh per case.
@@ -423,6 +449,8 @@ run_test "private files are not instruments"  t_private_files_are_not_instrument
 run_test "it runs nothing to answer"          t_it_runs_nothing_to_answer
 run_test "a closed pipe is not an error"      t_a_closed_pipe_is_not_an_error
 run_test "--quiet is the table alone"          t_quiet_is_the_table_alone
+run_test "no instruments is exit 1, as said"  t_no_instruments_is_the_exit_status_the_help_gives
+run_test "--quiet keeps the exit status"      t_quiet_keeps_the_exit_status
 run_test "copy puts the file here"            t_copy_puts_the_file_here
 run_test "copy keeps the package file name"   t_copy_keeps_the_package_file_name
 run_test "copy takes either spelling"         t_copy_takes_either_spelling

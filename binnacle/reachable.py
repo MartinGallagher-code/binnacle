@@ -220,6 +220,18 @@ def expand_range(spec):
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
                 continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
+                continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
             items.append(part)
