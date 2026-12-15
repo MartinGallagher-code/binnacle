@@ -51,7 +51,8 @@ Judgement:
       --keep-up PCT      a ramp step keeps up when it delivers this much of
                          what it asked                (RECKON_KEEP_UP, 98)
 
-Output (each [PATH] is stdout when it is - or left out):
+Output (each [PATH] is stdout when it is - or left out; the report prints
+when none of them is):
       --top N            worst hosts and flows to list     (RECKON_TOP, 10)
       --overlay [PATH]   results for the datacenter viewer
       --prefix P         overlay test-name prefix  (RECKON_PREFIX, reckon_)
@@ -61,15 +62,19 @@ Output (each [PATH] is stdout when it is - or left out):
       --json [PATH]      hardware, assumptions, flows, hosts and findings
       --predict PPS      with --ramp: what the model expects at this rate
                          per flow                        (RECKON_PREDICT)
-      --min-severity L   info | warn | critical -- hide findings below L
+      --min-severity L   info | warn | critical: print no finding below L
+                                     (RECKON_MIN_SEVERITY, default info)
       --all              also list the rules that were skipped, and why
-      --quiet            the verdict and the findings, nothing else
+      --quiet            the verdict, the findings and what to do next
+      (--min-severity and --quiet shape the printout only: the verdict,
+      --csv, --json and --exit-code count every finding)
       --exit-code        exit 0 ok / 10 warn / 20 critical
       --no-color         plain output (also honours NO_COLOR)
 
 Exit status
   0   compared, whatever was found (see --exit-code)
-  1   nothing to compare: no flow has both a measurement and an expectation
+  1   nothing to compare: no flow has both a measurement and an
+      expectation (the report still prints, and says why)
   2   usage error, or an input could not be read
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/reckon.html
@@ -257,6 +262,22 @@ def _env_num(name, kind, default):
         return kind(raw)
     except ValueError:
         die("RECKON_%s=%r is not a number" % (name, raw))
+
+
+def _env_choice(name, choices, default=None):
+    """An enumerated environment default, refused by name when it is not
+    one of its values.
+
+    argparse checks `choices` for what is typed, never for the default, so
+    RECKON_MIN_SEVERITY=warning went through to a KeyError, and
+    RECKON_IPERF_MODE=paralel was read as if no mode were set.
+    """
+    raw = _env(name)
+    if raw is None:
+        return default
+    if raw not in choices:
+        die("RECKON_%s=%r is not one of %s" % (name, raw, ", ".join(choices)))
+    return raw
 
 
 def positive(text):
@@ -2400,7 +2421,10 @@ RULES = [
          "host -- an ECMP member, a cable, one spine."),
     Rule("LOSS_BELOW_CAPACITY", "loss with room",
          "Flows that lost >= %.0f%% of round trips although the hardware "
-         "has room for their target: drops the capacity does not explain."
+         "has room for their target: drops the capacity does not explain.  "
+         "Paced flows only: an unpaced flow asks for more than any link "
+         "has, so it always meets a full one, and its loss is that link "
+         "filling -- its shortfall is what the rules above judge."
          % LOSS_PCT),
     Rule("QUEUEING", "queues building",
          "Loaded RTT >= --bloat times the idle RTT, and %d us more.  Where "
@@ -2806,12 +2830,20 @@ def r_group_short(c):
                 say = ("%s %s: flows crossing its boundary reach %.0f%% of "
                        "expected, %s -- though the model does not put the "
                        "limit on its uplinks" % (kind, g.label, mc, inside_text))
+                # Only a rack that declares no uplinks can be told to
+                # declare them; one that does has them in the model already,
+                # and the advice is that they may not be what is cabled.
+                if g.uplink_bps:
+                    oversub = ("uplinks that are not the %g x %s declared "
+                               "(count them at the switch)"
+                               % (g.uplinks, fmt_gbps(g.uplink_gbps * 1e9)))
+                else:
+                    oversub = ("oversubscription at its switch (declare "
+                               "uplinks= and uplink_gbps= on it to model that)")
                 fix = ("Traffic out of %s is limited by something the layout "
-                       "does not declare: oversubscription at its switch "
-                       "(declare uplinks= and uplink_gbps= on it to model "
-                       "that), a spine link (the layers above the %ss are "
-                       "taken as non-blocking), or other traffic."
-                       % (g.label, kind))
+                       "does not declare: %s, a spine link (the layers above "
+                       "the %ss are taken as non-blocking), or other traffic."
+                       % (g.label, oversub, kind))
         else:
             say = ("every host in %s %s is short, inside it (%s) and across "
                    "its boundary (%s) alike"
@@ -3554,13 +3586,30 @@ LEADS = {
 }
 
 
+# A rule whose WARN means something else than its CRITICAL.  LINK_SPEED is
+# CRITICAL for a link slower than the layout and WARN for one faster, or one
+# that reports no speed: "A link came up below its hardware" over a host
+# that runs at 25 Gb/s in a rack declared at 10 sends someone to a cable
+# that is fine, when the fix is a line in the layout.
+WARN_LEADS = {
+    "LINK_SPEED": "The layout's link speeds do not match what the hosts "
+                  "report.",
+}
+
+
+def _lead(f):
+    if f.severity == WARN and f.rule.id in WARN_LEADS:
+        return WARN_LEADS[f.rule.id]
+    return LEADS[f.rule.id]
+
+
 def verdict_line(c, findings):
     serious = [f for f in findings if f.severity in (CRITICAL, WARN)]
     if serious:
         f = serious[0]
         # A colon, not a capital: the finding usually opens with a host
         # name, and `B2` is not the host that was measured.
-        return "%s: %s." % (LEADS[f.rule.id].rstrip("."), f.say)
+        return "%s: %s." % (_lead(f).rstrip("."), f.say)
     effs = [h.efficiency for h in c.hosts.values() if h.efficiency is not None]
     if not effs:
         return ("Nothing could be compared: no flow has both a measurement "
@@ -3705,9 +3754,23 @@ def render_baseline(c):
     return out
 
 
+def _worst_first(eff):
+    """Sort key: what is furthest wrong first.
+
+    Below the hardware, the lowest is the worst.  Above it, past the
+    tolerance, the declaration is what is wrong, and ABOVE_HARDWARE has
+    said so -- so those lead, highest first, ahead of every shortfall.
+    Sorted low to high alone, a host at 130% sat at the foot of the table,
+    or past --top, under the verdict that named it.
+    """
+    if eff > ABOVE_TOLERANCE * 100.0:
+        return (0, -eff)
+    return (1, eff)
+
+
 def render_hosts(c, top):
     rows = sorted((h for h in c.hosts.values() if h.efficiency is not None),
-                  key=lambda h: (h.efficiency, h.name))[:top]
+                  key=lambda h: (_worst_first(h.efficiency), h.name))[:top]
     if not rows:
         return []
     unit = c.run.unit
@@ -3734,7 +3797,8 @@ def render_hosts(c, top):
 
 
 def render_flows(c, top):
-    rows = sorted(c.compared, key=lambda f: (f.efficiency, f.src, f.dst))[:top]
+    rows = sorted(c.compared, key=lambda f: (_worst_first(f.efficiency),
+                                              f.src, f.dst))[:top]
     if not rows:
         return []
     unit = c.run.unit
@@ -3763,6 +3827,33 @@ def render_flows(c, top):
     return out
 
 
+def _hidden(findings, shown, args, C):
+    """The line that says --min-severity hid something.
+
+    It shapes the printout only: the verdict above, --csv, --json and
+    --exit-code all count every finding.  Without this line a report could
+    lead with a WARN and then list nothing under it.
+    """
+    n = len(findings) - len(shown)
+    if not n:
+        return []
+    return ["  %s" % C.dim("%d finding%s below %s not shown (--min-severity)"
+                           % (n, "" if n == 1 else "s", args.min_severity))]
+
+
+def _nothing_shown(findings, args):
+    """WHAT TO DO NEXT when --min-severity hid every finding with a fix:
+    not "nothing to chase", which would be the opposite of the verdict."""
+    hid = [f for f in findings if f.fix and f.severity != INFO]
+    if not hid:
+        return None
+    one = len(hid) == 1
+    return ("Nothing at %s or above to chase, but --min-severity hid %d "
+            "finding%s below it that the verdict counts -- run without it "
+            "to see %s." % (args.min_severity, len(hid), "" if one else "s",
+                            "it" if one else "them"))
+
+
 def render_human(c, findings, skipped, args, C):
     out = ["%s -- %d hosts, %d flows, %s"
            % (PROG, len(c.hosts), len(c.run.flows), c.run.describe()), ""]
@@ -3775,11 +3866,12 @@ def render_human(c, findings, skipped, args, C):
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
         out.append("  %s  %-15s %s" % (tag, f.rule.title, _wrap(f.say, 28)))
+    out += _hidden(findings, shown, args, C)
     if args.all:
         for r, why in skipped:
             out.append("  %s   %-15s %s" % (C.dim("skipped"), r.title,
                                             C.dim(_wrap(why, 28))))
-    if shown or args.all:
+    if shown or args.all or len(shown) < len(findings):
         out.append("")
     if not args.quiet:
         out += render_hardware(c)
@@ -3791,7 +3883,9 @@ def render_human(c, findings, skipped, args, C):
         out.append("")
     out.append("  %s" % C.bold("WHAT TO DO NEXT"))
     fixes = [f.fix for f in shown if f.fix and f.severity != INFO]
-    if not fixes:
+    if not fixes and _nothing_shown(findings, args):
+        out.append("    %s" % _wrap(_nothing_shown(findings, args), 4))
+    elif not fixes:
         out.append("    %s" % _wrap(
             "Nothing to chase: the run reached what its hardware allows.  "
             "Keep this run's --json: given to the next run as --baseline, "
@@ -4011,6 +4105,13 @@ def _meta_value(v):
     return v
 
 
+def _points(v):
+    """A change in points to one place, never "-0.0": a fall of 0.04 rounds
+    to no change, and the viewer paints a minus sign as a fall."""
+    text = "%.1f" % v
+    return "0.0" if text == "-0.0" else text
+
+
 def render_overlay(c, prefix, run_label, path):
     tests, peer_tests = overlay_tests(c)
     unit = c.run.unit
@@ -4059,7 +4160,7 @@ def render_overlay(c, prefix, run_label, path):
         if h.added_rtt is not None and c.idle is not None:
             sample("added_rtt", name, "%.0f" % h.added_rtt)
         if h.change is not None:
-            sample("change", name, "%.1f" % h.change, then="%.1f" % h.then)
+            sample("change", name, _points(h.change), then="%.1f" % h.then)
     for f in sorted(c.compared, key=lambda f: (f.src, f.dst, f.layer or "")):
         sample("peer_efficiency", f.src, "%.1f" % f.efficiency, peer=f.dst,
                layer=f.layer, limit=limit_text(f.limit, f.limit_on, c))
@@ -4067,7 +4168,7 @@ def render_overlay(c, prefix, run_label, path):
             sample("peer_added_rtt", f.src, "%.0f" % f.added_rtt, peer=f.dst,
                    layer=f.layer)
         if f.change is not None:
-            sample("peer_change", f.src, "%.1f" % f.change, peer=f.dst,
+            sample("peer_change", f.src, _points(f.change), peer=f.dst,
                    layer=f.layer, then="%.1f" % f.then)
     text = "\n".join(lines) + "\n"
     if path:
@@ -4085,7 +4186,7 @@ def ramp_verdict(m, findings):
     serious = [f for f in findings if f.severity in (CRITICAL, WARN)]
     if serious:
         f = serious[0]
-        return "%s: %s." % (LEADS[f.rule.id].rstrip("."), f.say)
+        return "%s: %s." % (_lead(f).rstrip("."), f.say)
     f = m.fleet
     if not f["reached"]:
         return ("The fleet kept up at every step, to %s per flow: its "
@@ -4148,11 +4249,12 @@ def render_ramp_human(m, findings, skipped, args, C):
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
         out.append("  %s  %-15s %s" % (tag, f.rule.title, _wrap(f.say, 28)))
+    out += _hidden(findings, shown, args, C)
     if args.all:
         for r, why in skipped:
             out.append("  %s   %-15s %s" % (C.dim("skipped"), r.title,
                                             C.dim(_wrap(why, 28))))
-    if shown or args.all:
+    if shown or args.all or len(shown) < len(findings):
         out.append("")
     if not args.quiet:
         width = max([len(s.label) for s in m.steps] + [4])
@@ -4178,7 +4280,9 @@ def render_ramp_human(m, findings, skipped, args, C):
     out.append("  %s" % C.bold("WHAT TO DO NEXT"))
     fixes = [f.fix for f in shown if f.fix and f.severity != INFO]
     fixes += [f.fix for f in shown if f.fix and f.severity == INFO]
-    if not fixes:
+    if not fixes and _nothing_shown(findings, args):
+        out.append("    %s" % _wrap(_nothing_shown(findings, args), 4))
+    elif not fixes:
         out.append("    %s" % _wrap(
             "Nothing to chase.  Keep this ramp's --json: its ceiling and "
             "knee are what the next ramp is compared with, and --predict "
@@ -4438,7 +4542,8 @@ def build_parser():
     p.add_argument("--layout", default=_env("LAYOUT"), metavar="FILE")
     p.add_argument("--mx", nargs="+", metavar="PATH")
     p.add_argument("--iperf", metavar="PATH")
-    p.add_argument("--iperf-mode", default=_env("IPERF_MODE"),
+    p.add_argument("--iperf-mode",
+                   default=_env_choice("IPERF_MODE", list(IPERF_MODES)),
                    choices=list(IPERF_MODES) + [None], metavar="MODE")
     p.add_argument("--idle", nargs="+", metavar="PATH")
     p.add_argument("--speeds", metavar="FILE")
@@ -4473,7 +4578,9 @@ def build_parser():
     p.add_argument("--flows", nargs="?", const="", metavar="PATH")
     p.add_argument("--csv", nargs="?", const="", metavar="PATH")
     p.add_argument("--json", nargs="?", const="", metavar="PATH")
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY",
+                                       ["info", "warn", "critical"], "info"),
                    choices=["info", "warn", "critical"])
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
