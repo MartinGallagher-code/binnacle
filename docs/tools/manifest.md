@@ -88,8 +88,9 @@ API — nothing is written, and the layout file is never modified.
 | `row[A,C]` | rows A and C |
 | `room[1]` | room 1 |
 | `r01u05,r01u07` | either of those two, by name |
+| `web[05-08]` | web05 to web08, by name — where `web` is not a kind in the layout |
 | `+gpu` | carries the tag, inherited ones included |
-| `role=tor` | an attribute; globs allowed, so `model=r76*` |
+| `role=tor` | an attribute; globs allowed, so `model=r76*` (`role=` is also [what counts](#what-counts-as-a-server)) |
 | `DH1/A/R01/u05` | a path, or any suffix of one — which may name more than one element |
 | `wr01r03*` | a glob against name, id or path |
 | `!+decom` | negated |
@@ -105,20 +106,32 @@ any leading letters ignored, then as a glob.
 
 Both range spellings work — `rack[1-3]` as the rest of this package writes a
 range, and `rack[1..3]` as the layout file does — because a reader should not
-have to know which side of that fence they are standing on. A plural kind is
-accepted where the singular exists, so `racks[1-3]` and `rack[1-3]` are the
-same question.
+have to know which side of that fence they are standing on. Either end may
+carry the same letters in front of its number, so `rack[r01-r04]` is the four
+r-numbered racks; different letters at the two ends (`rack[a01-b02]`) are not
+one range and are refused. A plural kind is accepted where the singular
+exists, so `racks[1-3]` and `rack[1-3]` are the same question.
 
-A kind the layout has never heard of is named rather than left as an empty
-answer, because *nothing matched* sends you off checking your rack numbers
-when the problem was the word in front of the bracket:
+The word in front of a bracket is a kind only when the layout has that kind.
+When it does not, the selector is a **range of names**, the way every other
+tool here reads a bracket: against the sample floor, which has no kind called
+`wr01r01u`, `wr01r01u[05-08]` is the four machines named `wr01r01u05` to
+`wr01r01u08`. Names are matched as a bare selector matches them — the name or
+the id, ignoring case — but without the forgiveness ids get, since a host
+name is spelled the one way. Where a word is both, the kind wins: write the
+names out, or a glob, to mean the hosts.
+
+When that comes back empty too, the word is named rather than left as an
+empty answer, because *nothing matched* sends you off checking your rack
+numbers when the problem was the word in front of the bracket:
 
 ```text
-[manifest] no cage in floor.dc -- it has dc, node, rack, room, row
+[manifest] no cage in floor.dc -- it has dc, node, rack, room, row -- and nothing in it is named cage[1]
 ```
 
 It is a report rather than a refusal, since one branch of an OR may
-legitimately name a kind this particular floor does not have.
+legitimately name a kind this particular floor does not have. It is said
+with `--count` too, beside the `0`.
 
 ## When the count is not what you expected
 
@@ -157,16 +170,16 @@ pipes.
 
 ```text
 $ manifest floor.dc 'room[1]' 'row[A]' --explain --count
-[manifest] explain: floor.dc, 373 element(s), role=server
+[manifest] explain: floor.dc, 373 elements, role=server
   1. room[1]
-       names 2 element(s); 373 -> 193 element(s)
+       names 2 elements; 373 -> 193 elements
        room  wr01     IAD1/wr01   <- by number, not by name
        room  gpu1     IAD1/gpu1   <- by number, not by name
   2. row[A]
-       names 2 element(s); 193 -> 102 element(s)
+       names 2 elements; 193 -> 102 elements
        row   A        IAD1/wr01/A
        row   A        IAD1/gpu1/A
-  = 88 server(s)
+  = 88 servers
 88
 ```
 
@@ -239,8 +252,27 @@ manifest floor.dc 'rack[1]' --role any      # everything in the rack
 `--role any` is also the quickest way to see the containers a selector
 picked out, since it stops filtering them away.
 
-`MANIFEST_ROLE` sets the default for `--role`, and `MANIFEST_LAYOUT` names the
-layout file when it is not given as the first argument (or with `--layout`).
+A selector that is nothing but `role=` asks the same question, so it answers
+it: `manifest floor.dc 'role=tor'` is the 18 switches, exactly as
+`--role tor` is, and a glob works there (`role=t*`). Filtering what it picked
+by the default role as well could only ever leave nothing. A `--role` given
+outright still filters on top of it, and the empty answer that makes names
+the roles that were there:
+
+```text
+$ manifest floor.dc 'role=tor' --role server
+[manifest] 18 elements matched, none of them role=server (they are role=tor) -- --role tor prints those, --role any prints them all
+```
+
+A negated one, `'!role=tor'`, only excludes, and leaves the role alone.
+
+`MANIFEST_ROLE` sets the default for `--role`; a `role=` selector answers in
+its place, as `--role` does. `MANIFEST_LAYOUT` names the layout file when it
+is not given as the first argument (or with `--layout`). A `.dc` file that is
+there, given first, is the layout even with `MANIFEST_LAYOUT` set — read as a
+selector it would name nothing, and an empty answer from the wrong building
+reads like a fact about this one. `--layout` and a `.dc` file first are two
+layouts, and refused.
 
 ## Where each one is
 
@@ -257,7 +289,12 @@ where they are, and an empty column for every machine in the fleet would be
 the wrong answer to give.
 
 `--path` prints the full path instead of the name, and `--count` prints how
-many matched and nothing else. `--sample` writes the example layout above.
+many matched and nothing else on stdout; a `0` still has its reason on
+stderr. `--sample` writes the example layout above.
+
+`--quiet` drops the notes and the summary from stderr, and nothing else: the
+answer on stdout and the exit status are the same either way. `--explain` is
+asked for outright, so it still prints.
 
 ## Exit status
 
