@@ -12,35 +12,51 @@ Usage: logtriage.py FILE [FILE...]        rank what is interesting
        logtriage.py --parse 'LINE'        show how one line is split up
 
 Options:
-  --top N              how many templates to show            (10)
+  --top N              how many templates to show     (LOGTRIAGE_TOP, 10)
   --min-count N        ignore templates seen fewer times     (1)
-  --min-severity L     info | warn | error | crit
+  --min-severity L     info | warn | error | crit: ignore templates below L.
+                       Both are filters: the CSV and JSON lose the same
+                       templates the report does
   --split F            fraction of the log that is baseline  (0.5)
-  --split-at TIME      baseline is everything before TIME (HH:MM, ISO,
-                       or a relative -30m / -2h)
+  --split-at TIME      baseline is everything before TIME: HH:MM on the
+                       day the log ends, ISO, or -30m / -2h back from its
+                       last record
   --baseline FILE      use a separate reference log instead of splitting
+                                                      (LOGTRIAGE_BASELINE)
   --baseline-templates FILE   load a saved template digest as the baseline
   --save-templates FILE       write a template digest for next time
-  --since T / --until T       only consider records in this window
+  --since T / --until T       only consider records in this window.  Read
+                       before the log is, so by this machine's clock:
+                       HH:MM is today and -30m is back from now
   --bucket S           seconds per time bucket (default: chosen to fit)
+                                                        (LOGTRIAGE_BUCKET)
   --burst-factor N     peak/mean ratio that counts as a burst   (5)
   --weights K=V,...    sev, novel, burst, freq  (default 3,3,2,1)
+                                                       (LOGTRIAGE_WEIGHTS)
   --by program|none    keep templates from different programs apart (program)
   --multiline auto|off attach stack traces to the line above    (auto)
   --rule 'RE=>NAME'    mask something of your own, before the built-ins
   --keep-paths / --keep-quoted / --keep-numbers   turn off a built-in mask
-  --max-templates N    memory guard; the rest are pooled       (20000)
-  --max-template-len N truncate a template at this many chars   (512)
+  --max-templates N    memory guard; the rest are pooled
+                                         (LOGTRIAGE_MAX_TEMPLATES, 20000)
+  --max-template-len N truncate a template, in the report too, at this
+                       many chars                              (512)
   --example-len N      how much of an example line to keep     (300)
   --csv [PATH] / --json [PATH]
-                       stdout if PATH is - or left out
+                       stdout if PATH is - or left out, and then nothing
+                       else goes there; written to a file, the report
+                       still prints.  Never over an input or a log
   --ascii              plain sparklines (automatic when LANG is C/POSIX)
+
+A time with Z or an offset is read as written, one without as local time
+here.  A flag replaces its environment variable; it does not add to it.
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/logtriage.html
 """
 
 import argparse
 import bz2
+import calendar
 import csv
 import glob as globmod
 import gzip
@@ -161,6 +177,20 @@ def _env(name, default=None):
     return v if v not in (None, "") else default
 
 
+def _env_num(name, default, cast=float):
+    """A number from the environment, or a refusal that names where it
+    came from.  Read while the parser is built, so a bad one used to be a
+    traceback -- even for --help, which is the command you reach for to
+    find out what went wrong."""
+    raw = _env(name)
+    if raw is None:
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        die("LOGTRIAGE_%s is not a number: %r" % (name, raw))
+
+
 # ---------------------------------------------------------------------------
 # Masking
 # ---------------------------------------------------------------------------
@@ -226,6 +256,14 @@ BASE_MASKS = [
     ("path", re.compile(r"(?<![\w])/[\w./@+-]{2,}"), "<PATH>"),
     ("hex", re.compile(r"\b0x[0-9a-fA-F]+\b|\b[0-9a-fA-F]{8,}\b"), "<HEX>"),
     ("quoted", re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"), "<STR>"),
+    # A duration written as one word -- HikariCP's `1m4s818ms`, Go's
+    # `1h2m3.5s` -- has no boundary between its parts, so the unit and
+    # number rules below cannot start inside it and it went through
+    # whole: every timeout a template of its own.  Two parts at least,
+    # so a lone `5s` is still the unit rule's.  The two-letter units come
+    # first, or `ms` would be read as a minute and an `s` left over.
+    ("duration", re.compile(
+        r"\b(?:\d+(?:\.\d+)?(?:ms|us|ns|h|m|s|d)){2,}\b"), "<DUR>"),
     ("unit", re.compile(
         r"\b\d+(?:\.\d+)?\s?(?:ns|us|ms|sec|s|min|m|h|[kKMGTP]i?B?)\b"),
      "<NUM><UNIT>"),
@@ -295,6 +333,15 @@ P_DMESG = re.compile(r"^\[\s*(?P<mono>\d+\.\d{6})\]\s(?P<msg>.*)$")
 P_CLF = re.compile(
     r"^(?P<ip>\S+) \S+ \S+ \[(?P<ts>[^\]]+)\] \"(?P<msg>[^\"]*)\" "
     r"(?P<code>\d{3}) (?P<size>\S+)")
+# A line that opens with an ISO time and then does not go on as
+# `program: message` -- Logback's `2026-01-07 12:00:00.123 [main] ERROR`,
+# Python logging's comma before the milliseconds, a bracketed log4j stamp.
+# It used to be a bare line with no time at all, so the record a Java
+# stack trace hangs off had none either.  The message is left whole, as a
+# bare line's is, so a template keeps the id it always had.
+P_ISO_LEAD = re.compile(
+    r"^\[?(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?)\]?(?=\s|$)")
 
 Record = None
 
@@ -337,6 +384,12 @@ def parse_line(line, base_year=None):
         return (_parse_ts_any(m.group("ts")), m.group("host"),
                 m.group("prog"), m.group("pid"), m.group("msg"), "iso")
 
+    m = P_ISO_LEAD.match(line)
+    if m:
+        ts = _parse_ts_any(m.group("ts"))
+        if ts is not None:
+            return ts, None, None, None, line, "iso"
+
     m = P_SYSLOG.match(line)
     if m:
         ts = _syslog_ts(m.group("mon"), m.group("day"), m.group("time"),
@@ -361,15 +414,48 @@ def parse_line(line, base_year=None):
     return None, None, None, None, line, "bare"
 
 
+ISO_TS = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?)?"
+    r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$")
+
+
+def _zone_offset(zone):
+    """Seconds east of UTC for `Z`, `+01:00`, `+0100` or `-05`."""
+    if zone in ("Z", "z"):
+        return 0
+    digits = zone[1:].replace(":", "")
+    off = int(digits[:2]) * 3600 + int(digits[2:4] or 0) * 60
+    return -off if zone[0] == "-" else off
+
+
 def _parse_ts_any(s):
-    s = s.strip().rstrip("Z")
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
-                "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
-                "%a %b %d %H:%M:%S %Y"):
+    """An epoch second for any of the times a log line carries.
+
+    A `Z` or an offset says which moment it is, and is honoured: it used
+    to be dropped, so `12:00:00Z` was read as noon *here*, and the same
+    log gave different answers on machines in different zones.  A time
+    with no zone is local, which is what a log written on this box means.
+    Fractions of a second are dropped, as they always were: the buckets
+    are a second at their finest.
+    """
+    s = s.strip()
+    m = ISO_TS.match(s)
+    if m:
         try:
-            return time.mktime(datetime.strptime(s[:26], fmt).timetuple())
+            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                          int(m.group(4) or 0), int(m.group(5) or 0),
+                          int(m.group(6) or 0))
+            if m.group(7):
+                return float(calendar.timegm(dt.timetuple())
+                             - _zone_offset(m.group(7)))
+            return time.mktime(dt.timetuple())
         except (ValueError, OverflowError):
-            continue
+            return None
+    try:
+        return time.mktime(datetime.strptime(
+            s, "%a %b %d %H:%M:%S %Y").timetuple())
+    except (ValueError, OverflowError):
+        pass
     # Numeric epoch (seconds, milliseconds or nanoseconds).
     try:
         v = float(s)
@@ -381,14 +467,6 @@ def _parse_ts_any(s):
             return v
     except ValueError:
         pass
-    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2}):(\d{2})", s)
-    if m:
-        try:
-            d = datetime.strptime(m.group(1), "%Y-%m-%d")
-            return time.mktime(d.timetuple()) + int(m.group(2)) * 3600 \
-                + int(m.group(3)) * 60 + int(m.group(4))
-        except ValueError:
-            pass
     return None
 
 
@@ -404,10 +482,18 @@ def _syslog_ts(mon, day, clock, base_year):
 
 
 def _parse_clf(s):
+    """`07/Jan/2026:12:00:00 +0000` -- the offset is part of the time."""
+    parts = s.split()
     try:
-        return time.mktime(datetime.strptime(s.split()[0],
-                                             "%d/%b/%Y:%H:%M:%S").timetuple())
+        dt = datetime.strptime(parts[0], "%d/%b/%Y:%H:%M:%S")
     except (ValueError, IndexError):
+        return None
+    try:
+        if len(parts) > 1 and re.match(r"^[+-]\d{4}$", parts[1]):
+            return float(calendar.timegm(dt.timetuple())
+                         - _zone_offset(parts[1]))
+        return time.mktime(dt.timetuple())
+    except (ValueError, OverflowError):
         return None
 
 
@@ -437,6 +523,33 @@ def is_continuation(line):
     return False
 
 
+# The line that names the exception, which Logback, log4j and Python's
+# logging all print flush left, between the timed line that logged it and
+# the indented frames: `java.lang.OutOfMemoryError: Java heap space`,
+# `Exception in thread "main" ...`, `ValueError: bad`.  Unindented, it
+# matched nothing above, so it became a record of its own -- with no time,
+# carrying the frames -- and the ERROR line it belonged to kept none of
+# them.
+EXCEPTION_LINE = re.compile(
+    r"^(?:Exception in thread \"[^\"]*\" )?"
+    r"(?:[A-Za-z_][\w$]*\.)*"
+    r"(?:[A-Z][\w$]*(?:Exception|Error|Throwable)|Exception|Throwable)"
+    r"(?::\s|:?$)")
+
+
+def is_exception_line(line, after_timed):
+    """An exception's name, belonging to the timed record above it.
+
+    Only after a record that carried a time, and only for a line with no
+    prefix of its own: a log of untimed lines has nothing to say which
+    record a flush-left line belongs to, and guessing there would merge
+    records that were separate.
+    """
+    if not after_timed or not EXCEPTION_LINE.match(line):
+        return False
+    return parse_line(line)[5] == "bare"
+
+
 # ---------------------------------------------------------------------------
 # Severity
 # ---------------------------------------------------------------------------
@@ -444,22 +557,67 @@ def is_continuation(line):
 SEV_NAMES = {0: "info", 1: "warn", 2: "error", 3: "crit"}
 SEV_LEVELS = {"info": 0, "warn": 1, "error": 2, "crit": 3}
 
+# What a line says about itself when it has no level: words anywhere in
+# it.  Bounded at the front where a stem is enough (`throttl`, `deprecat`)
+# and at both ends where it is not -- `slow` with no boundary after it made
+# the kernel's `__alloc_pages_slowpath` a warning.
 SEV_PATTERNS = [
     (3, re.compile(
         r"\bpanic\b|\boops\b|BUG:|segfault|general protection|oom-kill|"
-        r"out of memory|I/O error|corrupt|kernel NULL|call trace|"
+        r"out ?of ?memory|I/O error|corrupt|kernel NULL|call trace|"
         r"\bemerg\b|\bfatal\b|\balert\b", re.I)),
     (2, re.compile(
-        r"\berror\b|\berr\b|\bfail(?:ed|ure|s)?\b|refused|denied|"
-        r"timed? ?out|unreachable|cannot|can't|unable to|no space|"
-        r"too many open files|\bcrit\b|exception|rejected|aborted", re.I)),
+        r"\berror\b|\berr\b|\bfail(?:ed|ure|s)?\b|\brefused\b|\bdenied\b|"
+        r"\btimed? ?out\b|\bunreachable\b|\bcannot\b|\bcan't\b|"
+        r"\bunable to\b|\bno space\b|too many open files|\bcrit\b|"
+        r"exception|\brejected\b|\baborted\b", re.I)),
+    # A class named for an error -- `IllegalStateError`, `KeyError` -- with
+    # the case kept, so it is the name and not the word inside another.
+    (2, re.compile(r"[a-z]Error\b")),
     (1, re.compile(
-        r"\bwarn(?:ing)?\b|deprecat|retry|retrying|slow|throttl|degraded|"
-        r"backoff|\bnotice\b", re.I)),
+        r"\bwarn(?:ing)?\b|\bdeprecat|\bretr(?:y|ying|ies|ied)\b|"
+        r"\bslow(?:er|ly|down)?\b|\bthrottl|\bdegraded\b|\bback-?off\b|"
+        r"\bnotice\b", re.I)),
 ]
+
+# The level a record declares, which outranks every word in its message:
+# a WARN that names an `SQLException` is the warning its author said it
+# was.  Upper case, as loggers print it, or any case where it is set apart
+# as a level -- `[error]`, `[core:warn]`, `level=error` -- since a lower-case
+# `error` loose in a sentence is a word and not a level.
+LEVELS = {
+    "TRACE": 0, "DEBUG": 0, "INFO": 0,
+    "NOTICE": 1, "WARN": 1, "WARNING": 1,
+    "ERR": 2, "ERROR": 2, "SEVERE": 2,
+    "CRIT": 3, "CRITICAL": 3, "FATAL": 3, "ALERT": 3, "EMERG": 3,
+    "EMERGENCY": 3, "PANIC": 3,
+}
+LEVEL_KV = re.compile(r"\b(?:level|lvl|severity)=\"?([A-Za-z]+)", re.I)
+# How far in a level is looked for, in words.  A level sits at the front
+# of a record -- sixth is Python logging's `date time - name - LEVEL` --
+# and a capitalised word deep in a message is that message's business.
+LEVEL_LOOK = 6
+
+
+def level_of(first_line):
+    """The severity a record's own level word gives it, or None."""
+    m = LEVEL_KV.search(first_line)
+    if m and m.group(1).upper() in LEVELS:
+        return LEVELS[m.group(1).upper()]
+    for tok in first_line.split(None, LEVEL_LOOK)[:LEVEL_LOOK]:
+        bare = tok.strip("[]()<>:,|")
+        set_apart = tok[:1] in "[(<"
+        for word in (bare, bare.split(":")[0], bare.split(":")[-1]):
+            if word.upper() in LEVELS and (word.isupper() or set_apart):
+                return LEVELS[word.upper()]
+    return None
 
 
 def severity_of(raw):
+    """The level word when the record has one, its words when it has not."""
+    level = level_of(raw.split("\n", 1)[0])
+    if level is not None:
+        return level
     for level, rx in SEV_PATTERNS:
         if rx.search(raw):
             return level
@@ -524,6 +682,10 @@ class Counter(object):
         self.min_ts = None
         self.max_ts = None
         self.formats = {}
+        # Records --since/--until left out, so a run that kept none can
+        # say why rather than calling the log empty.
+        self.windowed = 0
+        self.span_early = self.span_late = 0.0
 
     # -- bucketing ---------------------------------------------------------
     def _bucket(self, ts):
@@ -600,10 +762,18 @@ class Counter(object):
         return None
 
     def apply_split(self):
+        """Count each template before and after the cut, and how long
+        each side is -- so novelty can compare rates rather than counts.
+        A cut at `-30m` in a day-long log puts a day on one side and half
+        an hour on the other, and forty before and ten after is then a
+        rise of twelve times, not a fall."""
         cut = self.split_point()
         if cut is None:
             # No usable clock: split by record index instead, and say so.
+            # The records themselves are the clock.
             cut_idx = int(self.n_records * self.args.split)
+            self.span_early = float(cut_idx)
+            self.span_late = float(self.n_records - cut_idx)
             for t in self.templates.values():
                 if t.last_idx is not None and t.last_idx <= cut_idx:
                     t.early, t.late = t.count, 0
@@ -612,16 +782,27 @@ class Counter(object):
                 else:
                     t.early = t.late = t.count // 2
             return None
+        self.span_early = max(0.0, cut - self.min_ts)
+        self.span_late = max(0.0, self.max_ts - cut)
         for t in self.templates.values():
-            early = late = 0
-            for b, n in t.buckets.items():
-                bts = (self.bucket_origin or 0) + b * self.bucket_width
-                if bts < cut:
-                    early += n
-                else:
-                    late += n
+            timed = sum(t.buckets.values())
             if not t.buckets:
                 early, late = t.count, 0
+            elif t.first >= cut:
+                # Exact, not by bucket: a bucket that starts before the cut
+                # and holds a record after it would otherwise call a
+                # template that is entirely new one that was seen before.
+                early, late = 0, timed
+            elif t.last < cut:
+                early, late = timed, 0
+            else:
+                early = late = 0
+                for b, n in t.buckets.items():
+                    bts = (self.bucket_origin or 0) + b * self.bucket_width
+                    if bts < cut:
+                        early += n
+                    else:
+                        late += n
             t.early, t.late = early, late
         return cut
 
@@ -703,7 +884,8 @@ def feed(counter, paths, args):
             for line in fh:
                 counter.n_lines += 1
                 if args.multiline == "auto" and pending_raw is not None and \
-                        is_continuation(line):
+                        (is_continuation(line) or is_exception_line(
+                            line, pending_ts is not None)):
                     # Keep the top frame only: it is what distinguishes one
                     # call site from another, and the rest is noise.
                     if pending_raw.count("\n") < 2:
@@ -733,9 +915,9 @@ def feed(counter, paths, args):
 
 def _emit(counter, ts, raw, prog, args):
     if ts is not None:
-        if args.since_epoch and ts < args.since_epoch:
-            return
-        if args.until_epoch and ts > args.until_epoch:
+        if (args.since_epoch and ts < args.since_epoch) or \
+                (args.until_epoch and ts > args.until_epoch):
+            counter.windowed += 1
             return
     counter.add(ts, raw, prog)
 
@@ -757,20 +939,34 @@ def score_templates(counter, baseline, args):
         if t.sev < args.min_severity_level:
             continue
 
+        # NEW is a claim -- "not seen before" -- so it is made only when
+        # the baseline holds none at all.  It used to be any novelty over
+        # 0.99, which a template seen once before and 186 times after
+        # reached, and the report then dated "not seen before" to that
+        # once.  Novelty itself still scores a steep rise nearly as high
+        # as a new arrival; it is the tag that has to be true.
         if baseline is not None:
             base = baseline.get(t.tid, 0)
+            new = base == 0
             if base == 0:
                 novel = 1.0
             else:
                 novel = max(0.0, 1.0 - (base / float(t.count)))
         else:
             early, late = t.early, t.late
+            new = late > 0 and early == 0
             if late == 0:
                 novel = 0.0
             elif early == 0:
                 novel = 1.0
             else:
-                novel = max(0.0, 1.0 - (early / float(late)))
+                # Rates, not counts: the two sides of a cut are rarely the
+                # same length.  Where one has no length to speak of, the
+                # counts are all there is.
+                se, sl = counter.span_early, counter.span_late
+                ratio = ((early / se) / (late / sl) if se > 0 and sl > 0
+                         else early / float(late))
+                novel = max(0.0, 1.0 - ratio)
 
         burst = 0.0
         bf = 0.0
@@ -789,15 +985,29 @@ def score_templates(counter, baseline, args):
         score = (w["sev"] * (t.sev / 3.0) + w["novel"] * novel
                  + w["burst"] * burst + w["freq"] * freq)
         rows.append({"t": t, "score": score, "novel": novel, "burst": burst,
-                     "burst_factor": bf, "freq": freq})
+                     "burst_factor": bf, "freq": freq, "new": new})
     rows.sort(key=lambda r: -r["score"])
     return rows
 
 
-def sparkline(t, counter, ascii_mode):
+def time_axis(counter):
+    """The first and last bucket of the whole log: one axis for every row.
+
+    Each sparkline used to run from its own template's first occurrence
+    to its last, so a burst at 14:21 and a burst at 03:00 drew the same
+    shape and the rows could not be read against each other -- which is
+    the reason to draw them one above another.
+    """
+    keys = [b for t in counter.templates.values() for b in t.buckets]
+    if not keys:
+        return None
+    return min(keys), max(keys)
+
+
+def sparkline(t, counter, ascii_mode, axis=None):
     if not t.buckets:
         return ""
-    lo, hi = min(t.buckets), max(t.buckets)
+    lo, hi = axis or (min(t.buckets), max(t.buckets))
     span = max(1, hi - lo + 1)
     step = max(1, int(math.ceil(span / float(SPARK_COLS))))
     cols = []
@@ -816,13 +1026,46 @@ def sparkline(t, counter, ascii_mode):
 # Output
 # ---------------------------------------------------------------------------
 
+# Set once the log is read: whether its records fall on more than one day.
+# A time alone is ambiguous the moment they do -- "23:50 -> 00:03" could be
+# thirteen minutes or a day and thirteen minutes -- so every time printed
+# then carries its date as well.
+_DATED = [False]
+
+
 def fmt_time(ts, idx=None):
     if ts is None:
         return "#%s" % (idx if idx is not None else "?")
     try:
-        return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        return datetime.fromtimestamp(ts).strftime(
+            "%Y-%m-%d %H:%M:%S" if _DATED[0] else "%H:%M:%S")
     except (ValueError, OSError, OverflowError):
         return "?"
+
+
+def date_times_if_needed(counter):
+    """Turn dates on when the log's first and last records differ in day."""
+    _DATED[0] = False
+    if counter.min_ts is None or counter.max_ts is None:
+        return
+    try:
+        _DATED[0] = (datetime.fromtimestamp(counter.min_ts).date()
+                     != datetime.fromtimestamp(counter.max_ts).date())
+    except (ValueError, OSError, OverflowError):
+        pass
+
+
+def _plural(n, word, many=None):
+    return "%s %s" % ("{:,}".format(n),
+                      word if n == 1 else (many or word + "s"))
+
+
+_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven",
+          "eight", "nine", "ten"]
+
+
+def _count_word(n):
+    return _WORDS[n] if 0 <= n < len(_WORDS) else str(n)
 
 
 def render_human(counter, rows, cut, args):
@@ -831,15 +1074,21 @@ def render_human(counter, rows, cut, args):
     if counter.min_ts and counter.max_ts:
         span = "%s -> %s" % (fmt_time(counter.min_ts),
                              fmt_time(counter.max_ts))
-    out.append("%s -- %s, %s lines, %s templates%s"
-               % (PROG, args.source_label, "{:,}".format(counter.n_lines),
-                  "{:,}".format(len(counter.templates)),
+    out.append("%s -- %s, %s, %s%s"
+               % (PROG, args.source_label, _plural(counter.n_lines, "line"),
+                  _plural(len(counter.templates), "template"),
                   ", " + span if span else ""))
-    base_desc = ("baseline: %s" % args.baseline) if args.baseline else (
-        "baseline: everything before %s" % fmt_time(cut) if cut
-        else "baseline: first %d%% by line number" % int(args.split * 100))
+    if args.baseline_templates:
+        base_desc = "baseline: the templates saved in %s" \
+            % args.baseline_templates
+    elif args.baseline:
+        base_desc = "baseline: %s" % args.baseline
+    elif cut:
+        base_desc = "baseline: everything before %s" % fmt_time(cut)
+    else:
+        base_desc = "baseline: first %d%% by line number" % int(args.split * 100)
     out.append("             %s, buckets %s"
-               % (base_desc, _fmt_bucket(counter.bucket_width)))
+               % (base_desc, fmt_span(counter.bucket_width)))
     if counter.no_ts and counter.no_ts == counter.n_records:
         out.append("             no timestamps found -- ordering by line "
                    "number")
@@ -864,26 +1113,25 @@ def render_human(counter, rows, cut, args):
                    "--min-severity.")
         return "\n".join(out)
 
+    axis = time_axis(counter)
     for i, r in enumerate(rows[:args.top], 1):
         t = r["t"]
-        tags = []
-        if r["novel"] >= 0.99:
-            tags.append("NEW")
-        elif r["novel"] >= 0.5:
-            tags.append("RISING")
-        tag = " ".join(tags)
+        tag = "NEW" if r["new"] else ("RISING" if r["novel"] >= 0.5 else "")
         out.append("  #%-2d score %-5.1f %-7s sev=%-6s %sx %s"
                    % (i, r["score"], tag, SEV_NAMES[t.sev],
                       "{:,}".format(t.count),
-                      sparkline(t, counter, args.ascii)))
+                      sparkline(t, counter, args.ascii, axis)))
         prog = ("%s: " % t.program) if t.program else ""
-        out.append("      %s%s" % (prog, t.key[:200]))
+        # Whole: the key is already cut at --max-template-len, and a
+        # second, shorter cut here hid the end of exactly the templates
+        # that had been given room for one.
+        out.append("      %s%s" % (prog, t.key))
         detail = "      first %s   last %s" % (
             fmt_time(t.first, t.first_idx), fmt_time(t.last, t.last_idx))
         if r["burst"] > 0:
             detail += "   burst %.0fx" % r["burst_factor"]
         out.append(detail)
-        if r["novel"] >= 0.99 and t.first is not None:
+        if r["new"] and t.first is not None:
             out.append("      not seen before %s; %s since"
                        % (fmt_time(t.first), "{:,}".format(t.count)))
         out.append("")
@@ -901,12 +1149,22 @@ def render_human(counter, rows, cut, args):
     return "\n".join(out)
 
 
-def _fmt_bucket(w):
-    if w >= 3600:
-        return "%gh" % (w / 3600.0)
-    if w >= 60:
-        return "%gm" % (w / 60.0)
-    return "%gs" % w
+def fmt_span(secs):
+    """A width a person reads at a glance: `8m32s`, not `8.53333m`.
+
+    Bucket widths double from a second, so past a minute they are almost
+    never a round number of anything, and `%g` of the minutes printed
+    the fraction to six places.
+    """
+    if secs < 60:
+        return "%gs" % secs if secs != int(secs) else "%ds" % secs
+    secs = int(round(secs))
+    if secs < 3600:
+        m, s = divmod(secs, 60)
+        return "%dm%02ds" % (m, s) if s else "%dm" % m
+    h, rest = divmod(secs, 3600)
+    m = rest // 60
+    return "%dh%02dm" % (h, m) if m else "%dh" % h
 
 
 def _hints(counter, rows, args):
@@ -915,7 +1173,8 @@ def _hints(counter, rows, args):
     with no novelty is almost always background noise."""
     out = ["  WHAT TO DO NEXT"]
     top = rows[:args.top]
-    news = [r for r in top if r["novel"] >= 0.99 and r["t"].first is not None]
+    fresh = [r for r in top if r["new"]]
+    news = [r for r in fresh if r["t"].first is not None]
 
     grouped = []
     if len(news) >= 2:
@@ -934,19 +1193,26 @@ def _hints(counter, rows, args):
 
     if grouped:
         c = grouped[0]
-        names = " and ".join("#%d" % (rows.index(r) + 1) for r in c[:3])
+        marks = ["#%d" % (rows.index(r) + 1) for r in c]
+        if len(marks) > 3:
+            names = "%s and %d more" % (", ".join(marks[:3]), len(marks) - 3)
+        else:
+            names = " and ".join(marks)
         out.append("    * %s start within %s of each other. Read them as one "
-                   "event rather than three: the first one is the cause and "
+                   "event rather than %s: the first one is the cause and "
                    "the others are what it broke."
-                   % (names, _fmt_bucket(max(counter.bucket_width * 2, 120))))
+                   % (names, fmt_span(max(counter.bucket_width * 2, 120)),
+                      _count_word(len(c))))
         out.append("      Earliest is at %s -- start there."
                    % fmt_time(c[0]["t"].first))
-    elif news:
-        r = news[0]
-        out.append("    * #%d is new in this window (%s occurrences from %s). "
+    elif fresh:
+        r = fresh[0]
+        when = (" from %s" % fmt_time(r["t"].first)
+                if r["t"].first is not None else "")
+        out.append("    * #%d is new in this window (%s%s). "
                    "That is the thing that changed."
-                   % (rows.index(r) + 1, "{:,}".format(r["t"].count),
-                      fmt_time(r["t"].first)))
+                   % (rows.index(r) + 1,
+                      _plural(r["t"].count, "occurrence"), when))
 
     noisy = [r for r in top
              if r["novel"] < 0.2 and r["freq"] > 0.8 and r["t"].count > 1000]
@@ -957,12 +1223,35 @@ def _hints(counter, rows, args):
                    "listed because of its volume."
                    % (rows.index(r) + 1, "{:,}".format(r["t"].count)))
 
-    if not news and not grouped:
-        out.append("    * Nothing here is new relative to the baseline: this "
-                   "log looks the same at the end as at the start.")
-        out.append("      If you know when the trouble started, say so and "
-                   "the comparison gets sharper:  %s ... --split-at HH:MM"
-                   % PROG)
+    if not fresh:
+        # "Nothing is new" is a claim about the whole ranking, not about
+        # the rows --top let through: with --top 3 it used to be said of a
+        # log whose fourth row was new.
+        below = [r for r in rows[args.top:] if r["new"]]
+        if below:
+            k = rows.index(below[0]) + 1
+            out.append("    * Nothing in the top %d is new, but %s further "
+                       "down %s: the first is #%d, and --top %d shows it."
+                       % (args.top, _plural(len(below), "template"),
+                          "is" if len(below) == 1 else "are", k, k))
+        elif args.baseline_templates or args.baseline:
+            out.append("    * Nothing here is new relative to the baseline: "
+                       "every template in this log is in %s as well."
+                       % (args.baseline_templates or args.baseline))
+            out.append("      What changed is in how often, if anywhere: "
+                       "look for RISING.")
+        elif args.split_at:
+            out.append("    * Nothing here is new relative to the baseline: "
+                       "everything after %s was already there before it."
+                       % fmt_time(args.split_at_epoch))
+            out.append("      If the trouble began earlier than that, move "
+                       "--split-at back.")
+        else:
+            out.append("    * Nothing here is new relative to the baseline: "
+                       "this log looks the same at the end as at the start.")
+            out.append("      If you know when the trouble started, say so "
+                       "and the comparison gets sharper:  %s ... "
+                       "--split-at HH:MM" % PROG)
     if counter.no_ts and counter.no_ts == counter.n_records:
         out.append("    * These lines carry no timestamps, so first/last are "
                    "line numbers and bursts cannot be detected.")
@@ -986,8 +1275,11 @@ def render_csv(counter, rows, path):
             w.writerow({
                 "template_id": t.tid, "rank": i, "count": t.count,
                 "pct": "%.3f" % (t.count * 100.0 / total),
-                "first_seen": ("%.0f" % t.first) if t.first else t.first_idx,
-                "last_seen": ("%.0f" % t.last) if t.last else t.last_idx,
+                # Blank when the template has no time, as everywhere here:
+                # a record number in a column of epoch seconds read as a
+                # moment in 1970.
+                "first_seen": ("%.0f" % t.first) if t.first is not None else "",
+                "last_seen": ("%.0f" % t.last) if t.last is not None else "",
                 "severity": SEV_NAMES[t.sev], "program": t.program or "",
                 "novel": "%.3f" % r["novel"],
                 "burst_factor": "%.1f" % r["burst_factor"],
@@ -1029,7 +1321,7 @@ def render_json(counter, rows, path):
 def save_templates(counter, path):
     with io.open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh, lineterminator="\n")
-        w.writerow(["template_id", "count", "program", "example"])
+        w.writerow(DIGEST_FIELDS)
         for t in sorted(counter.templates.values(), key=lambda x: -x.count):
             w.writerow([t.tid, t.count, t.program or "", t.example])
 
@@ -1052,8 +1344,13 @@ def load_templates(path):
 # CLI
 # ---------------------------------------------------------------------------
 
-def parse_when(s, ref=None):
-    """'14:20', an ISO stamp, or a relative '-30m' / '-2h'."""
+def parse_when(s, ref=None, flag="a time"):
+    """'14:20', an ISO stamp, or a relative '-30m' / '-2h'.
+
+    REF is the moment the relative forms count back from and whose day a
+    bare clock time falls on: the log's last record for --split-at, and
+    for --since/--until -- read before there is a log to look at -- now.
+    """
     if not s:
         return None
     s = s.strip()
@@ -1064,29 +1361,41 @@ def parse_when(s, ref=None):
     m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
     if m:
         base = datetime.fromtimestamp(ref or time.time())
-        dt = base.replace(hour=int(m.group(1)), minute=int(m.group(2)),
-                          second=int(m.group(3) or 0), microsecond=0)
-        return time.mktime(dt.timetuple())
-    v = _parse_ts_any(s)
+        try:
+            dt = base.replace(hour=int(m.group(1)), minute=int(m.group(2)),
+                              second=int(m.group(3) or 0), microsecond=0)
+        except ValueError:
+            # 25:00 is the shape of a time and not one.  It reached the
+            # clock arithmetic and came back as a traceback.
+            dt = None
+        if dt is not None:
+            return time.mktime(dt.timetuple())
+        v = None
+    else:
+        v = _parse_ts_any(s)
     if v is None:
-        die("cannot understand time %r (try HH:MM, an ISO stamp, or -30m)" % s)
+        die("cannot understand time %r for %s (try HH:MM, an ISO stamp, "
+            "or -30m)" % (s, flag))
     return v
 
 
-def parse_weights(s):
+def parse_weights(s, source="--weights"):
+    """SOURCE is where S came from -- the flag, or LOGTRIAGE_WEIGHTS -- so
+    a refusal says which one to go and fix."""
     w = {"sev": 3.0, "novel": 3.0, "burst": 2.0, "freq": 1.0}
     if not s:
         return w
     for part in s.split(","):
         if "=" not in part:
-            die("--weights wants k=v pairs, got %r" % part)
+            die("%s wants k=v pairs, got %r" % (source, part))
         k, v = part.split("=", 1)
         if k.strip() not in w:
-            die("unknown weight %r (want sev, novel, burst or freq)" % k)
+            die("%s: unknown weight %r (want sev, novel, burst or freq)"
+                % (source, k))
         try:
             w[k.strip()] = float(v)
         except ValueError:
-            die("weight %r is not a number" % v)
+            die("%s: weight %r is not a number" % (source, v))
     return w
 
 
@@ -1103,7 +1412,7 @@ def build_parser():
                        "This is free software: you are free to change and redistribute it.\n"
                        "There is no warranty, to the extent permitted by law."
                    ) % (PROG, VERSION))
-    p.add_argument("--top", type=int, default=int(_env("TOP", 10)))
+    p.add_argument("--top", type=int, default=_env_num("TOP", 10, int))
     p.add_argument("--min-count", type=int, default=1)
     p.add_argument("--min-severity", default="info",
                    choices=["info", "warn", "error", "crit"])
@@ -1114,9 +1423,11 @@ def build_parser():
     p.add_argument("--save-templates")
     p.add_argument("--since")
     p.add_argument("--until")
-    p.add_argument("--bucket", type=float, default=_env("BUCKET"))
+    p.add_argument("--bucket", type=float, default=_env_num("BUCKET", None))
     p.add_argument("--burst-factor", type=float, default=5.0)
-    p.add_argument("--weights", default=_env("WEIGHTS"))
+    # Left unset here and read in _main, so a bad value can be refused
+    # under the name it came from.
+    p.add_argument("--weights")
     p.add_argument("--by", default="program", choices=["program", "none"])
     p.add_argument("--multiline", default="auto", choices=["auto", "off"])
     p.add_argument("--rule", action="append", metavar="RE=>NAME")
@@ -1125,7 +1436,7 @@ def build_parser():
     p.add_argument("--keep-numbers", action="store_true")
     p.add_argument("--max-template-len", type=int, default=512)
     p.add_argument("--max-templates", type=int,
-                   default=int(_env("MAX_TEMPLATES", 20000)))
+                   default=_env_num("MAX_TEMPLATES", 20000, int))
     p.add_argument("--example-len", type=int, default=300)
     p.add_argument("--csv", nargs="?", const="", metavar="PATH")
     p.add_argument("--json", nargs="?", const="", metavar="PATH")
@@ -1164,6 +1475,101 @@ def glue_relative_times(argv, options):
 TIME_OPTIONS = ("--since", "--until", "--split-at")
 
 
+# ---------------------------------------------------------------------------
+# Never write over a log
+# ---------------------------------------------------------------------------
+#
+# --csv and --json take an optional path, so `logtriage --csv app.log` is
+# app.log as the place to write and stdin as the log -- and with anything
+# on stdin, the CSV went over app.log.  A tool for reading logs must never
+# be the thing that destroyed one.
+#
+# Reading an existing file as the input instead was considered and not
+# done: `tail -f x | logtriage --csv report.csv`, run a second time, would
+# then read last run's report as its log.  An existing path is not
+# evidence of which one was meant; what it holds is.
+
+DIGEST_FIELDS = ["template_id", "count", "program", "example"]
+
+
+def _written_by_us(path, flag):
+    """Whether PATH is empty or already holds what FLAG writes."""
+    try:
+        if os.path.getsize(path) == 0:
+            return True
+        with io.open(path, encoding="utf-8-sig", errors="replace") as fh:
+            first = fh.readline(65536).rstrip("\r\n")
+            second = fh.readline(65536)
+    except OSError:
+        return True     # nothing readable to lose; the write says the rest
+    if flag == "--csv":
+        return first == ",".join(CSV_FIELDS)
+    if flag == "--json":
+        return first == "{" and second.strip().startswith('"meta"')
+    return first == ",".join(DIGEST_FIELDS)
+
+
+def _reads_as_a_log(path, lines=5):
+    """Whether the first lines of PATH carry a prefix a log line has."""
+    try:
+        with io.open(path, encoding="utf-8-sig", errors="replace") as fh:
+            for _ in range(lines):
+                line = fh.readline(65536)
+                if not line:
+                    break
+                parsed = parse_line(line)
+                if parsed is not None and parsed[5] != "bare":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def refuse_to_clobber(outputs, args):
+    """Refuse an output path that holds something this did not write and
+    is either a log or, with no FILE named, very likely the one meant."""
+    for flag, value in outputs:
+        if not os.path.isfile(value) or _written_by_us(value, flag):
+            continue
+        if not args.paths_given and flag != "--save-templates":
+            die("%s was given %r, which is taken as the output path -- and "
+                "it already holds something %s did not write, so it is not "
+                "being replaced.  The file comes first if that is the log "
+                "you meant to read: `%s %s %s`."
+                % (flag, value, PROG, PROG, value, flag))
+        if _reads_as_a_log(value):
+            die("%s %s already holds what reads as a log, and %s does not "
+                "write over one.  Name another path, or remove it first if "
+                "it really is to go." % (flag, value, PROG))
+
+
+def _same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def refuse_to_overwrite_inputs(outputs, paths, args):
+    """An output that is also an input would be destroyed by being read.
+
+    A saved digest is the exception, for --save-templates only: reading
+    yesterday's and saving today's over it is a rolling baseline, and the
+    digest is read in full before anything is written.
+    """
+    inputs = [p for p in paths if p != "-"]
+    if args.baseline:
+        inputs.extend(p for p in expand_inputs([args.baseline]) if p != "-")
+    for flag, value in outputs:
+        sources = list(inputs)
+        if args.baseline_templates and flag != "--save-templates":
+            sources.append(args.baseline_templates)
+        for src in sources:
+            if _same_file(value, src):
+                die("%s %s is also an input: writing there would destroy "
+                    "what is being read" % (flag, value))
+
+
 def _main(argv=None):
     _stdio_safe()
     if argv is None:
@@ -1175,7 +1581,14 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
-    args.weights = parse_weights(args.weights)
+    # Two documents on one stdout is neither of them.
+    if args.csv == "" and args.json == "":
+        die("--csv and --json both want standard output, where only one "
+            "document can go: give one of them a path")
+    if args.weights is not None:
+        args.weights = parse_weights(args.weights)
+    else:
+        args.weights = parse_weights(_env("WEIGHTS"), "LOGTRIAGE_WEIGHTS")
     args.min_severity_level = SEV_LEVELS[args.min_severity]
     # --split is a fraction of the log, so a value outside it puts the
     # baseline boundary outside the log's own time range -- and nothing
@@ -1193,7 +1606,24 @@ def _main(argv=None):
     if args.mask is not None:
         key = mask_line(args.mask, masks, args.max_template_len)
         sys.stdout.write("%s\n" % key)
-        sys.stdout.write("id: %s\n" % template_id(None, key))
+        # The id the report would give this line, so it can be looked up
+        # in a CSV: worked out the way the report works it out, from the
+        # message with its prefix parsed off and, under --by program, the
+        # program's name.  It used to hash the whole masked line with no
+        # program, which matched a report's id only under --by none and
+        # only for a line with no prefix.
+        parsed = parse_line(args.mask)
+        if parsed is not None:
+            _ts, _host, prog, _pid, msg, _fmt = parsed
+            prog = prog if args.by == "program" else None
+            tkey = mask_line(msg, masks, args.max_template_len)
+            if prog or tkey != key:
+                sys.stdout.write("template: %s%s\n"
+                                 % (("%s: " % prog) if prog else "", tkey))
+            key = template_id(prog, tkey)
+        else:
+            key = template_id(None, key)
+        sys.stdout.write("id: %s\n" % key)
         return 0
     if args.parse is not None:
         parsed = parse_line(args.parse)
@@ -1211,6 +1641,10 @@ def _main(argv=None):
     # Remembered before the stdin fallback rewrites it, so a later error
     # can tell "you named no file" from "you named one".
     args.paths_given = bool(args.paths)
+    outputs = [(flag, value) for flag, value in
+               (("--csv", args.csv), ("--json", args.json),
+                ("--save-templates", args.save_templates)) if value]
+    refuse_to_clobber(outputs, args)
     if not args.paths:
         if sys.stdin.isatty():
             build_parser().print_help()
@@ -1221,9 +1655,15 @@ def _main(argv=None):
         die("no input files matched")
     args.source_label = paths[0] if len(paths) == 1 else \
         "%d files" % len(paths)
+    refuse_to_overwrite_inputs(outputs, paths, args)
 
-    args.since_epoch = parse_when(args.since) if args.since else None
-    args.until_epoch = parse_when(args.until) if args.until else None
+    # Before the log is read, so by this machine's clock: a bare HH:MM is
+    # today, and -30m counts back from now.  --split-at waits for the log
+    # and counts from its last record instead.
+    args.since_epoch = parse_when(args.since, flag="--since") \
+        if args.since else None
+    args.until_epoch = parse_when(args.until, flag="--until") \
+        if args.until else None
 
     counter = Counter(args, masks)
     if args.bucket:
@@ -1245,12 +1685,27 @@ def _main(argv=None):
                         "output path instead.  The file comes first: "
                         "`%s %s %s`." % (flag, value, PROG, value, flag))
                 break
+        if counter.windowed and not hint:
+            # Every record had a time and none of them was in the window.
+            # On a log from yesterday that is the usual reason: --since
+            # 14:20 is today's 14:20.
+            die("%s in %s %s inside the --since/--until window.  That is "
+                "read by this machine's clock -- a bare HH:MM is today, -30m "
+                "counts back from now -- so for an older log give the date "
+                "as well (2026-01-07T14:20)"
+                % ("the one timed record" if counter.windowed == 1 else
+                   "none of the %s timed records"
+                   % "{:,}".format(counter.windowed),
+                   args.source_label,
+                   "does not fall" if counter.windowed == 1 else "falls"),
+                1)
         die("no log records found in %s%s" % (args.source_label, hint), 1)
+    date_times_if_needed(counter)
 
     args.split_at_epoch = None
     if args.split_at:
         args.split_at_epoch = parse_when(
-            args.split_at, counter.max_ts or time.time())
+            args.split_at, counter.max_ts or time.time(), "--split-at")
 
     baseline = None
     if args.baseline_templates:
@@ -1274,7 +1729,10 @@ def _main(argv=None):
     if args.json is not None:
         with _WriteGuard(args.json or None) as wg:
             render_json(counter, rows, wg.target)
-    if args.csv is None and args.json is None:
+    # The report goes to stdout unless a document already has it: a CSV
+    # or JSON written to a file leaves stdout to the report, as it would
+    # be without them.
+    if args.csv != "" and args.json != "":
         sys.stdout.write(render_human(counter, rows, cut, args) + "\n")
     return 0
 
