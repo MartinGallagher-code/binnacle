@@ -4,6 +4,31 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-15
+
+shared_tools BN-016: the rough edges the binnacle book (BN-014) found in
+0.13.0, each fixed, documented or left with its reason. The rules the
+tools now share are in the manual's Conventions page.
+
+### Changed
+
+- **Every output file is replaced whole.** `--csv`, `--json`,
+  `--overlay`, `--flows`, `--samples`, `--merge-csv`, `--save-templates`,
+  `agree`'s baselines and `muster`'s pool are written beside the file and
+  renamed over it when complete. A write that fails part way (a full disk,
+  a quota) leaves the previous file as it was; it used to be deleted with
+  the partial one. A rerun keeps the file's mode and owner, and writes
+  through a symlink instead of replacing it.
+
+### Fixed
+
+- **Ctrl-C on an installed tool prints `interrupted` and exits 130**, as
+  `python3 FILE` always did; it printed a traceback. The console scripts
+  call `main()` directly and never reached the handler. The same reason
+  made `reckon --flows - | head` (and `dredge`, `logtriage`, `manifest`,
+  `muster` and `binnacle` piped into `head`) end in a `BrokenPipeError`
+  traceback.
+
 ## [0.13.0] - 2026-12-13
 
 shared_tools BN-013: the five quirks the fleet-tools book (books IO-015)
@@ -2766,6 +2791,8 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.14.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.10.2...v0.11.0
