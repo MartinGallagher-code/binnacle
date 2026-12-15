@@ -870,10 +870,11 @@ t_a_small_privileged_file_emptied_is_page_shaped() {
     # A setuid file shorter than a page, served as zeros: the whole page
     # the file fills was emptied, the shape a page-cache bug leaves.  The
     # length test wanted nearly 4096 bytes, so it read as a targeted write.
+    # The bits go on after the write: an unprivileged write clears them.
     mkfile "$TEST_TMPDIR/su" 1
-    chmod 4755 "$TEST_TMPDIR/su"
     twin "$TEST_TMPDIR/su"
     zero "$TEST_TMPDIR/su" 0 1024
+    chmod 4755 "$TEST_TMPDIR/su"
     f="$(facts_of "$TEST_TMPDIR/su" --disk-view "$TEST_TMPDIR/dv")"
     assert_eq "$(jget "$f" 'f["files.all"][0]["role"]')" "setuid"
     assert_eq "$(jget "$f" 'f["files.all"][0]["diff"]["page_aligned"]')" "True"
@@ -886,9 +887,9 @@ t_a_small_privileged_file_emptied_is_page_shaped() {
     # A few bytes changed near the end of a short file are still not
     # page-shaped.
     mkfile "$TEST_TMPDIR/sg" 1
-    chmod 2755 "$TEST_TMPDIR/sg"
     twin "$TEST_TMPDIR/sg"
     poke "$TEST_TMPDIR/sg" 1000 deadbeef
+    chmod 2755 "$TEST_TMPDIR/sg"
     f="$(facts_of "$TEST_TMPDIR/sg" --disk-view "$TEST_TMPDIR/dv")"
     assert_eq "$(jget "$f" 'f["files.all"][0]["diff"]["page_aligned"]')" "False"
 }
