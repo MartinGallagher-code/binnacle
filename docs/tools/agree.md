@@ -35,12 +35,16 @@ agree -- 50 hosts, 3 groups, 47 agree      [normalized: trim, mask-times]
     ssh: connect to host node09 port 22: Connection timed out
 
   WHAT TO DO NEXT
-    * node31 and node47 differ from the other 47. If this is a CVE check,
-      those are your two:
+    * node31 and node47 differ from the other 47.  If this is a version or config check, those are the ones to fix:
       agree -S node31,node47 -- <the fix>
-    * node09 never answered. That is not "fine because it produced no
-      output" -- it is unknown. Fix it or take it out of the list.
+    * node09 never answered.  That is not "fine because it produced no output" -- it is unknown.  Fix it or take it out of the list.
 ```
+
+The advice goes into the first three groups that differ and the first three
+that failed, one by one, and names any more together in one line, so no
+group in the report is missing from it. The `-S` line names every host of
+its group, however many: it is the line that gets pasted, and a fix pasted
+from it reaches only the hosts it names.
 
 ## Why not pssh
 
@@ -67,6 +71,10 @@ printed to stderr and skipped over.
 That distinction is also in the exit code: `3` (something failed) outranks
 `1` (divergence), because a host you could not reach is a bigger problem
 than a host that disagreed.
+
+A host is `timeout` only when agree gave up on it. A command that exits
+124 by itself -- what `timeout(1)` exits with, and so anything wrapping it --
+answered, and is grouped as `exit:124` with the other failures.
 
 ### A command agree gives up on is stopped on the host
 
@@ -197,6 +205,20 @@ mask-numbers) and `--strict` (nothing at all, byte-exact).
 makes it work: without it, anything that echoes the machine's own name can
 never agree with anything.
 
+### stderr
+
+Only stdout is compared unless you say otherwise. `--stderr` says what
+becomes of what the command writes on stderr:
+
+| `--stderr` | Compared | Shown |
+|---|---|---|
+| `separate` (default) | stdout | a line beside each successful group whose hosts wrote anything on stderr -- `stderr (2 of 47 hosts): warning: ...` -- and a failed group's error |
+| `merge` | stdout and stderr, as one answer | in the answer |
+| `ignore` | stdout | only a failed group's error |
+
+A failed host's error is always shown, whatever the mode: it is what says
+why the host failed.
+
 ### The active normalizations are always printed
 
 ```text
@@ -206,13 +228,17 @@ agree -- 50 hosts, 1 group, 50 agree      [normalized: trim, mask-numbers]
 Because *"47 agree"* means nothing if you masked every number to get there —
 two hosts on different package versions look identical under
 `--mask-numbers`. The tool goes further and says so outright when a single
-group was produced with numbers masked:
+group was produced with numbers masked, or with `--scrub` (which it names
+as what it is):
 
 ```text
     * Every host agrees -- but you masked numbers to get there, so hosts
       differing only in a version or a count would look identical. Re-run
       with --strict to check that is what you wanted.
 ```
+
+`--trim` is on by default; `--trim` is accepted all the same, and
+`--no-trim` turns it off. The later of the two wins.
 
 ### Agreeing on nothing is not agreeing
 
@@ -221,7 +247,7 @@ empty string — and hosts holding the same empty string group together. Three
 machines that genuinely differ:
 
 ```text
-agree.py -- 3 hosts, 3 groups, 1 agree      [normalized: strip-ansi, trim]
+agree.py -- 3 hosts, 3 groups, 1 agrees      [normalized: strip-ansi, trim]
 ```
 
 become unanimous the moment a filter matches nothing on any of them:
@@ -266,6 +292,20 @@ largest *successful* group becomes the baseline, and every other group is
 rendered as a unified diff against it. A fleet where most hosts failed still
 diffs against the ones that worked.
 
+The baseline has to be the largest outright. When two or more successful
+groups tie for largest -- four hosts one way, four the other -- there is no
+majority, and no baseline: the tied groups are marked `<- tied, no
+majority`, the others are diffed against the first of them (labelled
+`group 1`, not `baseline`), nothing is `is_baseline` in the CSV or
+`baseline` in the JSON, and the advice says it is a tie rather than telling
+you to fix one half:
+
+```text
+    * No majority: GROUP 1 and GROUP 2 have 4 hosts each and give different answers, so the count cannot say which is right.  Decide that from the diff above, then fix the hosts that do not give it.
+```
+
+`watch` still takes the first successful group as the majority on a tie.
+
 Output is replayed in host-list order, never completion order, so two runs
 over the same list diff cleanly however the ssh connections happened to
 race.
@@ -288,8 +328,20 @@ Ranges are worth the code: every real fleet is named this way, and typing
 the list out by hand is exactly how a host gets left off the check. Commas
 inside brackets belong to the range — `node[1,3]` is one spec, not two.
 
+`AGREE_SERVERS` is the fleet when the command line names none. `--servers`
+or `-S` **replaces** it, never adds to it, and `watch check` goes to the
+hosts in its baseline unless one of those flags is given -- a list in your
+profile does not override the one the baseline was recorded with.
+
 `agree hosts` expands and prints the list without running anything. Run it
 before the scary command.
+
+`agree doctor` asks each host three things -- is there a `python3`, does
+`sudo -n` work without a password, is `/var/tmp` writable -- and groups the
+answers like any run, byte for byte (the heading says `none
+(byte-exact)`), so hosts that can be used the same way are one group and
+the odd ones out are the finding. It asks nothing that differs from host to
+host by nature, such as the clock or the load.
 
 ## Safety
 
@@ -387,6 +439,13 @@ Both `ssh_host` and the tool's own `host` column are kept deliberately: they
 differ (a login alias versus what the machine calls itself), and knowing
 which is which matters when they disagree.
 
+`--csv`, `--json` and `--merge-csv` each take a path, and a path of `-` is
+stdout -- never a file called `-` (write `./-` for that). When one of them
+goes to stdout, stdout carries that document and nothing else; written to a
+file, the report still prints as usual. `watch record -b -` writes the
+baseline to stdout the same way, `watch check -b -` reads it from stdin, and
+`watch check --json -` puts the findings on stdout instead of the report.
+
 And the consensus view still applies on top, because `why-slow --csv` is
 deterministic — so hosts with the same problem land in the same group:
 
@@ -437,7 +496,8 @@ agree watch check  -b fleet.json                      # later: what moved?
 `record` runs a set of probes on every host, all of them in one ssh, and
 saves each host's raw answers in the baseline file, with the probe set and
 the host list. `check` runs the same probes again, on the same hosts unless
-`--servers`/`-S` names others, and reports two different things:
+`--servers`/`-S` names others (`AGREE_SERVERS` does not), and reports two
+different things:
 
 - **CHANGED SINCE THE BASELINE** — a host's answer is not what it was when
   the baseline was recorded. This is the regression watcher, and the only
@@ -553,7 +613,26 @@ refused if it is anything else, and named with when it was taken.
 | `3` | at least one host failed — outranks divergence |
 | `2` | usage error |
 
-Directly usable from cron.
+Directly usable from cron. `--quiet` only turns off the progress meter on
+stderr: the report, the files and the exit status are the same with it.
+
+## Environment
+
+Each of these is the default for its flag; the flag, when given, replaces
+it. A value that is not a number where a number belongs is refused by name,
+with exit status 2, before anything else -- `--help` included.
+
+| Variable | Flag |
+|---|---|
+| `AGREE_SERVERS` | `--servers` (or `-S`) |
+| `AGREE_JOBS` | `--jobs` |
+| `AGREE_TIMEOUT` | `--timeout` |
+| `AGREE_MAX_OUTPUT` | `--max-output` |
+| `AGREE_USER`, else `SSH_USER` | `--user` |
+| `AGREE_SSH`, `AGREE_SCP` | `--ssh`, `--scp` |
+| `AGREE_KEEP_PREAMBLE` (any value but `0`) | `--keep-preamble` |
+| `AGREE_REMOTE_DIR` | `--remote-dir` |
+| `AGREE_LIMIT` | `--limit` |
 
 ## See also
 
