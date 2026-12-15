@@ -133,6 +133,11 @@ on the far side. `--since`, `--max-bytes` and `--max-files` select among files
 and have nothing to select from here; `--since` is refused rather than
 ignored, and `--timeout` is what bounds a command that will not finish.
 
+A command still writing when `--head` has its lines dies of `SIGPIPE` on its
+next write -- exit 141, this side's doing rather than the command's. What it
+would have exited with was never measured, so that host's `exit_status` is
+blank and it is not counted under `NONZERO`.
+
 ## Names that stay apart
 
 One directory per run, and everything in it is told apart by its **name**
@@ -251,10 +256,15 @@ anything larger and names what it left behind, with its size, so a stray core
 dump in the directory you asked for does not become the whole run:
 
 ```text
-  OVERSIZE  1 file larger than --max-bytes (100.0MB), left where they are:
+  OVERSIZE  1 file larger than --max-bytes (100.0MB), left where it is:
             web12         4.1GB  /var/log/app/core.20260910
             --tail N brings back the end of one without the rest of it.
 ```
+
+It takes a size as well as a number of bytes -- `300K`, `100M`, `2G`, in
+powers of 1024, the units the report prints them back in -- and so does
+`DREDGE_MAX_BYTES`. A file left behind is a file not collected, so `OVERSIZE`
+makes the exit status 1, as `TRUNCATED` does.
 
 ## Only if it changed
 
@@ -267,8 +277,13 @@ of a thousand files hands back the six that moved. It takes the same three
 spellings as [`logtriage`](logtriage.md): a relative `-30m`, a clock time
 `14:20`, or an ISO stamp.
 
-The timestamp goes over as an epoch second rather than a wall-clock string, so
-the window means the same thing on a box in another timezone.
+The cutoff is worked out **here**, by this machine's clock and in its time
+zone: `-30m` is half an hour before now, and `14:20` is today's 14:20 where
+you are typing it. An ISO stamp with `Z` or an offset (`2026-01-07T14:20Z`,
+`...+05:30`) names its moment outright, whatever the zone here. Either way it
+goes over as an epoch second rather than a wall-clock string, so every host
+is asked about the same instant, and the window means the same thing on a
+box in another timezone.
 
 It still means *that box's* idea of the time. A machine whose clock is wrong
 will hand you the wrong files and nothing here can tell — [`skew`](skew.md) is
@@ -482,6 +497,13 @@ outlasts the interval is reported and the next begins immediately.
 full every five minutes would be a denial of service against the fleet it is
 watching.
 
+`--every` is the daemon's timer, so giving it is asking for the daemon:
+`--every 5m` on its own is `--daemon --every 5m`, `--follow` and all. (It used
+to repeat the run without `--follow`, fetching every file whole on every pass
+-- the very thing the line above rules out.) `DREDGE_EVERY` only ever sets the
+interval of a `--daemon` run; a one-off run with it in the environment is
+still one pass.
+
 `--passes N` stops after N of them. Without it the run continues until SIGINT
 or SIGTERM, which are answered by finishing the pass in hand — hosts already
 contacted are finished and their marks written — and then saying what the run
@@ -504,7 +526,13 @@ Restart=on-failure
 `--quiet` there means the same thing it means everywhere else: say nothing
 unless something went wrong. A failed host is still a finding and still
 printed, because a daemon that swallows an unreachable host is a daemon you
-cannot leave running.
+cannot leave running. "Went wrong" is anything that makes the exit status 1 --
+an `OVERSIZE` or `TRUNCATED` as much as a host that did not answer -- and a
+table problem (`UNPARSED`, `NEWVAR`); then the report is printed less its list
+of files, under the heading or pass line that says which collection it is, so
+a finding mailed from cron says what it was a finding about. `--quiet` changes
+only what is printed: the exit status, `--csv` and `--tsv` are the same with
+it or without it.
 
 ## A table of what the fleet said
 
@@ -899,10 +927,10 @@ not carry and nothing will bring back.
 | `--mark` | write a marker line where old meets new |
 | `-f, --follow` | only what is new since the last pass |
 | `--daemon` | keep going, a pass at a time (implies `--follow`, except with `--tsv`) |
-| `--every T` | how long between passes: `30s`, `5m`, `2h` (default 5m) |
+| `--every T` | how long a daemon waits between passes: `30s`, `5m`, `2h` (default 5m); implies `--daemon` |
 | `--passes N` | stop after N passes (`0`: until stopped) |
 | `--state FILE` | where a `--follow` run keeps its marks |
-| `--max-bytes N` / `--max-files N` | ceilings, per file and per host; hitting either is reported |
+| `--max-bytes N` / `--max-files N` | ceilings, per file and per host; `--max-bytes` takes `300K`, `100M`, `2G`. Hitting either is reported and exits 1 |
 | `--timeout S` | bounds the whole transfer per host (default 120s) |
 | `-j, --jobs N` | hosts contacted at once (default 20) |
 | `--relay HOST` | a jump box: send this file there, run the collection from there, bring it back |
@@ -916,7 +944,12 @@ not carry and nothing will bring back.
 | `--user NAME` | ssh user |
 | `--ssh CMD` | ssh command (`'ssh -J bastion'` is the tunnelling answer to a jump box) |
 | `--dry-run` | print the remote command and stop |
-| `--quiet` | no progress and no summary, just the findings |
+| `--quiet` | no progress, and no report unless something went wrong; never changes the exit status |
+
+`--csv` and `--tsv` write to stdout when the path is left out or is `-`, and
+stdout is then that document's alone: the report is not printed, and the rows
+carry each host's outcome. Both on stdout at once is refused. Written to a
+file, they leave the report where it was.
 
 Most options have an environment variable that sets their default, so a
 systemd unit or a shell profile can carry them: `DREDGE_DIR`, `DREDGE_SUFFIX`,
@@ -924,14 +957,22 @@ systemd unit or a shell profile can carry them: `DREDGE_DIR`, `DREDGE_SUFFIX`,
 `DREDGE_JOBS`, `DREDGE_TIMEOUT`,
 `DREDGE_USER`, `DREDGE_SSH`, `DREDGE_TSV`, `DREDGE_PARSE`, `DREDGE_COLUMNS`,
 `DREDGE_RELAY`, `DREDGE_RELAY_DIR` and `DREDGE_RELAY_PYTHON`. A flag on the
-command line wins over the variable.
+command line replaces the variable's value. A number that is not one, a size
+that is not one (`DREDGE_MAX_BYTES=10X`), an interval that is not one, or a
+`DREDGE_PARSE` that is not one of the four shapes is refused by name, with exit
+status 2 -- `--help` included.
+
+Two of them apply only where they can mean something, so that a profile
+carrying them does not change runs that never asked: `DREDGE_EVERY` is the
+interval of a `--daemon` run and nothing else, and `DREDGE_TSV` makes a table
+of a `--cmd` run that does not `--follow`, and is left alone by a `PATH` run.
 
 ## Exit status
 
 | Code | Meaning |
 |---|---|
 | `0` | every host answered, everything asked for came back, and any command exited zero |
-| `1` | a host failed, a path was missing, a command exited non-zero, a ceiling was hit, a name collided, or nothing was collected |
+| `1` | a host failed, a path was missing, a command exited non-zero, a ceiling was hit (`OVERSIZE`, `TRUNCATED`), a name collided, or nothing was collected |
 | `2` | usage error |
 
 Exit 1 on an empty collection is deliberate: a script that fans out to gather
