@@ -1534,6 +1534,143 @@ t_a_hostile_locale_loses_nothing() {
 }
 
 echo "reckon"
+# --- BN-016: what the book found ------------------------------------------
+
+# A report as one line, so a phrase is found wherever the wrap fell.
+flat_text() { tr -s ' \n' '  '; }
+
+t_environment_values_are_refused_by_name() {
+    # argparse checks choices for what is typed and never for a default, so
+    # RECKON_MIN_SEVERITY=warning was a KeyError traceback after the run was
+    # read, and RECKON_IPERF_MODE=paralel was taken as no mode at all.
+    # Refused before anything else, --help included.
+    setup_run
+    mxgen reports
+    for v in MIN_SEVERITY=warning IPERF_MODE=paralel SHORT=ninety; do
+        set +e
+        out="$(env "RECKON_$v" "$PY" "$RK" --help 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "RECKON_${v%%=*}="
+        assert_not_contains "$out" "Traceback"
+    done
+    set +e
+    out="$(RECKON_MIN_SEVERITY=warning rk floor.dc --mx reports 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "is not one of info, warn, critical"
+    assert_contains "$(RECKON_MIN_SEVERITY=warn rk --help)" "RECKON_MIN_SEVERITY"
+}
+
+t_a_reader_that_stops_reading_is_not_a_traceback() {
+    # `reckon --flows - | head` died in a BrokenPipeError traceback once the
+    # flows outgrew the pipe.  Only `python3 reckon.py` ran the __main__
+    # block that caught it; the installed command calls main() directly,
+    # so that is how this runs it.  Forty hosts make 1560 flows, far more
+    # than a pipe holds.
+    setup_run
+    mxgen reports --hosts "$(seq -s, -f 'a%g' 1 40)"
+    first="$("$PY" -c 'import sys
+sys.path.insert(0, sys.argv.pop(1))
+sys.argv[0] = "reckon"
+import reckon
+sys.exit(reckon.main())' "$BINNACLE_DIR" --nic-gbps 10 --mx reports --flows - \
+        2>err.txt | head -1)"
+    assert_contains "$first" "src,dst"
+    assert_eq "$(cat err.txt)" ""
+}
+
+t_a_faster_link_is_a_stale_layout_not_a_slow_link() {
+    # LINK_SPEED is CRITICAL for a link below the layout and WARN for one
+    # above it, and the verdict led both with "A link came up below its
+    # hardware" -- over a host that runs at 25 Gb/s.
+    setup_run
+    mxgen reports
+    printf 'a1 25000\n' > speeds.txt
+    out="$(rk floor.dc --mx reports --speeds speeds.txt --quiet | flat_text)"
+    assert_contains "$out" "VERDICT The layout's link speeds do not match"
+    assert_not_contains "$out" "below its hardware"
+    printf 'a1 1000\n' > speeds.txt
+    out="$(rk floor.dc --mx reports --speeds speeds.txt --quiet | flat_text)"
+    assert_contains "$out" "VERDICT A link came up below its hardware"
+}
+
+t_rack_short_advice_knows_what_the_rack_declares() {
+    # A rack whose cross traffic fell short off its uplinks was told to
+    # "declare uplinks= and uplink_gbps= on it" -- a rack that declares
+    # both.  Paced at 50 kpps, every flow is limited by its target, so the
+    # model does not put the shortfall on the uplinks.
+    setup_run
+    mxgen reports --target 50000 --cross b=40
+    out="$(findings floor.dc --mx reports)"
+    assert_contains "$out" "GROUP_SHORT"
+    assert_contains "$out" "uplinks that are not the 1 x 10 Gb/s declared"
+    assert_not_contains "$out" "declare uplinks= and uplink_gbps="
+    # A rack that declares none is still told to.
+    sed -i 's/ uplinks=1 uplink_gbps=10//' floor.dc
+    out="$(findings floor.dc --mx reports)"
+    assert_contains "$out" "declare uplinks= and uplink_gbps= on it"
+}
+
+t_no_change_is_never_minus_zero() {
+    # A fall of 0.04 points was written to the overlay as reckon_change
+    # -0.0, which the viewer paints as a fall.
+    setup_run
+    baseline
+    mxgen now --eff 103.96
+    rk floor.dc --mx now --baseline before.json --overlay ov.tsv --quiet >/dev/null
+    assert_eq "$(awk -F'\t' '$1 == "reckon_change" && $2 == "a1" {print $3}' ov.tsv)" "0.0"
+    assert_eq "$(awk -F'\t' '$3 == "-0.0"' ov.tsv)" ""
+}
+
+t_above_the_hardware_leads_the_tables() {
+    # The tables are worst first, and sorted low to high a host at 130%
+    # of its hardware -- the one ABOVE_HARDWARE names -- came last.
+    setup_run
+    mxgen reports --host a1=130
+    out="$(rk floor.dc --mx reports)"
+    assert_contains "$(printf '%s\n' "$out" | grep -A2 'HOSTS, worst first' | tail -1)" "a1 "
+    assert_contains "$(printf '%s\n' "$out" | grep -A2 'FLOWS, worst first' | tail -1)" "a1 -> "
+    # And the lowest still leads where nothing is above it.
+    mxgen low --host b2=60
+    out="$(rk floor.dc --mx low)"
+    assert_contains "$(printf '%s\n' "$out" | grep -A2 'HOSTS, worst first' | tail -1)" "b2 "
+}
+
+t_min_severity_hides_findings_not_the_verdict() {
+    # --min-severity shapes the printout only.  With every finding below it
+    # the verdict still named the WARN, and WHAT TO DO NEXT then said
+    # "Nothing to chase: the run reached what its hardware allows".
+    setup_run
+    mxgen reports --host b1=80
+    set +e
+    out="$(rk floor.dc --mx reports --min-severity critical --exit-code)"
+    rc=$?
+    set -e
+    assert_status $rc 10
+    out="$(printf '%s' "$out" | flat_text)"
+    assert_contains "$out" "VERDICT The shortfall is on a host"
+    assert_contains "$out" "1 finding below CRITICAL not shown (--min-severity)"
+    assert_not_contains "$out" "Nothing to chase"
+    assert_contains "$out" "--min-severity hid 1 finding below it"
+    assert_contains "$(findings floor.dc --mx reports --min-severity critical)" \
+        "HOST_SHORT,WARN"
+}
+
+t_nothing_to_compare_still_says_why() {
+    # Exit 1 with the report printed is by design: the findings are why
+    # there was nothing to compare.  The help says so.
+    setup_run
+    mxgen reports
+    set +e
+    out="$(rk --mx reports 2>err.txt)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "have no NIC speed"
+    assert_contains "$(cat err.txt)" "nothing to compare"
+    assert_contains "$(rk --help)" "the report still prints"
+}
+
 run_test "the fair share, worked by hand"       t_the_expectation_is_the_fair_share_worked_by_hand
 run_test "a limit is charged to the sender"     t_a_limit_is_charged_to_the_sending_side
 run_test "a target below the share is expected" t_a_target_below_the_share_is_the_expectation
@@ -1610,4 +1747,12 @@ run_test "meaningless numbers refused"          t_numbers_that_cannot_mean_anyth
 run_test "one run at a time"                    t_one_run_at_a_time
 run_test "--rules and --explain"                t_rules_and_explain
 run_test "a hostile locale loses nothing"       t_a_hostile_locale_loses_nothing
+run_test "env values refused by name"         t_environment_values_are_refused_by_name
+run_test "a closed pipe is not a traceback"     t_a_reader_that_stops_reading_is_not_a_traceback
+run_test "a faster link is a stale layout"      t_a_faster_link_is_a_stale_layout_not_a_slow_link
+run_test "rack advice knows its uplinks"        t_rack_short_advice_knows_what_the_rack_declares
+run_test "no change is never -0.0"              t_no_change_is_never_minus_zero
+run_test "above the hardware leads the tables"  t_above_the_hardware_leads_the_tables
+run_test "--min-severity keeps the verdict"     t_min_severity_hides_findings_not_the_verdict
+run_test "nothing to compare says why"          t_nothing_to_compare_still_says_why
 finish

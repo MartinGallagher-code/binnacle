@@ -460,8 +460,9 @@ t_clean_run_says_the_network_is_fine() {
     } > reports/a.csv
     out="$(nm summarize --no-collect --reports reports --mesh nonexistent.csv)"
     assert_contains "$out" "the network is not your problem"
-    assert_contains "$out" "mx run"
-    assert_contains "$out" "iperf_orchestrator"
+    # What to do next names tools that are here (why-slow, netmesh run).
+    assert_contains "$out" "why-slow"
+    assert_contains "$out" "run --baseline"
 }
 
 t_a_p50_that_is_really_the_cards_timer_says_so() {
@@ -1280,11 +1281,10 @@ t_agents_that_start_and_stop_apart_are_not_loss() {
     assert_contains "$out" "the last 10s, while they stopped"
     json="$(nm summarize --reports "$TEST_TMPDIR/r" --no-collect \
               --mesh /nonexistent --json 2>/dev/null)"
-    # The JSON follows the human report on stdout.
+    # With --json, stdout is the JSON and nothing else.
     got="$(printf '%s' "$json" | "$PY" -c '
 import json, sys
-text = sys.stdin.read()
-d = json.loads(text[text.index("\n{") + 1:])
+d = json.load(sys.stdin)
 w = d["window"]
 print(d["loss_pct"], w["left_out_start_s"], w["left_out_stop_s"])')"
     assert_eq "$got" "0.0 10 10"
@@ -1425,6 +1425,266 @@ t_summarize_writes_a_floor_plan_overlay() {
     assert_eq "$bad" ""
 }
 
+
+# --- BN-016: what the book found ------------------------------------------
+
+# pair_reports DIR SRC>DST:P50:P99:LOSS ... -- one tx row per pair, and the
+# receiver's rx row for it, each pair's numbers as given.  Every host named
+# gets a report, so a pair can be healthy, slow or lossy by its own spec.
+pair_reports() {
+    "$PY" - "$@" <<'EOF'
+import csv, io, os, sys
+d = sys.argv[1]
+FIELDS = ["ts", "host", "dir", "peer", "probe", "size", "target_pps",
+          "sent", "recv", "loss_pct", "rtt_min_us", "rtt_avg_us",
+          "rtt_p50_us", "rtt_p99_us", "rtt_max_us", "jitter_us",
+          "path_mtu", "mtu_state", "agent_cpu_pct", "note"]
+rows = {}
+for spec in sys.argv[2:]:
+    pair, p50, p99, loss = spec.split(":")
+    src, dst = pair.split(">")
+    sent = 1000
+    recv = int(round(sent * (100.0 - float(loss)) / 100.0))
+    rows.setdefault(src, []).append({
+        "ts": 100, "host": src, "dir": "tx", "peer": dst, "probe": "udp",
+        "size": 64, "target_pps": 10, "sent": sent, "recv": recv,
+        "loss_pct": "%.3f" % float(loss), "rtt_avg_us": p50,
+        "rtt_p50_us": p50, "rtt_p99_us": p99, "rtt_max_us": p99,
+        "jitter_us": 10})
+    rows.setdefault(dst, []).append({
+        "ts": 100, "host": dst, "dir": "rx", "peer": src, "probe": "udp",
+        "sent": recv, "recv": recv})
+os.makedirs(d, exist_ok=True)
+for host, rs in rows.items():
+    with io.open(os.path.join(d, host + ".csv"), "w", newline="",
+                 encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS, restval="",
+                           lineterminator="\n")
+        w.writeheader()
+        for r in rs:
+            w.writerow(r)
+EOF
+}
+
+t_check_carries_hops_into_its_mesh() {
+    # check built its run config without hops, so `check --hops 8` and
+    # NETMESH_HOPS were accepted and changed nothing.  The kept mesh is the
+    # run config every agent read.
+    cd "$TEST_TMPDIR"
+    nm check a=127.0.0.1:5512 b=127.0.0.1:5513 --dry-run --for 1 \
+        --hops 4 --keep-mesh flag.csv >/dev/null
+    assert_contains "$(grep '^# size=' flag.csv)" "hops=4"
+    NETMESH_HOPS=6 nm check a=127.0.0.1:5512 b=127.0.0.1:5513 --dry-run \
+        --for 1 --keep-mesh env.csv >/dev/null
+    assert_contains "$(grep '^# size=' env.csv)" "hops=6"
+}
+
+t_a_dry_run_prints_every_command_and_starts_nothing() {
+    # A dry run printed no ssh or scp command for start, check or collect
+    # -- they were swallowed as routine output -- and then said "2/2
+    # agents running".
+    install_fake_ssh
+    for h in h1 h2; do fake_host "$h"; done
+    cd "$TEST_TMPDIR"
+    nm gen h1=h1 h2=h2 --mesh m.csv --pps 20 --no-pmtu >/dev/null
+    local fleet=(--mesh m.csv --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp"
+                 --remote-dir nmdir --python "$PY")
+    out="$(nm start "${fleet[@]}" --dry-run 2>&1)"
+    assert_not_contains "$out" "agents running"
+    assert_contains "$out" "no agent was started"
+    # Per host: the directory claim and the start over ssh, the agent and
+    # the mesh over scp.
+    assert_eq "$(printf '%s\n' "$out" | grep -c 'h1  DRY-RUN ')" "4"
+    assert_eq "$(printf '%s\n' "$out" | grep -c 'DRY-RUN .*scp .*h2:nmdir/')" "2"
+    out="$(nm collect "${fleet[@]}" --dry-run 2>&1)"
+    assert_contains "$out" "h1  DRY-RUN "
+    assert_contains "$out" "h2:nmdir/report.csv"
+    out="$(nm check h1=h1 h2=h2 --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp" \
+             --remote-dir nmdir --dry-run --for 1 2>&1)"
+    assert_not_contains "$out" "agents running"
+    assert_not_contains "$out" "no rows"
+    # deploy 3 + start 1 + collect 1 + clean 1, on each of two hosts
+    assert_eq "$(printf '%s\n' "$out" | grep -c ' DRY-RUN ')" "12"
+    out="$(nm run "${fleet[@]}" --dry-run --baseline 5 -- sleep 30 2>&1)"
+    assert_contains "$out" "would run, probing all the while: sleep 30"
+    assert_eq "$(printf '%s\n' "$out" | grep -c ' DRY-RUN ')" "12"
+    out="$(nm doctor "${fleet[@]}" --dry-run 2>&1)"
+    assert_contains "$out" "h2  DRY-RUN "
+    # And nothing reached a host.
+    assert_eq "$(cat "$FAKE_SSH_LOG")" ""
+    assert_no_file "$FAKE_ROOT/h1/nmdir"
+}
+
+t_doctor_checks_the_remote_dir_it_was_given() {
+    # doctor asked whether /var/tmp was writable whatever --remote-dir
+    # said, and printed this machine's Python version and the absolute
+    # path of this file -- neither of which any answer depends on.
+    install_fake_ssh
+    for h in h1 h2; do fake_host "$h"; done
+    mkdir -p "$FAKE_ROOT/h1/nmdir"
+    cd "$TEST_TMPDIR"
+    nm gen h1=h1 h2=h2 --mesh m.csv --pps 20 --no-pmtu >/dev/null
+    out="$(nm doctor --mesh m.csv --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp" \
+             --remote-dir nmdir --python "$PY" 2>&1)"
+    assert_contains "$out" "h1  remote-dir=nmdir already there and NOT netmesh's"
+    assert_contains "$out" "h2  remote-dir=nmdir can be made"
+    assert_not_contains "$out" "/var/tmp"
+    # The remote interpreter by its version, the one that will run.
+    assert_contains "$out" "h1  python=3."
+    assert_not_contains "$out" "$BINNACLE_DIR"
+}
+
+t_status_shows_what_the_agent_is_doing() {
+    # status prints the pid and the last line of the agent's log, and a
+    # healthy agent wrote nothing to its log: "RUNNING pid=4242" and no more.
+    install_fake_ssh
+    for h in h1 h2; do fake_host "$h"; done
+    cd "$TEST_TMPDIR"
+    local pa pb
+    pa="$(free_port)"; pb="$(free_port)"
+    nm gen "h1=h1:$pa" "h2=h2:$pb" --mesh m.csv --pps 20 --no-pmtu >/dev/null
+    local fleet=(--mesh m.csv --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp"
+                 --remote-dir nmdir)
+    set +e
+    nm start "${fleet[@]}" --interval 2 --duration 20 --python "$PY" >/dev/null 2>&1
+    set -e
+    # The agent logs once its sockets are open; give a slow box a moment.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        out="$(nm status "${fleet[@]}" 2>&1)"
+        case "$out" in *"h1: probing"*) break ;; esac
+        sleep 0.5
+    done
+    nm stop "${fleet[@]}" >/dev/null 2>&1
+    assert_contains "$out" "RUNNING pid="
+    assert_contains "$out" "h1: probing 1 peer, a report every 2s, for 20s"
+    assert_contains "$(cat "$FAKE_ROOT/h2/nmdir/agent.log")" "h2: stopped after"
+}
+
+t_json_is_the_whole_of_stdout() {
+    # --json was appended after the human report on stdout, so the output
+    # was not JSON.  The report goes to stderr instead.
+    cd "$TEST_TMPDIR"
+    pair_reports reports 'a>b:220:400:0' 'b>a:1900:8200:0'
+    nm summarize --no-collect --reports reports --mesh none.csv --json \
+        >out.json 2>err.txt
+    "$PY" -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["pairs"])' \
+        out.json >pairs.txt || fail "stdout is not one JSON document"
+    assert_eq "$(cat pairs.txt)" "2"
+    assert_contains "$(cat err.txt)" "WORST PAIRS"
+}
+
+t_worst_pairs_says_how_it_ranks() {
+    # The header said "ranked by p99" over p99 + loss x 1e6, so a pair
+    # with a 400us p99 and 1% loss sat above one at 40ms with none.
+    cd "$TEST_TMPDIR"
+    pair_reports reports 'a>b:300:40000:0' 'b>a:200:400:1'
+    out="$(nm summarize --no-collect --reports reports --mesh none.csv)"
+    assert_contains "$out" "WORST PAIRS (of 2, by loss, then p99)"
+    first="$(printf '%s\n' "$out" | grep -A1 'WORST PAIRS' | tail -1)"
+    assert_contains "$first" "b            -> a"
+}
+
+t_slow_pairs_between_two_groups_name_the_path() {
+    # _subnet() returned the host's own name, so no two hosts were ever in
+    # one group and this diagnosis could not fire.  Hosts group by the /24
+    # of their address in the mesh.
+    cd "$TEST_TMPDIR"
+    nm gen a1=10.0.1.1 a2=10.0.1.2 b1=10.0.2.1 b2=10.0.2.2 --mesh m.csv \
+        >/dev/null
+    pair_reports reports \
+        'a1>a2:150:300:0' 'a2>a1:150:300:0' 'b1>b2:150:300:0' 'b2>b1:150:300:0' \
+        'a1>b1:2000:5000:0' 'a1>b2:2000:5000:0' 'a2>b1:2000:5000:0' \
+        'a2>b2:2000:5000:0' 'b1>a1:2000:5000:0' 'b2>a2:2000:5000:0'
+    out="$(nm summarize --no-collect --reports reports --mesh m.csv)"
+    assert_contains "$out" "cross between 10.0.1.x and 10.0.2.x"
+    # Without a mesh there are no addresses to group by, and it says only
+    # what it can.
+    out="$(nm summarize --no-collect --reports reports --mesh none.csv)"
+    assert_contains "$out" "do not share a single source"
+}
+
+t_compare_counts_hops_once_and_not_the_destination() {
+    # tracepath prints its first hop twice, which read as one hop more than
+    # the route has; and two routes to different hosts always differ at
+    # the last hop -- the hosts -- which was reported as "the routes
+    # diverge there.  That hop is where to look first."
+    install_fake_ssh
+    for h in 10.9.0.1 10.9.0.2 10.9.0.3 10.9.0.4; do fake_host "$h"; done
+    cd "$TEST_TMPDIR"
+    nm gen h1=10.9.0.1 h2=10.9.0.2 h3=10.9.0.3 h4=10.9.0.4 --mesh m.csv \
+        --pps 20 --no-pmtu >/dev/null
+    mkdir -p "$FAKE_ROOT/10.9.0.1/bin"
+    # tracepath -n DEST: h2 and h3 by the same routers, h4 by another.
+    cat > "$FAKE_ROOT/10.9.0.1/bin/tracepath" <<'SH'
+#!/bin/sh
+via=10.1.0.1
+[ "$2" = 10.9.0.4 ] && via=10.2.0.1
+printf '%s\n' ' 1?: [LOCALHOST]                      pmtu 1500' \
+    ' 1:  192.168.1.1                      0.300ms' \
+    ' 1:  192.168.1.1                      0.250ms' \
+    " 2:  $via                         1.000ms" \
+    " 3:  $2                         2.000ms reached" \
+    '     Resume: pmtu 1500 hops 3 back 3'
+SH
+    chmod +x "$FAKE_ROOT/10.9.0.1/bin/tracepath"
+    local fleet=(--mesh m.csv --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp")
+    out="$(PATH="$FAKE_ROOT/10.9.0.1/bin:$PATH" nm paths "${fleet[@]}" \
+             --compare h1:h2,h1:h3 --output same 2>&1)"
+    assert_contains "$out" "h1 -> h2: 3 hops"
+    assert_not_contains "$out" "where to look first"
+    assert_contains "$out" "do not diverge"
+    assert_eq "$(grep -c '^h1,h2,1,' same/hops.csv)" "1"
+    # Where they really part, that is still the finding.
+    out="$(PATH="$FAKE_ROOT/10.9.0.1/bin:$PATH" nm paths "${fleet[@]}" \
+             --compare h1:h2,h1:h4 --output apart 2>&1)"
+    assert_contains "$out" "the same up to hop 1 (192.168.1.1)"
+    assert_contains "$out" "10.1.0.1 on one, 10.2.0.1 on the other"
+    # Two pairs that share neither end have nothing to line up.
+    set +e
+    out="$(nm paths "${fleet[@]}" --compare h1:h2,h3:h4 --output none 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "share neither"
+}
+
+t_what_to_do_next_names_only_tools_that_are_here() {
+    # The advice named `mx run` and `iperf_orchestrator.sh`, which are not
+    # part of binnacle and are not on the box that reads it.
+    cd "$TEST_TMPDIR"
+    pair_reports clean 'a>b:100:140:0' 'b>a:100:140:0'
+    pair_reports sick 'a>b:2000:9000:0' 'b>a:100:140:0'
+    for d in clean sick; do
+        out="$(nm summarize --no-collect --reports "$d" --mesh none.csv)"
+        assert_not_contains "$out" "mx run"
+        assert_not_contains "$out" "iperf"
+        assert_contains "$out" "why-slow"
+        assert_contains "$out" "run --baseline 20 -- CMD"
+    done
+}
+
+t_clocks_that_disagree_do_not_make_forward_loss() {
+    # Each agent stamps its rows with its own wall clock, and the forward/
+    # return split lines the two ends' rows up by those stamps.  One host a
+    # minute ahead read as 32% forward loss on a network that lost nothing.
+    cd "$TEST_TMPDIR"
+    netmesh_fleet_reports reports a:0:120 b:0:120 c:0:120
+    "$PY" - reports/c.csv <<'EOF'
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+for r in rows:
+    r["ts"] = str(int(r["ts"]) + 60)
+w = csv.DictWriter(open(sys.argv[1], "w", newline=""),
+                   fieldnames=list(rows[0]), lineterminator="\n")
+w.writeheader()
+w.writerows(rows)
+EOF
+    out="$(nm summarize --no-collect --reports reports --mesh none.csv)"
+    assert_contains "$out" "(0.00% forward, 0.00% on the way back)"
+    assert_contains "$out" "No forward/return split for 4 pairs"
+    assert_contains "$out" "skew"
+}
+
 run_test "cli basics and generated help"       t_cli_basics
 run_test "mesh file round trip"                t_mesh_round_trip
 run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
@@ -1493,4 +1753,14 @@ run_test "the loaded window is only the load"  t_the_loaded_window_is_only_the_l
 run_test "real agents started apart, no loss"  t_real_agents_started_apart_read_no_loss
 run_test "gen reads stdin, expands ranges"   t_gen_reads_stdin_and_expands_ranges
 run_test "summarize writes an overlay"       t_summarize_writes_a_floor_plan_overlay
+run_test "check carries --hops"                t_check_carries_hops_into_its_mesh
+run_test "a dry run prints every command"     t_a_dry_run_prints_every_command_and_starts_nothing
+run_test "doctor checks the --remote-dir"     t_doctor_checks_the_remote_dir_it_was_given
+run_test "status shows what the agent does"   t_status_shows_what_the_agent_is_doing
+run_test "--json is the whole of stdout"      t_json_is_the_whole_of_stdout
+run_test "worst pairs says how it ranks"      t_worst_pairs_says_how_it_ranks
+run_test "slow pairs between two groups"      t_slow_pairs_between_two_groups_name_the_path
+run_test "compare counts hops once"           t_compare_counts_hops_once_and_not_the_destination
+run_test "next steps name tools that are here" t_what_to_do_next_names_only_tools_that_are_here
+run_test "disagreeing clocks are not loss"    t_clocks_that_disagree_do_not_make_forward_loss
 finish

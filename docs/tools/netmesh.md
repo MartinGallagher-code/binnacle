@@ -30,7 +30,7 @@ netmesh summarize -- 5 hosts, 20 measured pairs, reports span 30s
   LOSS       0.31% overall  (0.31% forward, 0.00% on the way back)
   PATH MTU   9000 on 18 of 20 pairs; 2 pairs lower; 1 BLACKHOLE
 
-  WORST PAIRS (of 20, ranked by p99)
+  WORST PAIRS (of 20, by loss, then p99)
     web03 -> db01   p50 1.9ms  p99 8.4ms  jitter 640us  loss 0.9% (fwd 0.9%)
     web03 -> db02   p50 1.8ms  p99 7.9ms  jitter 610us  loss 0.8% (fwd 0.8%)
     db01  -> web03  p50 220us  p99 400us  jitter 14us   loss 0.0%
@@ -47,10 +47,10 @@ netmesh summarize -- 5 hosts, 20 measured pairs, reports span 30s
   WHAT TO DO NEXT
     Every slow pair starts at web03, so this is web03's egress or its first
     hop, not the fabric.  Traffic *into* web03 is fine, which narrows it further.
-      netmesh paths --compare web03:db01 web01:db01
-    If the paths come back clean, the network is not the bottleneck:
-      mx run --for 60           (packets per second)
-      iperf_orchestrator.sh all (TCP bandwidth)
+      netmesh paths --compare web03:db01 web03:db02
+    If the paths come back clean, the idle network is not the bottleneck:
+      why-slow                       (on the slow host: is it the box?)
+      netmesh run --baseline 20 -- CMD  (latency while CMD loads the path)
 ```
 
 ## The gap it fills
@@ -241,6 +241,18 @@ loaded one can share a file.
   receiver was not running at all, which is forward loss as plainly as
   anything is. A host's first and last rows border the time it was not
   running, and stay out of the split.
+- **The window and the split read each host's wall clock.** RTT never
+  does — one clock times each probe — but every report row is stamped with
+  the time on the host that wrote it, and the span every agent was running,
+  the forward/return split and `run`'s loaded window (`--load-split`, from
+  the controller's clock) all line those stamps up. Hosts whose clocks
+  differ by less than a report interval line up as they should. Further
+  apart, the split matches the wrong seconds: a host a minute ahead read as
+  32% forward loss on a network that lost nothing. A split that says the
+  far end received more than came back for less than was sent — which only
+  disagreeing clocks produce — is withheld for that pair and the report
+  says so, pointing at [`skew`](skew.md); the window is not checked, so
+  run `skew` first on a fleet whose clocks you do not trust.
 - **`QUEUE AT HOP`** — with `--hops`, the first hop whose own delay rose
   under load: the buffer that filled, rather than the pair that felt it.
 - **`PATH CHANGED`** — replies for a pair came back over more than one hop
@@ -251,13 +263,22 @@ loaded one can share a file.
   figures get their own columns.
 - The diagnosis is computed, not canned. Three rules: slow pairs sharing a
   source → that host's egress; sharing a destination → its ingress;
-  spanning a group boundary → the path between them.
+  every slow pair crossing between the same two groups while the pairs
+  inside each are fine → the path between them. A group is the /24 of the
+  IPv4 address the mesh gives each host, so the third rule needs a mesh
+  and IPv4 addresses; without them it says only what the first two can.
+- **WORST PAIRS** ranks by loss first, then by p99 (by the average where a
+  pair has no p99): a pair losing probes is worse than a slow one that
+  loses none, whatever its p99.
 - Asymmetry is flagged past `max(--asym-us, --asym-pct × min(both))`,
   defaulting to 50 µs / 30%. Both are flags because a WAN mesh and a rack
   mesh need different ones.
 - **A clean run says so plainly** — `the network is not your problem` —
-  because no output reads like breakage. It then points at `mx` and
-  `iperf_orchestrator` for the load question.
+  because no output reads like breakage. It then points at `why-slow` for
+  the host and `netmesh run` for what load does to the path: only tools
+  that are here.
+- **`--json`** prints the summary as JSON and nothing else on stdout; the
+  human report and progress go to stderr, so `--json > s.json` keeps both.
 
 ## Verbs
 
@@ -266,20 +287,33 @@ loaded one can share a file.
 | `check HOST...` | the headline: gen → deploy → probe → summarize → clean |
 | `gen` | write `mesh.csv` for repeatable runs; `--servers -` reads stdin, and ranges such as `node[01-04]` are expanded |
 | `start` / `stop` | deploy and run agents / stop them, keeping reports |
-| `status` | one line per host: the live ticker, or `NOT-RUNNING` |
+| `status` | one line per host: the live ticker — what the agent is probing, how often, and for how long — or `NOT-RUNNING` |
 | `summarize` | collect and diagnose; `--grid DIR` for the N×N CSVs, `--overlay FILE` for the floor plan |
 | `clean` | stop and remove every trace |
 | `run --for N` | start, hold, summarize, stop |
 | `collect` / `logs` | fetch reports or agent logs without analysing |
 | `paths` | trace the route for sick pairs; `--compare` for divergence |
-| `doctor` | ssh, python, ping, tracepath, fd limits, PMTU support |
+| `doctor` | ssh, the remote python, ping, tracepath, fd limits, and whether `--remote-dir` can be used |
 | `selftest` | two agents on loopback: no ssh, no second host, no privileges |
+
+`--dry-run` prints every ssh and scp command a verb would run, one per line
+under the host it is for, and runs none of them. `start`, `check` and `run`
+then say that no agent was started rather than counting agents that are not
+running, and `check` does not wait out its `--for`.
 
 ### paths --compare
 
 The genuinely useful hop analysis is **divergence**: when `a→b` is sick and
 `a→c` is healthy, print the two hop lists side by side and mark the first
 hop where they differ. That hop is where to look.
+
+The two pairs must share a source or a destination. From one source, the
+routes are lined up from the first hop, and each route's own destination is
+left out: two routes to different hosts always differ at the last hop, and
+that is the hosts, not the path. Into one destination, they are lined up
+from the end, where they join. Hop counts count each hop once — tracepath
+prints its first hop twice — and a hop that did not answer (`*`) is never
+the difference.
 
 ### Which NIC: --bind
 
@@ -587,8 +621,8 @@ inherits the wait, so knowing the path got slow does not tell you which
 buffer filled — and that is the difference between "the network got slow"
 and "the egress queue on the second hop is the one to fix".
 
-`--hops N` times the first `N` hops of each path alongside the normal
-probes:
+`--hops N` (or `NETMESH_HOPS`) times the first `N` hops of each path
+alongside the normal probes, on `check`, `start` and `run` alike:
 
 ```bash
 netmesh check web03 db01 --hops 8 --pps 80
