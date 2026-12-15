@@ -19,20 +19,24 @@ Options:
                       default muster.csv here)
       --lease DUR     how long a take holds for    (MUSTER_LEASE, default 1h)
       --as WHO        holder name to record        (MUSTER_AS,
-                      default user@host:pid)
+                      default user@host:pid; without it, release --item
+                      takes any of this user@host's holds as yours)
   -o, --output FILE   write the ticket here        (default stdout)
       --item NAME     name items; repeatable, and
                       itself a delimited list       (take/done/release/reset)
       --state STATE   filter: available, held, done, any     (list)
       --csv           one summary row instead of the page:      (status)
                       pool,total,done,held,available,done_pct,stuck
-      --lock-timeout S  how long to wait for the pool lock   (default 30)
-      --stale-lock S  break a lock older than this           (default 120)
-      --quiet         no summary, just the data
+      --lock-timeout S  how long to wait for the pool lock
+                      (MUSTER_LOCK_TIMEOUT, default 30)
+      --stale-lock S  break a lock older than this
+                      (MUSTER_STALE_LOCK, default 120)
+      --quiet         no summary, just the data; the exit status is the same
 
 Exit status
   0   nothing wrong
-  1   something worth seeing: a conflict, an unknown item, a stuck item
+  1   something worth seeing: a conflict, an unknown item, a stuck item,
+      a take that took nothing
   2   usage error, or the pool could not be locked
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/muster.html
@@ -172,6 +176,21 @@ def _env(name, default=None):
     return v if v not in (None, "") else default
 
 
+def _env_num(name, default):
+    """MUSTER_<NAME> as a number of seconds, or DEFAULT when it is unset.
+
+    Read while the parser is built, so a value that is not a number used
+    to be a traceback before anything else -- --help included.  It is
+    refused by name instead, as netmesh refuses its own."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return float(v)
+    except ValueError:
+        die("MUSTER_%s is not a number: %r" % (name, v))
+
+
 def note(msg, quiet=False):
     if not quiet:
         sys.stderr.write("[%s] %s\n" % (PROG, msg))
@@ -244,21 +263,35 @@ def expand_range(spec):
 # Time
 # ---------------------------------------------------------------------------
 
-def _float_or_die(num, text):
+def _float_of(num, text):
     """A run of digits and dots is not always a number: "." and "1.2.3"
     both get this far and both used to raise a bare ValueError, which is
     a traceback where a one-line refusal belongs."""
     try:
         return float(num)
     except ValueError:
-        die("bad duration: %s" % text)
+        raise ValueError("bad duration: %s" % text)
 
 
-def parse_duration(text):
-    """'45m', '2h', '90', '1h30m' -> seconds.  A bare number is seconds."""
+def parse_duration(text, name=None):
+    """'45m', '2h', '90', '1h30m' -> seconds.  A bare number is seconds.
+    NAME is the variable TEXT came from, when it did not come from
+    --lease, so the refusal says where to look."""
+    try:
+        return _duration(text)
+    except ValueError as exc:
+        if name is None:
+            die(str(exc))
+        die("%s is not a duration: %r (want 45m, 2h, 1h30m or seconds)"
+            % (name, text))
+
+
+def _duration(text):
+    """parse_duration's arithmetic; ValueError, with the refusal, when
+    TEXT is not a duration."""
     s = str(text).strip().lower()
     if not s:
-        die("empty duration")
+        raise ValueError("empty duration")
     total, num, seen = 0.0, "", False
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
     for ch in s:
@@ -266,18 +299,18 @@ def parse_duration(text):
             num += ch
         elif ch in units:
             if not num:
-                die("bad duration: %s" % text)
-            total += _float_or_die(num, text) * units[ch]
+                raise ValueError("bad duration: %s" % text)
+            total += _float_of(num, text) * units[ch]
             num, seen = "", True
         else:
-            die("bad duration: %s" % text)
+            raise ValueError("bad duration: %s" % text)
     if num:
-        total += _float_or_die(num, text)
+        total += _float_of(num, text)
         seen = True
     if not seen:
-        die("bad duration: %s" % text)
+        raise ValueError("bad duration: %s" % text)
     if total <= 0:
-        die("duration must be more than zero: %s" % text)
+        raise ValueError("duration must be more than zero: %s" % text)
     return total
 
 
@@ -310,6 +343,24 @@ def whoami():
     except OSError:
         host = "?"
     return "%s@%s:%d" % (user, host, os.getpid())
+
+
+def same_holder(recorded, given):
+    """Is RECORDED, the holder on a row, the worker asking?
+
+    GIVEN is --as.  With it, the names must match exactly.  Without it,
+    the default holder is user@host:pid, and the pid is this process's:
+    no take ever recorded it, since every take is a process of its own,
+    so the comparison refused every item, every time.  What a person
+    running `release --item` by hand means by "mine" is this user on this
+    host, so that is what is compared, and a holder named some other way
+    still needs --as.
+    """
+    if given:
+        return recorded == given
+    me = whoami().rsplit(":", 1)[0]
+    head, _, pid = recorded.rpartition(":")
+    return recorded == me or (head == me and pid.isdigit())
 
 
 def new_lease_id():
@@ -741,7 +792,12 @@ def cmd_take(args):
     # before anything is leased, so a refusal costs nothing.
     not_the_pool(args.output, args, "the ticket to write")
 
-    lease_secs = parse_duration(args.lease)
+    if args.lease is not None:
+        lease_secs = parse_duration(args.lease)
+    elif _env("LEASE") is not None:
+        lease_secs = parse_duration(_env("LEASE"), "MUSTER_LEASE")
+    else:
+        lease_secs = parse_duration(DEFAULT_LEASE)
     holder = args.holder or whoami()
     now = time.time()
     lease_id = new_lease_id()
@@ -769,6 +825,13 @@ def cmd_take(args):
                                     % (it.holder, fmt_ts(it.expires_ts))))
                 else:
                     taken.append(it)
+            # All of the named items or none of them.  Naming items is
+            # asking for that set -- often the hosts that go together --
+            # and a take that quietly kept the rest left the worker
+            # holding part of a set it could not act on, and the others
+            # waiting on it until the lease ran out.
+            if refused:
+                taken = []
         else:
             want = args.count if args.count is not None else 1
             for it in items:
@@ -820,9 +883,17 @@ def cmd_take(args):
         note("took %d item(s), lease %s for %s, %d still available"
              % (len(taken), lease_id, fmt_secs(lease_secs), available_left),
              args.quiet)
+    elif refused:
+        note("took nothing: --item takes every item named or none of them",
+             args.quiet)
     else:
         note("took nothing: the pool has no available items", args.quiet)
-    return 1 if refused else 0
+    # The empty ticket above is still written, so a ticket left from an
+    # earlier take cannot be mistaken for this one; but a take that took
+    # nothing is not a success.  It exited 0, so `while muster take -o t;
+    # do ...; done` never stopped, and a script could not tell an empty
+    # pile from work to do without reading the ticket.
+    return 1 if refused or not taken else 0
 
 
 def give_back(args, lease_id):
@@ -881,7 +952,7 @@ def _close(args, verb):
                 # lease exists to prevent, and `--item` was doing it
                 # silently while the same release through a ticket refused.
                 # `reset` is the verb for putting an item back regardless.
-                mine = it.holder == (args.holder or whoami())
+                mine = same_holder(it.holder, args.holder)
             if verb == "done":
                 if not mine and it.state == HELD:
                     late = now - _num(it.taken_ts)
@@ -1169,10 +1240,9 @@ def _common(p, defaults=False):
         return value if defaults else argparse.SUPPRESS
     p.add_argument("--pool", default=d(_env("POOL", DEFAULT_POOL)))
     p.add_argument("--lock-timeout", type=float,
-                   default=d(float(_env("LOCK_TIMEOUT",
-                                        DEFAULT_LOCK_TIMEOUT))))
+                   default=d(_env_num("LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT)))
     p.add_argument("--stale-lock", type=float,
-                   default=d(float(_env("STALE_LOCK", DEFAULT_STALE_LOCK))))
+                   default=d(_env_num("STALE_LOCK", DEFAULT_STALE_LOCK)))
     p.add_argument("--as", dest="holder", default=d(_env("AS")))
     p.add_argument("--quiet", action="store_true", default=d(False))
     return p
@@ -1201,7 +1271,9 @@ def build_parser():
     t.add_argument("count", nargs="?", type=int, metavar="N")
     t.add_argument("--item", action="append", default=[], metavar="NAME")
     t.add_argument("-o", "--output", metavar="FILE")
-    t.add_argument("--lease", default=_env("LEASE", DEFAULT_LEASE))
+    # None, not MUSTER_LEASE: a bad value there is refused by its name,
+    # and only by a take, the one verb that reads it (cmd_take).
+    t.add_argument("--lease", default=None)
 
     d = _common(sub.add_parser("done", help="the work on these is finished"))
     d.add_argument("ticket", nargs="?", metavar="TICKET")
