@@ -125,6 +125,10 @@ rig: host and mode need answers, and there is no terminal to ask on.
 After questions, the command line they made is written to stderr before it
 runs, so the scrollback says what actually ran.
 
+`RIG_TEST_KEYS` is for tests: set, it presses the keys it spells instead of
+asking on a terminal — `RIG_TEST_KEYS='web01<tab><right><enter>'` — so the
+questions can be driven where there is no terminal to draw them on.
+
 ### `--set`
 
 `--set NAME=VALUE` answers a question without asking it, or replaces what the
@@ -146,11 +150,17 @@ rig ssh.conf -- ssh {user}@{host} uptime
 ```
 
 A `{name}` the file has no setting for is refused before anything is asked,
-rather than run with the braces still in it. That catches a typo, and it is
-also what happens to awk's `{print}` — so the refusal says to write
-`{{print}}`, which is how braces that are not a placeholder are written.
-Braces that could not be a name are left alone: `find -exec rm {} +`, `{a,b}`
-and `{1..5}` pass through untouched.
+rather than run with the braces still in it. That catches a typo.
+
+A brace group whose **first word stands alone or before a space** is rig's,
+as a `{name}` is, so awk's `{print}`, `{print $1}` and `{ print }` are all
+refused, with the same way round: write the braces doubled,
+`awk '{{print $1}}'`, which is how braces that are not a placeholder are
+written. It is one rule because the other way was no rule at all —
+`{print}` refused and `{print $1}` passed, by whether it happened to have a
+space in it. A group that opens any other way is the command's own and
+passes through untouched: `find -exec rm {} +`, `{a,b}`, `{1..5}`,
+`BEGIN{FS=":"}`, `${HOME:-/tmp}`.
 
 A placeholder holds one value, so a name written twice in the file, or a
 switch, is refused as a placeholder.
@@ -202,15 +212,31 @@ commented out because every flag switched on at once is a command line
 nobody wants.
 
 - **Where the flags come from.** `COMMAND --help` first, then `COMMAND -h`,
-  then the man page — the first of them that describes any flags. What a
-  tool prints on stderr counts, since plenty of them put their usage there.
-  `git commit` reads `git commit -h`; `python3 tool.py` reads the script's
-  help, not Python's.
+  then the man page — the first of them that describes any flags, and the
+  file's first line says which it was. What a tool prints on stderr counts,
+  since plenty of them put their usage there. A subcommand is asked the same
+  way: `git commit` is asked `git commit --help`, which git answers with its
+  `git-commit` man page, so that is what is read where the man pages are
+  installed, and `git commit -h` where they are not. `python3 tool.py` reads
+  the script's help, not Python's.
 - **What each flag becomes.** A flag with no value is a switch. One with a
   value asks (`regexp=`), unless the help lists its choices — `{a,b}` or
   `a|b` — which become a choice, or names a default — `(default: 5)` — which
-  becomes the value. An optional value (`--color[=WHEN]`) is written with
+  becomes the value. A default that says what happens without the flag
+  rather than giving it a value — `(default: stdout)`, `(default: here)`,
+  `(default: none)` — is left blank, since `output=stdout` would write a
+  file called `stdout`. An optional value (`--color[=WHEN]`) is written with
   its dashes, so it stays joined. `--help` and `--version` are left out.
+- **An argument is an argument.** `FILE|SPEC` is two names for what goes
+  there, not a choice between the words, so `--servers FILE|SPEC` asks.
+  Two flags on one line with a slash between — `--ssh CMD/--scp CMD`,
+  `--head N/--tail N` — are two settings, each with its own value; a short
+  and a long flag alone, `-v/--verbose`, are one flag spelled two ways.
+- **A flag described twice is one line.** This package's tools, and many
+  others, give their own summary of the flags and then argparse's list
+  under it. The first description is the one written, but what it leaves
+  out the second can supply: reachable's `--require WHAT` is
+  `--require {ssh,ping,both,any}` in the list, so it becomes a choice.
 - **It asks the tool, not a run of it.** Only the command and its
   subcommand are handed `--help` — as far as the first word that is not a
   plain name — so `rig ssh.conf --init -- ssh {host} uptime` asks ssh, and
