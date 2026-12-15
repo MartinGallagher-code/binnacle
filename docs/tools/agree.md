@@ -74,7 +74,10 @@ than a host that disagreed.
 
 A host is `timeout` only when agree gave up on it. A command that exits
 124 by itself -- what `timeout(1)` exits with, and so anything wrapping it --
-answered, and is grouped as `exit:124` with the other failures.
+answered, and is grouped as `exit:124` with the other failures. A host that
+cannot be reached is `unreachable` whatever the verb: `agree script` and
+`--push` copy files over ssh before the command runs, and a host that ssh
+cannot reach is not reported as a failed copy.
 
 ### A command agree gives up on is stopped on the host
 

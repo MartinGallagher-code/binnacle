@@ -897,6 +897,25 @@ answer_hosts() {
     done
 }
 
+t_a_host_out_of_reach_is_unreachable_even_with_a_push() {
+    # `agree script` pushes first, and the push's first step is an ssh
+    # like any other -- so a host that could not be reached at all was
+    # reported as a failed copy ("Could not copy files to node09"), a
+    # problem on a host that answered, rather than one that never did.
+    seed
+    printf '#!/bin/sh\necho hi\n' > "$TEST_TMPDIR/s.sh"
+    set +e
+    out="$(ag_verb script "$TEST_TMPDIR/s.sh" -S node01,node09 --quiet \
+           --remote-dir rd -- )"
+    rc=$?
+    set -e
+    assert_status $rc 3
+    assert_contains "$out" "unreachable"
+    assert_contains "$out" "node09 never answered"
+    assert_not_contains "$out" "push-failed"
+    assert_not_contains "$out" "Could not copy"
+}
+
 t_the_advice_names_every_group_and_every_host() {
     # WHAT TO DO NEXT went into two differing groups and named the first
     # three hosts of each, in the very line meant to be pasted: a fix
@@ -1173,6 +1192,7 @@ run_test "a shell warning is not the error"   t_a_login_shell_warning_is_not_the
 run_test "--keep-preamble keeps it raw"       t_keep_preamble_keeps_the_raw_stream
 run_test "no line, no cut"                    t_without_the_line_nothing_is_cut
 run_test "the command's output is never cut"  t_the_commands_own_output_is_never_cut
+run_test "unreachable, even behind a push"     t_a_host_out_of_reach_is_unreachable_even_with_a_push
 run_test "the advice names every group"       t_the_advice_names_every_group_and_every_host
 run_test "--stderr separate is not ignore"    t_stderr_separate_is_not_the_same_as_ignore
 run_test "--scrub is not masking numbers"     t_scrub_alone_is_not_called_masking_numbers

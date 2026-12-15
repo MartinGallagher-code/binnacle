@@ -1097,7 +1097,12 @@ class Runner(object):
         if push:
             rc, err = self.push_files(host, push)
             if rc != 0:
-                r.outcome = PUSH_FAILED
+                # The push's first step is an ssh like any other, so a host
+                # that cannot be reached at all fails here -- and is
+                # unreachable, as it would be without a push, not a copy
+                # that went wrong on a host that answered.
+                r.outcome = (UNREACHABLE if _ssh_failed(rc, "", err)
+                             else PUSH_FAILED)
                 r.rc = rc
                 r.stderr = err
                 if cleanup:
