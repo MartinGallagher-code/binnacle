@@ -174,20 +174,62 @@ def die(msg, code=2):
 class _WriteGuard(object):
     """Full disk, quota, missing directory: name the file and stop.
 
-    The partial file is removed too -- a half-written overlay that parses
-    paints a floor that is half true.
+    Wraps a block writing an output the user asked for by path.  Only
+    OSError becomes the message, and only when a path was really given,
+    so stdout keeps its ordinary pipe semantics.  A traceback here would
+    bury the one fact that matters: which file could not be written.
+
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -4561,17 +4603,17 @@ def main(argv=None):
     findings, skipped = evaluate(c)
 
     if args.overlay is not None:
-        with _WriteGuard(args.overlay or None):
-            render_overlay(c, args.prefix, args.run, args.overlay or None)
+        with _WriteGuard(args.overlay or None) as wg:
+            render_overlay(c, args.prefix, args.run, wg.target)
     if args.flows is not None:
-        with _WriteGuard(args.flows or None):
-            render_flows_csv(c, args.flows or None)
+        with _WriteGuard(args.flows or None) as wg:
+            render_flows_csv(c, wg.target)
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(c, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(c, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_json(c, findings, skipped, args.json or None)
+        with _WriteGuard(args.json or None) as wg:
+            render_json(c, findings, skipped, wg.target)
     to_stdout = [v for v in (args.overlay, args.flows, args.csv, args.json)
                  if v == ""]
     if not to_stdout:
@@ -4606,14 +4648,14 @@ def main_ramp(args, layout, rename):
     m = fit_ramp(steps, hw, args)
     findings, skipped = evaluate(m, RAMP_EVALUATORS)
     if args.overlay is not None:
-        with _WriteGuard(args.overlay or None):
-            render_ramp_overlay(m, args.prefix, args.run, args.overlay or None)
+        with _WriteGuard(args.overlay or None) as wg:
+            render_ramp_overlay(m, args.prefix, args.run, wg.target)
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(m, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(m, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_ramp_json(m, findings, skipped, args.json or None)
+        with _WriteGuard(args.json or None) as wg:
+            render_ramp_json(m, findings, skipped, wg.target)
     if not [v for v in (args.overlay, args.csv, args.json) if v == ""]:
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())

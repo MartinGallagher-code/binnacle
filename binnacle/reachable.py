@@ -114,21 +114,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -788,16 +824,16 @@ def main(argv=None):
         sys.stdout.write(text)
 
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            write_csv(results, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            write_csv(results, wg.target)
 
     summary_lines, hints = summarize(results, restored, commented, args)
     summary = {"total": len(results),
                "usable": sum(1 for r in results if r.usable),
                "commented": commented, "restored": restored}
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            write_json(results, args.json or None, summary)
+        with _WriteGuard(args.json or None) as wg:
+            write_json(results, wg.target, summary)
 
     if not args.quiet:
         sys.stderr.write("\n")

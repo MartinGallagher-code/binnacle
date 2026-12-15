@@ -235,21 +235,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -2104,6 +2140,7 @@ def cmd_gen(args):
            "pmtu_every": "%g" % args.pmtu_every,
            "flows": args.flows, "hops": getattr(args, "hops", 0)}
     hosts, addrs, ports, pingonly, rate = build_mesh(tokens, args.pps, cfg)
+    # write_mesh replaces the file itself, keeping mode, owner and symlink.
     with _WriteGuard(args.mesh):
         write_mesh(args.mesh, hosts, addrs, ports, pingonly, rate, cfg)
     npairs = sum(len(v) for v in rate.values())
@@ -3651,8 +3688,8 @@ def cmd_summarize(args, mesh=None, fleet=None):
         _write_grids(args.grid, pairs, hosts)
         log("[%s] grids written to %s/" % (PROG, args.grid))
     if getattr(args, "overlay", None):
-        with _WriteGuard(args.overlay):
-            n = write_overlay(args.overlay, measured, hosts,
+        with _WriteGuard(args.overlay) as wg:
+            n = write_overlay(wg.target, measured, hosts,
                               getattr(args, "overlay_run", None))
         log("[%s] overlay written to %s: %d sample(s) on %d host(s)"
             % (PROG, args.overlay, n, len(hosts)))
@@ -3903,6 +3940,7 @@ def cmd_check(args):
            "pmtu_every": "%g" % args.pmtu_every,
            "flows": args.flows}
     hosts, addrs, ports, pingonly, rate = build_mesh(tokens, args.pps, cfg)
+    # write_mesh replaces the file itself, keeping mode, owner and symlink.
     with _WriteGuard(args.mesh):
         write_mesh(args.mesh, hosts, addrs, ports, pingonly, rate, cfg)
     mesh = load_mesh(args.mesh)
@@ -4033,8 +4071,8 @@ def cmd_paths(args, mesh=None, fleet=None):
         outs = list(pool.map(trace, wanted))
 
     hops_path = os.path.join(outdir, "hops.csv")
-    with _WriteGuard(hops_path), \
-            io.open(hops_path, "w", newline="", encoding="utf-8") as f:
+    with _WriteGuard(hops_path) as wg, \
+            io.open(wg.target, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["src", "dst", "hop", "addr", "rtt_us", "mtu", "note"])
         for (s, d), (rc, out) in zip(wanted, outs):

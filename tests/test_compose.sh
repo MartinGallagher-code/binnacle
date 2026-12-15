@@ -475,6 +475,40 @@ t_a_file_that_cannot_be_written_is_a_finding() {
     return 0
 }
 
+t_a_rewrite_is_all_or_nothing_and_keeps_the_mode() {
+    # An output written over an older one is written beside it and renamed
+    # into place: a write that fails part way leaves the old file whole,
+    # and a file someone narrowed to 0600 is not widened by a rerun.
+    printf 'Jan  7 04:00:00 web01 sshd[1]: error: x\n' > "$TEST_TMPDIR/a.log"
+    mkdir -p "$TEST_TMPDIR/keep"
+    printf 'the old report\n' > "$TEST_TMPDIR/keep/out.csv"
+    chmod 600 "$TEST_TMPDIR/keep/out.csv"
+    ( cd "$TEST_TMPDIR/keep" && ulimit -f 0 && \
+      "$PY" "$BINNACLE_DIR/logtriage.py" "$TEST_TMPDIR/a.log" \
+          --csv out.csv >/dev/null 2>&1 ) || true
+    assert_eq "$(cat "$TEST_TMPDIR/keep/out.csv")" "the old report"
+    left="$(find "$TEST_TMPDIR/keep" -name '.*tmp*' | wc -l)"
+    assert_eq "$left" "0"
+
+    "$PY" "$BINNACLE_DIR/logtriage.py" "$TEST_TMPDIR/a.log" \
+        --csv "$TEST_TMPDIR/keep/out.csv" >/dev/null 2>&1
+    assert_status $? 0
+    assert_contains "$(head -1 "$TEST_TMPDIR/keep/out.csv")" "template_id"
+    mode="$("$PY" -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' \
+        "$TEST_TMPDIR/keep/out.csv")"
+    assert_eq "$mode" "0o600"
+
+    # A symlinked output is written through, not replaced by a file.
+    printf 'x\n' > "$TEST_TMPDIR/keep/real.json"
+    ln -s real.json "$TEST_TMPDIR/keep/link.json"
+    "$PY" "$BINNACLE_DIR/logtriage.py" "$TEST_TMPDIR/a.log" \
+        --json "$TEST_TMPDIR/keep/link.json" >/dev/null 2>&1
+    if [ ! -L "$TEST_TMPDIR/keep/link.json" ]; then
+        fail "--json over a symlink replaced the link with a file"
+    fi
+    assert_contains "$(cat "$TEST_TMPDIR/keep/real.json")" "{"
+}
+
 t_declared_copies_have_not_drifted() {
     # No module imports another -- each tool is scp'd to machines that have
     # never heard of this package -- so helpers are duplicated on purpose
@@ -681,5 +715,6 @@ run_test "a stray utf8 byte is survivable"      t_a_stray_utf8_byte_does_not_los
 run_test "an edited host file keeps its bytes"  t_an_edited_host_file_keeps_the_bytes_it_came_with
 run_test "a notepad file still means the same"  t_a_file_saved_by_notepad_still_means_the_same_thing
 run_test "an unwritable file is a finding"      t_a_file_that_cannot_be_written_is_a_finding
+run_test "a rewrite is all or nothing"           t_a_rewrite_is_all_or_nothing_and_keeps_the_mode
 run_test "an unreachable host is a group"       t_an_unreachable_host_is_a_group_not_an_error
 finish
