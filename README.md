@@ -343,6 +343,14 @@ tally.
 - [datacenter_visualization](https://github.com/MartinGallagher-code/datacenter_visualization) — the `.dc` layout `manifest` and `reckon` read, and the viewer `reckon --overlay` paints
 - [provost](https://github.com/MartinGallagher-code/provost) — turn command output into a tidy dataset
 
+## Contributing
+
+Contributions are welcome. So that they can be offered under both the
+GPL and commercial licences, each pull request needs its author's agreement
+to the [contributor licence agreement](https://github.com/MartinGallagher-code/binnacle/blob/main/CLA.md);
+you keep the copyright in your work.
+[CONTRIBUTING.md](https://github.com/MartinGallagher-code/binnacle/blob/main/CONTRIBUTING.md) says how.
+
 ## License
 
 Copyright (C) 2026 Martin J. Gallagher
