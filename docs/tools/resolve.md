@@ -37,11 +37,14 @@ resolve -- node07, 3 resolvers, 1 name, from /etc/resolv.conf
             it. Everything still works, and every lookup pays a timeout to
             find that out.
 
-  CRITICAL  a resolver not answering    1 of 3 resolvers did not answer:
-                                        10.0.0.53 -- including the first one tried
-  WARN      getaddrinfo is the slow part getaddrinfo took 5002ms where the
-                                        fastest resolver answered in 2ms
-  ok        resolvers disagree, a name does not resolve, tcp 53 blocked
+  CRITICAL  a resolver not answering   1 of 3 resolvers did not answer:
+                                       10.0.0.53 -- including the first one
+                                       tried
+  WARN      getaddrinfo is the slow part
+                                       getaddrinfo took 5002ms where the
+                                       fastest resolver answered in 1.9ms
+  ok        a name does not resolve, a resolver is slow, aaaa queries
+            dropped, no resolver answered, no resolvers configured (+5)
 
   RESOLVERS
     10.0.0.53              no answer  (timed out after 2.0s) <- tried first
@@ -50,9 +53,9 @@ resolve -- node07, 3 resolvers, 1 name, from /etc/resolv.conf
                            search example.com  ndots:1
 
   NAMES
-    db01.example.com       10.0.0.54          10.0.0.7
-    db01.example.com       10.0.0.55          10.0.0.7
-    db01.example.com       getaddrinfo        10.0.0.7  (5002ms)
+    db01                   10.0.0.54          10.0.0.7  (as db01.example.com)
+    db01                   10.0.0.55          10.0.0.7  (as db01.example.com)
+    db01                   getaddrinfo        10.0.0.7  (5002ms)
 
   WHAT TO DO NEXT
     * Resolution still works, which is exactly why this survives for months.
@@ -61,11 +64,20 @@ resolve -- node07, 3 resolvers, 1 name, from /etc/resolv.conf
       latency, and no query against the working server will ever show it.
       Remove it from /etc/resolv.conf, or fix it -- and if that file is
       generated, fix whatever generates it.
+    * The resolver is not the slow part -- the path to it is fine and the
+      library is still slow, so the cost is in the configuration. The
+      findings above name the specific one: a dead server earlier in the
+      list, the search-domain walk, or an unanswered AAAA. This line is the
+      total your application actually pays.
 ```
 
 The `5002ms` on the last line is the point: the resolvers that answered are
 fast, and the library is still five seconds slow. That gap is the cost of
 the configuration rather than of the network.
+
+`(as db01.example.com)` is the search list at work: `db01` has no dots, so
+it was asked for with each search domain first, the way `getaddrinfo` asks,
+and that is the name the resolvers answered for.
 
 The verdict names the **cause** rather than the biggest number, in the same
 voice as the rest of binnacle.
@@ -73,8 +85,9 @@ voice as the rest of binnacle.
 ## The rules
 
 Thirteen, each a pure function of a fact dictionary, same as
-[`why-slow`](why-slow.md). `--rules` prints them all with their reasoning;
-`--explain ID` prints one.
+[`why-slow`](why-slow.md). `--rules` prints them all with what each needs
+and its reasoning; `--explain ID` prints one. The thresholds are in the
+table below.
 
 | Rule | Fires when | Why it matters |
 |---|---|---|
@@ -98,12 +111,27 @@ Two of those deserve calling out, because the tool goes and checks rather
 than reasoning from the configuration file:
 
 - **The search list.** An unqualified name is tried against every search
-  domain in turn. `resolve` walks that list against a live server and counts
-  the NXDOMAINs that come back before the real answer, so the finding is
-  *"2 wasted queries, costing 41ms"* rather than *"your search list is long"*.
+  domain in turn. `resolve` walks that list, asking for every `--type`, and
+  counts the names that come back empty before the real answer, so the
+  finding is *"2 wasted queries, costing 41ms"* rather than *"your search
+  list is long"*. The cost is measured on the first resolver that answered,
+  deliberately: that is the one the stub asks first, so it is the cost an
+  application pays. The queries for one name go out side by side, as the
+  stub sends them, so its time is the slowest of them rather than their sum.
 - **AAAA.** A dropped AAAA query and a name with no AAAA record look
   identical in every log. They are distinguished here by asking for both and
   seeing whether one never comes back at all.
+
+## Names are asked for the way the stub asks
+
+A name is not sent to the resolvers only as typed. Like `getaddrinfo`, a
+name with fewer dots than `ndots` is tried with each search domain first and
+as typed last; one with at least that many is tried as typed first and then
+with each search domain; a trailing dot means exactly the name written.
+Each resolver is walked that way until a name has an answer, so `resolve
+db01` finds `db01.example.com` where `getaddrinfo` would, instead of
+reporting that `db01` resolves nowhere. `--no-search` asks for each name as
+typed and nothing else, which also means no search-list cost is measured.
 
 ## Round-robin is not disagreement
 
@@ -135,8 +163,9 @@ here until the cache misses, so the report says so outright and offers the
 upstreams to measure directly:
 
 ```text
-  INFO  measuring a local stub  127.0.0.53 is systemd-resolved -- the upstreams
-                                behind it were not measured; it forwards to 10.0.0.53
+  INFO      measuring a local stub     127.0.0.53 is systemd-resolved -- the
+                                       upstreams behind it were not
+                                       measured; it forwards to 10.0.0.53
 ```
 
 ## For fleets
@@ -152,7 +181,27 @@ single resolver with a stale zone, or one rack pointed at the wrong server,
 shows up as its own group instead of as intermittent application errors.
 
 `--csv` and `--json` each write to stdout when the path is left out or
-is `-`, and to the file named otherwise.
+is `-`, and then stdout carries that document alone, ready for a pipe.
+Given a file, they write it and the report still prints on stdout as it
+would without them.
+
+## What the printing flags change
+
+`--min-severity` and `--quiet` shape only what is printed. `--min-severity
+L` leaves out the findings below `L`; `--quiet` prints the verdict, the
+findings and what to do next, without the resolver and name tables. Neither
+changes the verdict, the CSV, the JSON or `--exit-code`, which count every
+finding.
+
+## The environment
+
+`RESOLVE_SERVERS` (a comma-separated list, used as if each were given with
+`--server`), `RESOLVE_TYPES`, `RESOLVE_TIMEOUT`, `RESOLVE_ATTEMPTS`,
+`RESOLVE_MIN_SEVERITY`, `RESOLVE_CONF` and `RESOLVE_HOSTS` supply defaults.
+A flag replaces the environment's value and never adds to it: `--server
+10.0.0.53` asks that one resolver, whatever `RESOLVE_SERVERS` holds. A value
+that is not a number, or a severity that is not `info`, `warn` or
+`critical`, is refused by name with status `2`.
 
 ## Exit codes
 
