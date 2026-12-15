@@ -152,7 +152,9 @@ t_single_snapshot_skips_rate_rules() {
         > "$TEST_TMPDIR/proc/meminfo"
     out="$(ws --proc-root "$TEST_TMPDIR/proc" --sys-root "$TEST_TMPDIR/nosys" \
              --interval 0 --no-exec --all)"
-    assert_contains "$out" "rerun without --interval 0"
+    # The reason is wrapped at its own column, so assert a piece of it
+    # that no line break can fall inside.
+    assert_contains "$out" "needs two snapshots"
 }
 
 t_a_counter_reset_is_unknown_not_negative() {
@@ -272,7 +274,7 @@ t_an_absent_conntrack_table_is_not_an_empty_one() {
         > "$TEST_TMPDIR/proc/meminfo"
     out="$(ws --proc-root "$TEST_TMPDIR/proc" --sys-root "$TEST_TMPDIR/nosys" \
              --interval 0 --no-exec --all)"
-    assert_contains "$out" "connection tracking is"
+    assert_contains "$out" "no conntrack table here"
     assert_not_contains "$out" "conntrack entries in use (0%)"
 }
 
@@ -474,4 +476,175 @@ run_test "a reset disk is not the busiest"    t_a_disk_whose_counters_reset_is_n
 run_test "a counter reset is unknown"          t_a_counter_reset_is_unknown_not_negative
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 run_test "--help states the real --top default" t_help_states_the_real_top_default
+
+# -- BN-016 ------------------------------------------------------------------
+
+t_a_bad_environment_value_is_refused_by_name() {
+    # argparse never checks a default, so WHY_SLOW_TOP=abc was a
+    # ValueError traceback -- for --help too, which builds the parser.
+    set +e
+    out="$(WHY_SLOW_TOP=abc ws --help 2>&1)"
+    rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "WHY_SLOW_TOP is not a number: 'abc'"
+    assert_not_contains "$out" "Traceback"
+    facts_json "$TEST_TMPDIR/f.json"
+    out="$(WHY_SLOW_MIN_SEVERITY=bad ws --from-facts "$TEST_TMPDIR/f.json" 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "info, warn, critical"
+    assert_not_contains "$out" "Traceback"
+}
+
+t_a_report_file_leaves_the_report_on_stdout() {
+    # Written to a file, CSV and JSON leave stdout free, so the report is
+    # printed as usual; on stdout they have it to themselves.
+    facts_json "$TEST_TMPDIR/f.json" cpu.steal_pct=22
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json" --csv "$TEST_TMPDIR/o.csv")"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(cat "$TEST_TMPDIR/o.csv")" "CPU_STEAL,CRITICAL"
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json" --json "$TEST_TMPDIR/o.json")"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(cat "$TEST_TMPDIR/o.json")" '"CPU_STEAL"'
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_not_contains "$out" "VERDICT"
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json" \
+        --csv "$TEST_TMPDIR/o2.csv" --json -)"
+    assert_not_contains "$out" "VERDICT"
+    printf '%s' "$out" | "$PY" -c 'import json, sys; json.load(sys.stdin)'
+}
+
+t_over_ssh_it_is_still_called_why_slow() {
+    # Fed to `python3 -`, argv[0] is "-": the heading, the advice and the
+    # JSON all called the tool "-".
+    install_fake_ssh
+    fake_host node01
+    facts_json "$FAKE_ROOT/node01/facts.json" cpu.steal_pct=22
+    out="$(ws --ssh node01 --ssh-cmd "$FAKE_BIN/ssh" --from-facts facts.json)"
+    assert_contains "$out" "why-slow -- testbox"
+    assert_not_contains "$out" "- -- testbox"
+    # Nothing to rerun on this side: the run came in on stdin.
+    assert_contains "$out" "rerun with --interval 10"
+    out="$(ws --ssh node01 --ssh-cmd "$FAKE_BIN/ssh" \
+        --from-facts facts.json --json)"
+    assert_contains "$out" '"tool": "why-slow"'
+}
+
+fake_dmesg() {
+    # A dmesg that answers -T in the ctime form, or refuses -T and prints
+    # seconds since boot, as an old util-linux or busybox one does.
+    cat > "$FAKE_BIN/dmesg" <<'SHIM'
+#!/bin/bash
+case "$*" in
+  *-T*) [ "$DMESG_MODE" = ctime ] || exit 1; cat "$DMESG_OUT" ;;
+  *)    cat "$DMESG_OUT" ;;
+esac
+SHIM
+    chmod +x "$FAKE_BIN/dmesg"
+    mkdir -p "$TEST_TMPDIR/proc"
+    printf 'cpu  100 0 20 500 5 0 2 10 0 0\ncpu0 100 0 20 500 5 0 2 10 0 0\n' \
+        > "$TEST_TMPDIR/proc/stat"
+    printf '0.40 0.30 0.20 1/210 9999\n' > "$TEST_TMPDIR/proc/loadavg"
+    printf '100000.00 1.0\n' > "$TEST_TMPDIR/proc/uptime"
+}
+
+t_boot_window_reaches_dmesg() {
+    # --boot-window reached only the journalctl fallback: dmesg counted
+    # every line since boot, so a month-old OOM kill read as today's.
+    fake_dmesg
+    export DMESG_OUT="$TEST_TMPDIR/dmesg.out"
+    {
+        printf '[ 1000.000000] Out of memory: Killed process 11 (ancient)\n'
+        printf '[99000.000000] Out of memory: Killed process 22 (recent)\n'
+        printf 'a line with no stamp: Out of memory: Killed process 33 (bare)\n'
+    } > "$DMESG_OUT"
+    out="$(DMESG_MODE=raw PATH="$FAKE_BIN:$PATH" ws --proc-root \
+        "$TEST_TMPDIR/proc" --sys-root "$TEST_TMPDIR/nosys" --interval 0 \
+        --boot-window 3600 --facts)"
+    assert_contains "$out" "(recent)"
+    assert_contains "$out" "(bare)"
+    assert_not_contains "$out" "(ancient)"
+    {
+        date -d '-30 days' '+[%a %b %e %H:%M:%S %Y] Out of memory: Killed process 11 (ancient)'
+        date -d '-10 minutes' '+[%a %b %e %H:%M:%S %Y] Out of memory: Killed process 22 (recent)'
+    } > "$DMESG_OUT"
+    out="$(DMESG_MODE=ctime PATH="$FAKE_BIN:$PATH" ws --proc-root \
+        "$TEST_TMPDIR/proc" --sys-root "$TEST_TMPDIR/nosys" --interval 0 \
+        --boot-window 3600 --facts)"
+    assert_contains "$out" "(recent)"
+    assert_not_contains "$out" "(ancient)"
+}
+
+t_rules_states_the_thresholds() {
+    # The help promised "every rule and its thresholds"; none were shown.
+    out="$(ws --rules)"
+    assert_contains "$out" "fires: pages swapped in+out: WARN >= 1000/s"
+    out="$(ws --explain CPU_STEAL)"
+    assert_contains "$out" "CRITICAL >= 15%"
+    [ "$(ws --rules | grep -c '^    fires: ')" -eq \
+      "$(ws --rules | grep -c '^    needs: ')" ] || fail "a rule has no thresholds"
+}
+
+t_a_cause_leads_a_more_severe_symptom() {
+    # Severity was sorted before cause, so swapping at WARN lost the
+    # verdict to the CRITICAL CPU number it was causing.
+    facts_json "$TEST_TMPDIR/f.json" mem.pswpin_per_s=800 \
+        mem.pswpout_per_s=700 psi.mem.full10=0 \
+        cpu.load1=70 cpu.count=4 cpu.busy_pct=95 cpu.iowait_pct=1
+    csv="$(ws --from-facts "$TEST_TMPDIR/f.json" --csv | cut -d, -f3,4)"
+    assert_contains "$csv" "SWAP_THRASH,WARN"
+    assert_contains "$csv" "CPU_SATURATED,CRITICAL"
+    assert_eq "$(printf '%s\n' "$csv" | sed -n 2p)" "SWAP_THRASH,WARN"
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$(printf '%s' "$out" | grep VERDICT)" "memory-starved"
+    # --exit-code still answers for the worst finding, not the first.
+    set +e
+    ws --from-facts "$TEST_TMPDIR/f.json" --exit-code > /dev/null
+    rc=$?
+    set -e
+    assert_status $rc 20
+}
+
+t_the_generic_verdict_keeps_its_acronyms() {
+    facts_json "$TEST_TMPDIR/f.json" net.tcp_retrans_pct=3
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "TCP retransmitting:"
+    assert_not_contains "$out" "Tcp"
+}
+
+t_a_long_title_keeps_out_of_its_detail() {
+    # A title past its 22 columns ran into the detail with one space.
+    facts_json "$TEST_TMPDIR/f.json" \
+        'proc.dstate=[{"comm":"a","pid":1},{"comm":"b","pid":2},{"comm":"c","pid":3}]'
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "processes stuck in uninterruptible sleep"
+    assert_not_contains "$out" "sleep 3 processes"
+    # On a healthy box the next steps keep the spaces that line them up.
+    facts_json "$TEST_TMPDIR/ok.json"
+    out="$(ws --from-facts "$TEST_TMPDIR/ok.json")"
+    assert_contains "$out" "resolve <the name it looks up>         (is it DNS?)"
+}
+
+t_kernel_thermal_lines_are_judged() {
+    # kern.throttle was collected and no rule read it.
+    facts_json "$TEST_TMPDIR/f.json" \
+        'kern.throttle=["CPU3: Core temperature above threshold, cpu clock throttled"]'
+    out="$(ws --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_contains "$out" "THERMAL_EVENTS,WARN"
+    assert_contains "$out" "Core temperature above threshold"
+    facts_json "$TEST_TMPDIR/ok.json" 'kern.throttle=[]'
+    out="$(ws --from-facts "$TEST_TMPDIR/ok.json" --csv)"
+    assert_not_contains "$out" "THERMAL_EVENTS"
+}
+
+run_test "a bad env value is refused by name" t_a_bad_environment_value_is_refused_by_name
+run_test "a report file leaves the report"    t_a_report_file_leaves_the_report_on_stdout
+run_test "over --ssh it is still why-slow"    t_over_ssh_it_is_still_called_why_slow
+run_test "--boot-window reaches dmesg"        t_boot_window_reaches_dmesg
+run_test "--rules states the thresholds"      t_rules_states_the_thresholds
+run_test "a cause leads a worse symptom"      t_a_cause_leads_a_more_severe_symptom
+run_test "the verdict keeps its acronyms"     t_the_generic_verdict_keeps_its_acronyms
+run_test "a long title keeps out of detail"   t_a_long_title_keeps_out_of_its_detail
+run_test "kernel thermal lines are judged"    t_kernel_thermal_lines_are_judged
 finish
