@@ -413,4 +413,157 @@ run_test "timesyncd keeps sources elsewhere"    t_timesyncd_keeps_its_sources_so
 run_test "the daemon is found by reading"       t_the_daemon_is_found_by_reading_not_by_exec
 run_test "the hardware clock is read"           t_the_hardware_clock_is_read_from_where_it_lives
 run_test "a dash is stdout, not a file"           t_a_dash_is_stdout_not_a_file
+
+# --- BN-016 -----------------------------------------------------------------
+
+# fact KEY -- one fact from a --facts run on stdin, as Python prints it.
+fact() { "$PY" -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
+
+# flat TEXT -- a report with its wrapping undone, so a phrase can be found
+# whichever line the wrap put it on.
+flat() { printf '%s' "$1" | tr -s ' \n' ' '; }
+
+# quick ARGS -- a live run that gives up fast on an address with nothing
+# behind it, and never runs timedatectl.
+quick() { sk --no-exec --timeout 0.2 --attempts 1 --samples 1 "$@"; }
+
+t_a_server_flag_replaces_the_environment_list() {
+    # -S was an append action defaulting to SKEW_SERVERS, so the flag
+    # added to the list instead of replacing it.
+    port="$(free_port)"
+    dead="$(free_port)"
+    start_fake_ntp "$port" '{"offset": 0}'
+    out="$(SKEW_SERVERS="127.0.0.1:$dead" quick --server "127.0.0.1:$port" --facts)"
+    assert_eq "$(printf '%s' "$out" | fact srv.list)" "['127.0.0.1:$port']"
+    out="$(SKEW_SERVERS="127.0.0.1:$port,127.0.0.1:$dead" quick --facts)"
+    assert_eq "$(printf '%s' "$out" | fact srv.count)" "2"
+}
+
+t_a_bad_environment_value_is_refused_by_name() {
+    set +e
+    out="$(SKEW_SAMPLES=abc sk --help 2>&1)"
+    rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "SKEW_SAMPLES is not a number: 'abc'"
+    assert_not_contains "$out" "Traceback"
+    skew_facts_json "$TEST_TMPDIR/f.json"
+    out="$(SKEW_MIN_SEVERITY=bad sk --from-facts "$TEST_TMPDIR/f.json" 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "info, warn, critical"
+    assert_not_contains "$out" "Traceback"
+}
+
+t_a_report_file_leaves_the_report_on_stdout() {
+    skew_facts_json "$TEST_TMPDIR/f.json" clock.offset_s=4.2
+    out="$(sk --from-facts "$TEST_TMPDIR/f.json" --csv "$TEST_TMPDIR/o.csv")"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(cat "$TEST_TMPDIR/o.csv")" "CLOCK_OFFSET,WARN"
+    out="$(sk --from-facts "$TEST_TMPDIR/f.json" --json "$TEST_TMPDIR/o.json")"
+    assert_contains "$out" "VERDICT"
+    out="$(sk --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_not_contains "$out" "VERDICT"
+}
+
+t_a_fast_clock_is_ahead_of_its_sources() {
+    # "4.2s fast the 3 sources that answered" was a word short.
+    skew_facts_json "$TEST_TMPDIR/f.json" clock.offset_s=-4.2
+    out="$(flat "$(sk --from-facts "$TEST_TMPDIR/f.json")")"
+    assert_contains "$out" "4.2s ahead of the 3 sources that answered"
+    assert_not_contains "$out" "fast the"
+    skew_facts_json "$TEST_TMPDIR/g.json" clock.offset_s=-400
+    out="$(flat "$(sk --from-facts "$TEST_TMPDIR/g.json")")"
+    assert_contains "$out" "clock is 6m 40s ahead of the sources"
+}
+
+t_an_unsynchronised_source_is_left_out_of_the_clock() {
+    # A stratum-16 source went into the median offset and the spread, and
+    # its 16 into the maximum stratum, so STRATUM_HIGH could never fire.
+    bad="$(free_port)"
+    start_fake_ntp "$bad" '{"offset": 600, "stratum": 16}'
+    good="$(free_port)"
+    start_fake_ntp "$good" '{"offset": 0, "stratum": 12}'
+    out="$(sk --server "127.0.0.1:$bad" --server "127.0.0.1:$good" \
+        --samples 1 --attempts 1 --timeout 1 --csv)"
+    assert_contains "$out" "SOURCE_UNUSABLE,WARN"
+    assert_contains "$out" "STRATUM_HIGH,WARN"
+    assert_not_contains "$out" "CLOCK_OFFSET"
+    assert_not_contains "$out" "SOURCES_DISAGREE"
+}
+
+t_timesyncd_drop_ins_and_built_in_servers_count() {
+    # Ubuntu's stock timesyncd.conf is all comments, and timesyncd then
+    # uses the servers compiled into it: that read as CRITICAL "no time
+    # source configured".
+    mkdir -p "$TEST_TMPDIR/proc/1" "$TEST_TMPDIR/proc/77"
+    printf 'systemd\n' > "$TEST_TMPDIR/proc/1/comm"
+    printf 'systemd-timesyn\n' > "$TEST_TMPDIR/proc/77/comm"
+    printf '[Time]\n#NTP=\n#FallbackNTP=ntp.ubuntu.com\n' > "$TEST_TMPDIR/ts.conf"
+    out="$(quick --chrony-conf /nonexistent --ntp-conf /nonexistent \
+        --timesyncd-conf "$TEST_TMPDIR/ts.conf" --proc-root "$TEST_TMPDIR/proc" --csv)"
+    assert_not_contains "$out" "NO_SYNC_CONFIGURED"
+    assert_not_contains "$out" "NO_SYNC_DAEMON"
+    out="$(quick --chrony-conf /nonexistent --ntp-conf /nonexistent \
+        --timesyncd-conf "$TEST_TMPDIR/ts.conf" --proc-root "$TEST_TMPDIR/proc" --facts)"
+    assert_eq "$(printf '%s' "$out" | fact cfg.builtin)" "True"
+    # Drop-ins are read after the file, in name order, and an empty
+    # assignment empties the list.
+    printf '[Time]\nNTP=127.0.0.21\n' > "$TEST_TMPDIR/ts2.conf"
+    mkdir -p "$TEST_TMPDIR/ts2.conf.d"
+    printf '[Time]\nNTP=\nNTP=127.0.0.22\n' > "$TEST_TMPDIR/ts2.conf.d/50-site.conf"
+    printf '[Time]\nFallbackNTP=127.0.0.23\n' > "$TEST_TMPDIR/ts2.conf.d/60-fb.conf"
+    out="$(quick --chrony-conf /nonexistent --ntp-conf /nonexistent \
+        --timesyncd-conf "$TEST_TMPDIR/ts2.conf" --proc-root "$TEST_TMPDIR/proc" --facts)"
+    assert_eq "$(printf '%s' "$out" | fact cfg.servers)" "['127.0.0.22', '127.0.0.23']"
+}
+
+t_chrony_sources_in_sourcedir_and_confdir_count() {
+    # Debian's chrony.conf keeps its sources in sourcedir and confdir.
+    mkdir -p "$TEST_TMPDIR/sources.d" "$TEST_TMPDIR/conf.d"
+    printf 'server 127.0.0.31 iburst\n' > "$TEST_TMPDIR/sources.d/site.sources"
+    printf 'pool 127.0.0.32 iburst\n' > "$TEST_TMPDIR/conf.d/pool.conf"
+    printf 'confdir %s\nsourcedir %s\n' "$TEST_TMPDIR/conf.d" \
+        "$TEST_TMPDIR/sources.d" > "$TEST_TMPDIR/chrony.conf"
+    out="$(quick --chrony-conf "$TEST_TMPDIR/chrony.conf" --facts)"
+    assert_eq "$(printf '%s' "$out" | fact cfg.servers)" "['127.0.0.32', '127.0.0.31']"
+}
+
+t_a_big_offset_says_how_long_chronyd_takes() {
+    # The advice said chronyd "may never close this gap" without makestep;
+    # it slews any offset, at up to 83ms a second.
+    skew_facts_json "$TEST_TMPDIR/f.json" clock.offset_s=252
+    out="$(flat "$(sk --from-facts "$TEST_TMPDIR/f.json")")"
+    assert_contains "$out" "83ms a second"
+    assert_contains "$out" "at least 50m 36s"
+    assert_not_contains "$out" "may never close"
+}
+
+t_an_unreadable_process_table_is_not_no_daemon() {
+    # Not finding a daemon in a /proc that could not be read said "no time
+    # daemon running" -- a CRITICAL about a box that may well run one.
+    printf 'server 127.0.0.41\n' > "$TEST_TMPDIR/chrony.conf"
+    out="$(quick --chrony-conf "$TEST_TMPDIR/chrony.conf" \
+        --proc-root "$TEST_TMPDIR/no-proc" --facts)"
+    assert_eq "$(printf '%s' "$out" | fact sync.daemon_running)" "None"
+    out="$(quick --chrony-conf "$TEST_TMPDIR/chrony.conf" \
+        --proc-root "$TEST_TMPDIR/no-proc" --csv)"
+    assert_not_contains "$out" "NO_SYNC_DAEMON"
+    # A table read whole with no daemon in it is still "none running".
+    mkdir -p "$TEST_TMPDIR/proc/1"
+    printf 'systemd\n' > "$TEST_TMPDIR/proc/1/comm"
+    out="$(quick --chrony-conf "$TEST_TMPDIR/chrony.conf" \
+        --proc-root "$TEST_TMPDIR/proc" --csv)"
+    assert_contains "$out" "NO_SYNC_DAEMON,CRITICAL"
+}
+
+run_test "--server replaces SKEW_SERVERS"       t_a_server_flag_replaces_the_environment_list
+run_test "a bad env value is refused by name"   t_a_bad_environment_value_is_refused_by_name
+run_test "a report file leaves the report"      t_a_report_file_leaves_the_report_on_stdout
+run_test "a fast clock is ahead of its sources" t_a_fast_clock_is_ahead_of_its_sources
+run_test "an unsynchronised source is left out" t_an_unsynchronised_source_is_left_out_of_the_clock
+run_test "timesyncd drop-ins and built-ins"     t_timesyncd_drop_ins_and_built_in_servers_count
+run_test "chrony sourcedir and confdir count"   t_chrony_sources_in_sourcedir_and_confdir_count
+run_test "a big offset says how long it takes"  t_a_big_offset_says_how_long_chronyd_takes
+run_test "an unreadable /proc is not no daemon" t_an_unreadable_process_table_is_not_no_daemon
 finish
