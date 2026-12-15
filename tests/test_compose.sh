@@ -509,6 +509,39 @@ t_a_rewrite_is_all_or_nothing_and_keeps_the_mode() {
     assert_contains "$(cat "$TEST_TMPDIR/keep/real.json")" "{"
 }
 
+t_ctrl_c_from_an_installed_command_is_not_a_traceback() {
+    # The console scripts call each module's main() directly; only
+    # `python3 FILE` ever ran the __main__ block that caught Ctrl-C, so an
+    # installed tool interrupted printed a traceback.  main() is what the
+    # console script runs, so main() is where the catch has to be.
+    "$PY" - "$BINNACLE_DIR" <<'EOF'
+import glob, io, os, sys
+root = sys.argv[1]
+sys.path.insert(0, root)
+bad = []
+for path in sorted(glob.glob(os.path.join(root, "*.py"))):
+    name = os.path.basename(path)[:-3]
+    if name == "__init__":
+        continue
+    mod = __import__(name)
+    def boom(argv=None):
+        raise KeyboardInterrupt
+    mod._main = boom
+    err, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        rc = mod.main([])
+    except BaseException as e:
+        rc = "raised %r" % e
+    said, sys.stderr = sys.stderr.getvalue(), err
+    if rc != 130 or "interrupted" not in said:
+        bad.append("%s: %r %r" % (name, rc, said))
+if bad:
+    sys.stderr.write("\n".join(bad) + "\n")
+    sys.exit(1)
+EOF
+    assert_status $? 0
+}
+
 t_declared_copies_have_not_drifted() {
     # No module imports another -- each tool is scp'd to machines that have
     # never heard of this package -- so helpers are duplicated on purpose
@@ -716,5 +749,6 @@ run_test "an edited host file keeps its bytes"  t_an_edited_host_file_keeps_the_
 run_test "a notepad file still means the same"  t_a_file_saved_by_notepad_still_means_the_same_thing
 run_test "an unwritable file is a finding"      t_a_file_that_cannot_be_written_is_a_finding
 run_test "a rewrite is all or nothing"           t_a_rewrite_is_all_or_nothing_and_keeps_the_mode
+run_test "ctrl-c is not a traceback"            t_ctrl_c_from_an_installed_command_is_not_a_traceback
 run_test "an unreachable host is a group"       t_an_unreachable_host_is_a_group_not_an_error
 finish

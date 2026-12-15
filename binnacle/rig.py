@@ -1026,7 +1026,7 @@ def build_parser():
     return p
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     argv = sys.argv[1:] if argv is None else list(argv)
     ours, command = split_argv(argv)
@@ -1086,12 +1086,19 @@ def main(argv=None):
     return 126
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(CANCELLED)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

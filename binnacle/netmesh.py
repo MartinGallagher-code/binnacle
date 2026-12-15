@@ -4560,7 +4560,7 @@ def _check_numbers(args):
         die("--duration cannot be negative, got %g" % dur)
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     argv = list(sys.argv[1:] if argv is None else argv)
     parser, sub = build_parser()
@@ -4583,12 +4583,19 @@ def main(argv=None):
     return args.func(args)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

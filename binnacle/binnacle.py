@@ -498,7 +498,7 @@ def watch(argv):
     return agree.main(["watch"] + list(argv))
 
 
-def main(argv=None):
+def _main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     # Before _stdio_safe, not after: agree's main makes stdout safe itself,
     # and wrapping an ASCII stdout twice leaves the first wrapper to be
@@ -555,19 +555,28 @@ def main(argv=None):
     return status_of(tools)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
     except BrokenPipeError:
-        # `binnacle help | head` is a normal way to use this.
+        # Nothing more can reach the reader.  stdout goes to /dev/null so
+        # the interpreter's own flush at exit does not complain as well.
         try:
-            sys.stdout.close()
-        except Exception:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
             pass
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file is the one that may import its siblings

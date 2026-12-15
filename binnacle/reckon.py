@@ -4550,7 +4550,7 @@ def check_args(args):
             "from")
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     args = build_parser().parse_args(argv)
     if args.rules:
@@ -4667,14 +4667,28 @@ def main_ramp(args, layout, rename):
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
     except BrokenPipeError:
-        sys.exit(0)
+        # Nothing more can reach the reader.  stdout goes to /dev/null so
+        # the interpreter's own flush at exit does not complain as well.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings
