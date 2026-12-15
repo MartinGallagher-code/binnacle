@@ -51,7 +51,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"
