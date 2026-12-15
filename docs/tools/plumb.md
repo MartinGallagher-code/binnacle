@@ -124,16 +124,36 @@ The shape of the difference, together with what the box itself knows:
 
 | What it looks like | Likely cause | Evidence read alongside |
 |---|---|---|
-| exactly one flipped bit | memory | EDAC corrected and uncorrected counts, or the fact that no EDAC driver is loaded to report them; machine-check taint |
+| exactly one flipped bit | memory (in a privileged file, worded as what it is consistent with — see below) | EDAC corrected and uncorrected counts, or the fact that no EDAC driver is loaded to report them; machine-check taint |
 | a few bytes rewritten in a setuid program, PAM module, the loader or an auth file | a page-cache write | the 2026 bugs' entry-point modules, loaded or built in; Dirty Pipe if the version is in range; unprivileged user namespaces for pedit COW |
 | …at the ELF entry point, or over the ELF header | as above, more strongly | the entry point is worked out from the program headers |
-| whole pages wrong, or zeroed, in memory | a page-cache bug in the kernel | the kernel log's `VM_BUG_ON_FOLIO` and bad-page lines; taint `B` and `D` |
+| whole pages wrong, or zeroed, in memory | a page-cache bug in the kernel; in a privileged file, pages of other data are treated as a write (`CACHE_TAMPERED`), and a page served empty is reported with the warning that a deliberate wipe would look the same | the kernel log's `VM_BUG_ON_FOLIO` and bad-page lines; taint `B` and `D` |
 | zeros on disk under a write made since boot | a lost write | the filesystem and kernel version against the reported ext4 and btrfs writeback bugs; I/O and filesystem errors in the kernel log |
 | two reads past the cache disagree | the storage | md `mismatch_cnt`; I/O errors |
 
-A single flipped bit in a setuid program is still reported as memory, not
-as an attack. Hardware does not pick its targets, and calling it an attack
-would send someone looking for an intruder instead of replacing a DIMM.
+"Whole pages" means whole as the file fills them: a file shorter than a
+page, or the last page of any file, is whole when all of the part it fills
+is wrong, give or take a few bytes that match by coincidence at the edges.
+
+A single flipped bit in a setuid program stays under `CACHE_CORRUPT`
+rather than `CACHE_TAMPERED`. Hardware does not pick its targets, and
+calling every flip an attack would send someone looking for an intruder
+instead of replacing a DIMM. But one bit is also all a targeted write
+needs: a uid of `1000` becomes `0000` in `/etc/passwd` by clearing one
+bit. So in a privileged file the report says what was seen and what it is
+consistent with, never "hardware" as a fact. When the memory controller has
+logged errors or the kernel a machine check, it says the flip fits failing
+memory and does not rule out an attack. When nothing points at the
+hardware, it says so. Either way the fix says to keep the evidence (`cat
+FILE > ~/NAME.evidence`, and `last` and the auth log) before the page is
+evicted.
+
+The same caution runs the other way for whole pages. In a privileged file,
+whole pages of other data are `CACHE_TAMPERED`: a kernel bug serving the
+wrong page would look the same, but with privilege at stake the change is
+treated as a write until shown otherwise. A privileged page served empty
+grants nothing, so it stays `CACHE_CORRUPT`, still with the warning that a
+deliberate wipe would look the same.
 
 Known bugs are named as **candidates to check against your vendor's
 advisory, never as a diagnosis**. Distributions backport fixes without
@@ -224,7 +244,9 @@ corruption could have been caught: the new image's good copy was still in
 the page cache.
 
 `--csv` and `--json` each write to stdout when the path is left out or
-is `-`, and to the file named otherwise.
+is `-`, and then stdout carries that document alone, ready for a pipe.
+Given a file, they write it and the report still prints on stdout as it
+would without them.
 
 ## Rules
 
@@ -236,8 +258,8 @@ one exists. In verdict precedence order:
 | `DISK_UNSTABLE` | CRITICAL | two reads past the cache return different bytes |
 | `DISK_UNREADABLE` | CRITICAL | one copy cannot be read while the other can |
 | `DISK_WRONG` | CRITICAL | the disk copy is wrong and the cache holds the good one |
-| `CACHE_TAMPERED` | CRITICAL | a privileged file is altered in memory, its disk copy intact |
-| `CACHE_CORRUPT` | CRITICAL | any other file wrong in memory, its disk copy intact |
+| `CACHE_TAMPERED` | CRITICAL | a privileged file is altered in memory, its disk copy intact, by anything but one flipped bit or a page served empty |
+| `CACHE_CORRUPT` | CRITICAL | any other file wrong in memory, its disk copy intact; in a privileged file, one flipped bit or a page served empty |
 | `CACHE_DISK_DIFFER` | CRITICAL | the copies differ and nothing can say which is right |
 | `NOTHING_COMPARED` | WARN | every file was skipped |
 | `MEMORY_ERRORS` | CRITICAL / WARN | EDAC reports uncorrected / corrected errors |
@@ -284,6 +306,15 @@ the ones whose corruption costs the most:
   side from a copy under `DIR` instead, which is how the comparison itself
   is tested without a broken disk.
 - **Exit status is 0 unless you ask for `--exit-code`.**
+- **`--min-severity` and `--quiet` shape only what is printed.**
+  `--min-severity L` leaves out the findings below `L`; `--quiet` prints the
+  verdict, the findings and what to do next, without the differences and
+  the rules that passed. Neither changes the verdict, the CSV, the JSON or
+  `--exit-code`, which count every finding.
+- **Defaults can come from the environment:** `PLUMB_MAX_MB`,
+  `PLUMB_MIN_SEVERITY`, `PLUMB_PROC`, `PLUMB_SYS`, `PLUMB_DPKG_INFO` and
+  `PLUMB_DISK_VIEW`. A value that is not a number, or a severity that is not
+  `info`, `warn` or `critical`, is refused by name with status `2`.
 
 ## Where it does not help
 
