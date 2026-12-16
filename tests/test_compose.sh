@@ -760,6 +760,12 @@ t_two_documents_never_share_stdout() {
     assert_status $rc 2
     assert_contains "$out" "--samples, --csv and --json all want standard output"
     set +e
+    out="$("$PY" "$BINNACLE_DIR/reckon.py" --iperf /dev/null --overlay - \
+           --flows - 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "--overlay and --flows both want standard output"
+    set +e
     out="$("$PY" "$BINNACLE_DIR/dredge.py" --cmd true --csv - --tsv - 2>&1)"
     rc=$?
     set -e
