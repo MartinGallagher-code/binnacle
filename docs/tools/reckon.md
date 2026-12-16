@@ -246,6 +246,12 @@ the cause, and "short" is its symptom.
 | `HOST_REGRESSED` | a host fell `--drop` points since `--baseline` while its rack held |
 | `GROUP_REGRESSED` | half a rack fell `--drop` points while the other racks held |
 | `FLEET_REGRESSED` | the median host fell `--drop` points, still above `--short` |
+| `HOST_LOSS_ROSE` | a host's loss rose `--loss-rise` points since `--baseline` while its rack held |
+| `GROUP_LOSS_ROSE` | half a rack's loss rose `--loss-rise` points while the other racks held |
+| `FLEET_LOSS_ROSE` | the median host's loss rose `--loss-rise` points |
+| `HOST_RTT_ROSE` | a host's RTT under load rose `--rtt-rise` µs and `--rtt-factor` times since `--baseline` while its rack held |
+| `GROUP_RTT_ROSE` | half a rack's RTT under load rose as much while the other racks held |
+| `FLEET_RTT_ROSE` | the median host's RTT under load rose as much |
 | `FLOW_SHORT` | flows below `--short` between hosts that are otherwise fine |
 | `LOSS_BELOW_CAPACITY` | ≥1% loss on paced flows the hardware has room for |
 | `QUEUEING` | loaded RTT ≥ `--bloat` × idle, and 50 µs more |
@@ -306,9 +312,10 @@ reckon floor.dc --mx reports/ --run wed --baseline runs/tue.json
 `--run` names a run, and the next one says "since run tue"; without it,
 the comparison names the earlier run by its own last timestamp.
 
-Three rules read it, in the same order as the shortfalls and for the same
-reason — one fault that moved a whole rack is one finding, not one per
-host:
+It compares each host's **efficiency**, and beside it each host's **loss**
+and **queueing** (below). Three rules read efficiency, in the same order as
+the shortfalls and for the same reason — one fault that moved a whole rack
+is one finding, not one per host:
 
 - **`HOST_REGRESSED`** — a host fell `--drop` points (default 5) while the
   rest of its rack, or with no rack the fleet, held. This is the one the
@@ -326,12 +333,6 @@ host:
   test's settings, a roll-out, or the switches; when the two runs were
   described differently (another packet size, another window) it says so.
 
-`--baseline` compares **efficiency**, nothing else. Loss and queueing are
-judged in each run on its own — `LOSS_BELOW_CAPACITY` and `QUEUEING` fire
-in the run that has them — but not against the baseline, so a fault that
-shows only as new loss or a longer queue, with every flow still at its
-rate, is reported without a "since".
-
 A host already below `--short` is not reported a second time as fallen.
 Its shortfall finding carries its old figure instead — *"…; it was 98% in
 run tue"* — because a host at 61% that was at 98% last week is a new fault,
@@ -347,6 +348,78 @@ hand-edited NaN, a string, a negative efficiency) is counted and left out,
 never read as a fall. A baseline from the other workload — an iperf
 reckoning against an mx run — is refused: UDP request rates and TCP goodput
 grade different things.
+
+### Loss and queueing
+
+Efficiency is not all a fault moves. A link that drops a few per cent of the
+round trips, or a buffer that has started to fill, can leave every flow at
+its rate: inside `--drop`, so the rules above have nothing to say. So
+`--baseline` compares each host's loss and queueing as well, wherever both
+runs measured them. Each is read the way efficiency is — the **median of
+the flows the host is an end of** — so a host whose own link drops or
+queues has all of its flows moved, and a host with one bad peer has one:
+
+- **Loss** is mx's loss on the flows the hardware has room for, the ones
+  `LOSS_BELOW_CAPACITY` reads. There it should be nothing at any target. An
+  unpaced flow's loss is the link it fills, and moves with how hard the
+  agents push, so it is not compared.
+- **Queueing** is the RTT a flow adds under load over its idle RTT, on
+  every flow, which needs `--idle`. A full link's standing queue is bounded
+  by its buffer, so the baseline holds that queue too, and only growth
+  beyond it counts.
+
+```text
+  WARN      host loss rose  a1's loss rose from 0.00% to 3.00% since run tue
+                            (median of its flows with room for their target),
+                            while the rest of r01 held; its efficiency held at
+                            100%
+```
+
+Six rules read them, three for each figure, in the shape of the three
+above: **`HOST_LOSS_ROSE`** and **`HOST_RTT_ROSE`** name a host that rose
+while the rest of its rack (or, with no rack, the fleet) held;
+**`GROUP_LOSS_ROSE`** and **`GROUP_RTT_ROSE`** half a rack that rose while
+the other racks held, and say where the figure is now — the flows crossing
+the rack's boundary losing or queueing more than the flows inside it put it
+on the uplinks, both alike on the switch or something the rack's hosts
+share; **`FLEET_LOSS_ROSE`** and **`FLEET_RTT_ROSE`** the median host, and
+say when the two runs were described differently, because a heavier load
+fills every queue further.
+
+What counts as a rise:
+
+| Flag | Default | A rise is |
+|---|---|---|
+| `--loss-rise PTS` | 1 | loss this many points above the baseline's |
+| `--rtt-rise US` | 50 | RTT under load this many µs above the baseline's… |
+| `--rtt-factor F` | 2 | …and this many times it |
+
+`--loss-rise` is mx summarize's own loss line, the one
+`LOSS_BELOW_CAPACITY` uses: below a point, loss is noise on a busy fabric,
+so a rise smaller than that is noise as well. `--rtt-rise` is `QUEUEING`'s
+floor, below which growth is not a queue worth naming. `--rtt-factor` is
+not `--bloat`'s 4, because both figures here are already the queue rather
+than a loaded RTT against an idle one of a few tens of microseconds — at
+4, a queue could grow from 1 ms to 3.9 ms unremarked. A doubling is the
+line `netmesh` draws when it looks for the hop a queue formed at. The
+factor keeps a full link's standing queue, hundreds of microseconds in both
+runs, from being named for jitter; the floor keeps a 5 µs queue that became
+12 from being named at all. Each is a setting like `--drop`, with its
+`RECKON_*` variable (`RECKON_LOSS_RISE`, `RECKON_RTT_RISE`,
+`RECKON_RTT_FACTOR`).
+
+These six judge only the hosts the efficiency rules left. A host that fell,
+or is short, because it now drops packets is one finding, not two: the one
+that names it says what its loss and RTT did — *"…while the rest of r01
+held; its loss rose from 0.00% to 7.00%"*.
+
+**A figure one of the runs lacks is not compared, never a change.** An iperf
+run has neither figure; a run without `--idle` has no RTT under load; an
+unpaced run has no flow with room, so no loss; and a reckoning by reckon
+0.14.0 or earlier carries neither. Each is said in the BASELINE block —
+`loss: not compared -- …` — and as `not_compared` in the `--json`
+`baseline` block, and the efficiency comparison goes on as before. To
+compare queueing, give both runs `--idle`.
 
 ## Fitting a model to a ramp
 
@@ -519,6 +592,8 @@ importer:
 | `reckon_added_rtt` | host | loaded RTT minus idle, worst peer (with `--idle`) |
 | `reckon_peer_efficiency` | flow | one flow, with `peer=`, so the viewer draws it |
 | `reckon_peer_added_rtt` | flow | the same for RTT (with `--idle`) |
+| `reckon_loss` | host | median loss of its flows with room for their target, % (mx) |
+| `reckon_median_added_rtt` | host | RTT added under load, median of its flows (with `--idle`) |
 | `reckon_change` | host | efficiency now minus then, in points, with `then=` (with `--baseline`) |
 | `reckon_peer_change` | flow | the same for one flow (with `--baseline`) |
 
@@ -531,6 +606,11 @@ The change since a baseline is on the same ramp centred on *no change*, from
 tests, and `--run LABEL` tags every sample so several runs can be kept in
 one file.
 
+`reckon_loss` and `reckon_median_added_rtt` are the figures the next run's
+`--baseline` compares beside `reckon_efficiency`, so an overlay kept for the
+viewer is a baseline as complete as the `--json`. Each is written only when
+some host has one.
+
 ## Other outputs
 
 - **`--csv`** — the findings, one per line, in the header `why-slow`,
@@ -541,9 +621,12 @@ one file.
   efficiency, the limit and the link it is on, loss, RTT against idle, and
   the MTU with where it came from.
 - **`--json`** — all of it, with the hardware as the model used it and where
-  each figure came from, the `--run` label, and with `--baseline` each
-  host's and flow's figure then and the change since, and a `baseline`
-  block with who fell, who rose, and what could not be compared.
+  each figure came from, the `--run` label, each host's median loss and RTT
+  under load (`median_loss_pct`, `median_added_rtt_us`), and with
+  `--baseline` each host's and flow's figure then and the change since, and
+  a `baseline` block with who fell, who rose, and what could not be
+  compared — for loss and RTT under load too, with the reason when they
+  were not.
 
 Each of these, and `--overlay`, writes to stdout when its path is left out
 or is `-`, and to the file named otherwise. The report prints when none of

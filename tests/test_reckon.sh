@@ -80,6 +80,10 @@ p.add_argument("--cpu", action="append", default=[])
 p.add_argument("--silent", action="append", default=[])
 p.add_argument("--loss", type=float)
 p.add_argument("--p50", type=float)
+p.add_argument("--host-loss", action="append", default=[])
+p.add_argument("--cross-loss", action="append", default=[])
+p.add_argument("--host-p50", action="append", default=[])
+p.add_argument("--cross-p50", action="append", default=[])
 p.add_argument("--ts", default="1000,1005,1010")
 p.add_argument("--cross-rate", type=float, default=97656.25)
 p.add_argument("--intra-rate", type=float, default=390625.0)
@@ -95,7 +99,22 @@ cross_pct = dict((k, float(v)) for k, v in kv(a.cross).items())
 inside_pct = dict((k, float(v)) for k, v in kv(a.inside).items())
 pair_pct = dict((k, float(v)) for k, v in kv(a.pair).items())
 cpu = dict((k, v.split(",")) for k, v in kv(a.cpu).items())
+floats = lambda items: dict((k, float(v)) for k, v in kv(items).items())
+host_loss, cross_loss = floats(a.host_loss), floats(a.cross_loss)
+host_p50, cross_p50 = floats(a.host_p50), floats(a.cross_p50)
 rack = lambda h: h[0]
+
+def figure(s, d, hosts, crossing, default):
+    # Loss or p50 for one flow: a host's own figure on every flow it is an
+    # end of, then a rack's on the flows crossing its boundary.
+    for h in (s, d):
+        if h in hosts:
+            return hosts[h]
+    if rack(s) != rack(d):
+        for r in (rack(s), rack(d)):
+            if r in crossing:
+                return crossing[r]
+    return default
 
 def pct(s, d):
     if "%s:%s" % (s, d) in pair_pct:
@@ -137,13 +156,14 @@ for i, h in enumerate(hosts):
                 peers = [(x, "") for x in hosts if x != h]
             for peer, layer in peers:
                 back = expected(h, peer) * pct(h, peer) / 100.0
-                loss = a.loss or 0.0
-                sent = back / (1 - loss / 100.0)
+                loss = figure(h, peer, host_loss, cross_loss, a.loss)
+                p50 = figure(h, peer, host_p50, cross_p50, a.p50)
+                sent = back / (1 - (loss or 0.0) / 100.0)
                 w.writerow([t, h, "tx", peer, a.size, a.rep,
                             "" if a.target is None else a.target,
                             "%.1f" % sent, "", "%.1f" % back, "",
-                            "" if a.loss is None else "%.3f" % loss, "",
-                            "" if a.p50 is None else "%.0f" % a.p50,
+                            "" if loss is None else "%.3f" % loss, "",
+                            "" if p50 is None else "%.0f" % p50,
                             "", "", "", "", "", "", layer])
                 if a.drain:
                     # A layer switch's tail: replies only, send side blank.
@@ -930,6 +950,323 @@ EOF
     out="$(findings floor.dc --mx now --baseline tampered.json)"
     assert_not_contains "$out" "a1,1010,HOST_REGRESSED"
     assert_not_contains "$out" "b1,1010,HOST_REGRESSED"
+}
+
+# --- loss and queueing since a baseline -------------------------------------
+#
+# A paced run with room to spare: every flow's target, 1000 pps, is far
+# below its share, so its loss is loss the hardware does not explain -- the
+# only loss --baseline compares -- and every flow reaches 100% of it in both
+# runs, so efficiency holds and the efficiency rules have nothing to say.
+# That is the fault these cases are about.  0% loss, and 90 us loaded
+# against netmesh's 40 us idle: 50 us of queue to start from.
+
+paced() {
+    # $1 the reports directory, then mxgen's options for what changed.
+    local dir="$1"; shift
+    mxgen "$dir" --target 1000 --eff 100 --loss 0 --p50 90 "$@"
+}
+
+paced_baseline() {
+    nmgen idle --p50 40
+    paced before
+    rk floor.dc --mx before --idle idle --run tue --json before.json \
+        --overlay before.tsv --quiet >/dev/null
+}
+
+since_tue() { findings floor.dc --mx now --idle idle --baseline before.json "$@"; }
+
+t_loss_that_rose_at_the_same_efficiency_is_named() {
+    # a1 now drops 3% of its round trips, and every flow still reaches its
+    # rate: inside --drop, so 0.14.0 called this run unchanged.
+    setup_run
+    paced_baseline
+    paced now --host-loss a1=3
+    out="$(since_tue)"
+    assert_contains "$out" "a1,1010,HOST_LOSS_ROSE,WARN"
+    assert_contains "$out" "a1's loss rose from 0.00% to 3.00% since run tue (median of its flows with room for their target), while the rest of r01 held; its efficiency held at 100%"
+    assert_contains "$out" "netmesh check a1 a2"
+    # One host, one finding: its rack-mate has one lossy flow in ten.
+    assert_eq "$(grep -c '_ROSE\|REGRESSED' <<<"$out")" "1"
+    out="$(flat floor.dc --mx now --idle idle --baseline before.json)"
+    assert_contains "$out" "VERDICT A host's loss rose since the baseline: a1's loss rose"
+    assert_contains "$out" "loss: 6 hosts in both; median host 0.00% then, 0.00% now; 1 rose 1 point or more"
+    assert_contains "$out" "RTT under load: 6 hosts in both; median host 50 us then, 50 us now; 0 rose 50 us and 2x or more"
+    # Without a baseline there is no "since", and --loss-rise moves the line.
+    assert_not_contains "$(findings floor.dc --mx now --idle idle)" "LOSS_ROSE"
+    assert_not_contains "$(since_tue --loss-rise 4)" "LOSS_ROSE"
+}
+
+t_a_queue_that_grew_at_the_same_efficiency_is_named() {
+    setup_run
+    paced_baseline
+    paced now --host-p50 a1=500
+    out="$(since_tue)"
+    assert_contains "$out" "a1,1010,HOST_RTT_ROSE,WARN"
+    assert_contains "$out" "a1's RTT under load rose from 50 us to 460 us over idle since run tue (median of its flows), while the rest of r01 held; its efficiency held at 100%"
+    assert_eq "$(grep -c '_ROSE\|REGRESSED' <<<"$out")" "1"
+    # Both lines hold it: 410 us more is not 500 more, and 9.2x is not 10x.
+    assert_not_contains "$(since_tue --rtt-rise 500)" "RTT_ROSE"
+    assert_not_contains "$(since_tue --rtt-factor 10)" "RTT_ROSE"
+    # A full link's standing queue, 500 us in both runs, that grew 300 us
+    # is 1.6x: jitter on a queue that was always there, unless the factor
+    # says otherwise.
+    paced before --p50 540
+    rk floor.dc --mx before --idle idle --run tue --json full.json \
+        --quiet >/dev/null
+    paced now --p50 540 --host-p50 a1=840
+    out="$(findings floor.dc --mx now --idle idle --baseline full.json)"
+    assert_not_contains "$out" "RTT_ROSE"
+    out="$(findings floor.dc --mx now --idle idle --baseline full.json \
+        --rtt-factor 1.5)"
+    assert_contains "$out" "a1's RTT under load rose from 500 us to 800 us over idle"
+}
+
+t_loss_that_rose_across_a_rack_or_the_fleet_is_one_finding() {
+    setup_run
+    paced_baseline
+    # The flows crossing r01's boundary: its uplinks.
+    paced now --cross-loss a=3
+    out="$(since_tue)"
+    assert_contains "$out" "*,1010,GROUP_LOSS_ROSE,WARN"
+    assert_contains "$out" "rack r01: 2 of its 2 hosts' loss rose since run tue, median 0.00% to 3.00%, while the other racks held; flows crossing its boundary now lose 3.00%, those inside it 0.00%"
+    assert_contains "$out" "Packets leaving r01 are dropped now that were not then"
+    assert_not_contains "$out" "HOST_LOSS_ROSE"
+    # Inside it as well: not its uplinks.
+    paced now --host-loss a1=3 --host-loss a2=3
+    out="$(since_tue)"
+    assert_contains "$out" "flows crossing its boundary now lose 3.00%, those inside it 3.00%"
+    assert_contains "$out" "Not its uplinks -- traffic that stays inside r01 loses packets too"
+    # Every host: the fleet's one finding, not a rack's or a host's.
+    paced now --loss 3
+    out="$(since_tue)"
+    assert_contains "$out" "*,1010,FLEET_LOSS_ROSE,WARN"
+    assert_contains "$out" "the fleet's loss rose from 0.00% to 3.00% since run tue (median host; 6 of 6 hosts up 1 point or more)"
+    assert_eq "$(grep -c '_ROSE' <<<"$out")" "1"
+}
+
+t_queues_that_grew_across_a_rack_or_the_fleet_are_one_finding() {
+    setup_run
+    paced_baseline
+    paced now --cross-p50 a=500
+    out="$(since_tue)"
+    assert_contains "$out" "*,1010,GROUP_RTT_ROSE,WARN"
+    assert_contains "$out" "rack r01: 2 of its 2 hosts' RTT under load rose since run tue, median 50 us to 460 us over idle, while the other racks held; flows crossing its boundary now add 460 us, those inside it 50 us"
+    assert_contains "$out" "Queues grew on the way out of r01"
+    assert_not_contains "$out" "HOST_RTT_ROSE"
+    paced now --host-p50 a1=500 --host-p50 a2=500
+    assert_contains "$(since_tue)" "Not its uplinks -- traffic that stays inside r01 queues longer too"
+    paced now --p50 500
+    out="$(since_tue)"
+    assert_contains "$out" "*,1010,FLEET_RTT_ROSE,WARN"
+    assert_contains "$out" "the fleet's RTT under load rose from 50 us to 460 us over idle since run tue (median host; 6 of 6 hosts up 50 us and 2x or more)"
+    assert_eq "$(grep -c '_ROSE' <<<"$out")" "1"
+}
+
+t_a_fall_that_is_new_loss_is_one_finding_that_says_both() {
+    # a1 fell 7 points because it drops 7% of its round trips.  The fall
+    # names it; the loss rule does not name it a second time, and the
+    # fall says what its loss did.
+    setup_run
+    paced_baseline
+    paced now --host a1=93 --host-loss a1=7 --host-p50 a1=500
+    out="$(since_tue)"
+    assert_contains "$out" "a1,1010,HOST_REGRESSED,WARN"
+    assert_contains "$out" "while the rest of r01 held; its loss rose from 0.00% to 7.00%, and its RTT under load from 50 us to 460 us over idle"
+    assert_not_contains "$out" "_ROSE"
+}
+
+t_an_old_baseline_without_the_figures_is_not_compared() {
+    # A reckoning by 0.14.0: the same files without the figures it did not
+    # write.  It still loads and still says who fell; loss and queueing are
+    # not compared, never read as a rise from nothing.
+    setup_run
+    paced_baseline
+    "$PY" - before.json <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+new = ("median_loss_pct", "loss_flows", "baseline_median_loss_pct",
+       "loss_change_pts", "median_added_rtt_us", "added_rtt_flows",
+       "baseline_median_added_rtt_us", "added_rtt_change_us")
+for h in d["hosts"]:
+    for k in new:
+        h.pop(k, None)
+open("old.json", "w").write(json.dumps(d))
+EOF
+    grep -Ev $'^(!test\t)?reckon_(loss|median_added_rtt)\t' before.tsv > old.tsv
+    paced now --host a1=92 --host-loss a1=3 --host-p50 a1=500 --loss 3 --p50 500
+    for b in old.json old.tsv; do
+        out="$(findings floor.dc --mx now --idle idle --baseline "$b")"
+        assert_contains "$out" "a1 fell from 100% to 92% of what its hardware allows since run tue, while the rest of r01 held\""
+        assert_not_contains "$out" "_ROSE"
+        out="$(flat floor.dc --mx now --idle idle --baseline "$b" --all)"
+        assert_contains "$out" "loss: not compared -- the baseline holds no loss figures"
+        assert_contains "$out" "RTT under load: not compared -- the baseline holds no RTT added under load"
+        assert_contains "$out" "skipped fleet loss rose the baseline holds no loss figures"
+    done
+    out="$(rk floor.dc --mx now --idle idle --baseline old.json --json -)"
+    "$PY" -c 'import json,sys; b=json.loads(sys.argv[1])["baseline"]
+assert b["loss"]["not_compared"].startswith("the baseline holds no loss"), b
+assert b["loss"]["hosts_in_both"] == 0 and b["loss"]["rose"] == [], b
+assert b["added_rtt"]["not_compared"], b' "$out"
+}
+
+t_a_figure_one_run_lacks_is_not_compared() {
+    setup_run
+    paced_baseline
+    # No --idle in this run: no RTT under load, so queueing is not
+    # compared -- and loss still is.
+    paced now --host-loss a1=3 --p50 500
+    out="$(findings floor.dc --mx now --baseline before.json)"
+    assert_contains "$out" "a1,1010,HOST_LOSS_ROSE"
+    assert_not_contains "$out" "RTT_ROSE"
+    out="$(flat floor.dc --mx now --baseline before.json --all)"
+    assert_contains "$out" "RTT under load: not compared -- no --idle"
+    assert_contains "$out" "skipped host RTT rose no --idle"
+    # The other way round: a baseline reckoned without --idle.
+    rk floor.dc --mx before --run tue --json noidle.json --quiet >/dev/null
+    out="$(findings floor.dc --mx now --idle idle --baseline noidle.json)"
+    assert_contains "$out" "a1,1010,HOST_LOSS_ROSE"
+    assert_not_contains "$out" "RTT_ROSE"
+    assert_contains "$(flat floor.dc --mx now --idle idle --baseline noidle.json)" \
+        "RTT under load: not compared -- the baseline holds no RTT added under load: it was reckoned without --idle"
+    # A run with no flow that had room: an unpaced flow's 30% is the link
+    # it fills, not a rise of 30 points.
+    mxgen now --eff 100 --loss 30
+    out="$(findings floor.dc --mx now --baseline before.json)"
+    assert_not_contains "$out" "LOSS_ROSE"
+    assert_contains "$(flat floor.dc --mx now --baseline before.json)" \
+        "loss: not compared -- no flow in this run had room for its target"
+    # iperf measures neither.
+    write_iperf_overlay parallel a1:a2=4600 a2:a1=4600
+    rk --nic-gbps 10 --iperf iperf.tsv --json ib.json --quiet >/dev/null
+    out="$(flat --nic-gbps 10 --iperf iperf.tsv --baseline ib.json)"
+    assert_contains "$out" "loss: not compared -- iperf reports no loss"
+    assert_contains "$out" "RTT under load: not compared -- iperf reports no RTT"
+}
+
+t_the_rise_thresholds_are_settings_like_drop() {
+    setup_run
+    paced_baseline
+    paced now --host-loss a1=3 --host-p50 a1=500
+    for v in LOSS_RISE=lots RTT_RISE=far RTT_FACTOR=double; do
+        set +e
+        out="$(env "RECKON_$v" "$PY" "$RK" floor.dc --mx now --idle idle \
+            --baseline before.json 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "RECKON_${v%%=*}='${v#*=}' is not a number"
+        assert_not_contains "$out" "Traceback"
+        # Before anything else, --help included.
+        set +e
+        env "RECKON_$v" "$PY" "$RK" --help >/dev/null 2>&1; rc=$?
+        set -e
+        assert_status $rc 2
+    done
+    # A number moves the line, and the flag replaces it.
+    assert_not_contains "$(RECKON_LOSS_RISE=5 since_tue)" "HOST_LOSS_ROSE"
+    assert_contains "$(RECKON_LOSS_RISE=5 since_tue --loss-rise 2)" "HOST_LOSS_ROSE"
+    assert_not_contains "$(RECKON_RTT_RISE=500 since_tue)" "HOST_RTT_ROSE"
+    assert_not_contains "$(RECKON_RTT_FACTOR=10 since_tue)" "HOST_RTT_ROSE"
+    assert_contains "$(RECKON_RTT_FACTOR=10 since_tue --rtt-factor 2)" "HOST_RTT_ROSE"
+    # A rise of nothing would name every host that held.
+    for args in "--loss-rise 0" "--loss-rise -1" "--loss-rise nan" \
+                "--rtt-rise 0" "--rtt-rise -50" "--rtt-factor 0.5" \
+                "--rtt-factor inf"; do
+        set +e
+        # shellcheck disable=SC2086
+        out="$(since_tue $args 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "${args%% *} must be"
+    done
+    help="$(rk --help)"
+    for flag in --loss-rise RECKON_LOSS_RISE --rtt-rise RECKON_RTT_RISE \
+                --rtt-factor RECKON_RTT_FACTOR; do
+        assert_contains "$help" "$flag"
+    done
+}
+
+t_the_rules_for_loss_and_queueing_are_listed_and_explained() {
+    out="$(rk --rules)"
+    for r in HOST_LOSS_ROSE GROUP_LOSS_ROSE FLEET_LOSS_ROSE \
+             HOST_RTT_ROSE GROUP_RTT_ROSE FLEET_RTT_ROSE; do
+        assert_contains "$out" "$r"
+    done
+    out="$(rk --explain host_loss_rose | tr -s ' \n' '  ')"
+    assert_contains "$out" "HOST_LOSS_ROSE -- host loss rose"
+    assert_contains "$out" "the ones LOSS_BELOW_CAPACITY reads"
+    out="$(rk --explain HOST_RTT_ROSE | tr -s ' \n' '  ')"
+    assert_contains "$out" "HOST_RTT_ROSE -- host RTT rose"
+    assert_contains "$out" "Needs --idle in both runs"
+    for r in GROUP_LOSS_ROSE FLEET_LOSS_ROSE GROUP_RTT_ROSE FLEET_RTT_ROSE; do
+        assert_contains "$(rk --explain "$r")" "$r -- "
+    done
+}
+
+t_loss_and_queueing_reach_every_output_and_come_back() {
+    # This run's --json and --overlay carry the figures, so it is the next
+    # run's baseline in its turn -- and the two files say the same.
+    setup_run
+    paced_baseline
+    paced now --host-loss a1=3 --host-p50 b1=500
+    rk floor.dc --mx now --idle idle --baseline before.json --run wed \
+        --json now.json --overlay now.tsv --csv now.csv --quiet >/dev/null
+    "$PY" - now.json now.tsv now.csv <<'EOF'
+import csv, json, sys
+js, ov, fc = sys.argv[1:4]
+doc = json.load(open(js))
+hosts = dict((h["host"], h) for h in doc["hosts"])
+a1, b1 = hosts["a1"], hosts["b1"]
+assert "median_loss_pct" in a1 and "median_added_rtt_us" in b1, sorted(a1)
+assert a1["median_loss_pct"] == 3.0 and a1["loss_flows"] == 10, a1
+assert a1["baseline_median_loss_pct"] == 0.0 and a1["loss_change_pts"] == 3.0, a1
+assert b1["median_added_rtt_us"] == 460.0 and b1["added_rtt_flows"] == 10, b1
+assert b1["baseline_median_added_rtt_us"] == 50.0, b1
+assert b1["added_rtt_change_us"] == 410.0, b1
+# Added, not renamed: what 0.14.0 wrote is all still there.
+for k in ("efficiency_pct", "added_rtt_us", "baseline_efficiency_pct",
+          "change_pts", "compared_flows", "short_flows"):
+    assert k in a1, k
+b = doc["baseline"]
+assert b["loss"]["rose"] == ["a1"] and b["loss"]["rise_pts"] == 1.0, b
+assert b["loss"]["not_compared"] is None and b["loss"]["hosts_in_both"] == 6
+assert b["added_rtt"]["rose"] == ["b1"], b
+assert b["added_rtt"]["rise_us"] == 50.0 and b["added_rtt"]["factor"] == 2.0
+ids = set(f["rule_id"] for f in doc["findings"])
+assert {"HOST_LOSS_ROSE", "HOST_RTT_ROSE"} <= ids, ids
+rows = list(csv.DictReader(open(fc)))
+assert {"HOST_LOSS_ROSE", "HOST_RTT_ROSE"} <= set(r["rule_id"] for r in rows)
+declared, used, loss, rtt = set(), set(), {}, {}
+for line in open(ov):
+    cells = line.rstrip("\n").split("\t")
+    if line.startswith("#"):
+        continue
+    if cells[0] == "!test":
+        declared.add(cells[1])
+        continue
+    used.add(cells[0])
+    if cells[0] == "reckon_loss":
+        loss[cells[1]] = cells[2]
+        assert "flows=10" in cells and "run=wed" in cells, cells
+    elif cells[0] == "reckon_median_added_rtt":
+        rtt[cells[1]] = cells[2]
+assert used <= declared, used - declared
+assert loss["a1"] == "3.000" and loss["a2"] == "0.000", loss
+assert rtt["b1"] == "460.0" and rtt["a1"] == "50.0", rtt
+EOF
+    assert_status $? 0
+    # Against itself nothing rose, from either file.
+    for b in now.json now.tsv; do
+        assert_not_contains "$(findings floor.dc --mx now --idle idle --baseline "$b")" "_ROSE"
+    done
+    # A run after it where c1 drops too: named since wed, the same from both.
+    paced later --host-loss a1=3 --host-p50 b1=500 --host-loss c1=4
+    findings floor.dc --mx later --idle idle --baseline now.json > from-json
+    findings floor.dc --mx later --idle idle --baseline now.tsv > from-overlay
+    cmp -s from-json from-overlay || fail "the two baselines disagree"
+    assert_contains "$(cat from-json)" "c1's loss rose from 0.00% to 4.00% since run wed"
+    assert_eq "$(grep -c '_ROSE' from-json)" "1"
 }
 
 # --- a ramp: a model fitted to several runs ---------------------------------
@@ -1721,6 +2058,16 @@ run_test "a run that held says so"              t_a_run_that_held_says_so
 run_test "the change reaches every output"      t_the_change_reaches_every_output
 run_test "an incomparable baseline refused"     t_a_baseline_that_cannot_be_compared_is_refused
 run_test "a tampered baseline is counted"       t_a_tampered_baseline_is_counted_not_believed
+run_test "loss that rose, efficiency held"      t_loss_that_rose_at_the_same_efficiency_is_named
+run_test "a queue that grew, efficiency held"   t_a_queue_that_grew_at_the_same_efficiency_is_named
+run_test "loss that rose: rack and fleet"       t_loss_that_rose_across_a_rack_or_the_fleet_is_one_finding
+run_test "queues that grew: rack and fleet"     t_queues_that_grew_across_a_rack_or_the_fleet_are_one_finding
+run_test "a fall that is new loss says both"    t_a_fall_that_is_new_loss_is_one_finding_that_says_both
+run_test "an old baseline is not compared"      t_an_old_baseline_without_the_figures_is_not_compared
+run_test "a figure one run lacks"               t_a_figure_one_run_lacks_is_not_compared
+run_test "rise thresholds are settings"         t_the_rise_thresholds_are_settings_like_drop
+run_test "loss and queue rules are listed"      t_the_rules_for_loss_and_queueing_are_listed_and_explained
+run_test "loss and queueing round trip"         t_loss_and_queueing_reach_every_output_and_come_back
 run_test "a ramp is fitted to the numbers"      t_a_ramp_is_fitted_and_held_to_the_numbers
 run_test "three ramp shapes, one model"         t_the_three_shapes_of_a_ramp_fit_one_model
 run_test "a host saturating early"              t_a_host_that_saturates_early_is_named

@@ -286,7 +286,8 @@ viewer's own results format, so achieved-against-possible paints straight
 onto the floor plan beside `mx export`'s overlays. `--baseline` takes an
 earlier run's reckoning and says which hosts, racks or fleet fell since --
 efficiency compares across runs with different targets where raw rates
-cannot, so a host slipping from 99% to 91% is named before it is short.
+cannot, so a host slipping from 99% to 91% is named before it is short --
+and whose loss or queueing rose while their efficiency held.
 `--ramp` fits a model to several runs at a rising rate: where each host and
 the fleet stop keeping up, how the p99 grows on the way there, the knee where
 latency becomes mostly queue -- each step left out and predicted from the
