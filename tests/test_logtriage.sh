@@ -622,6 +622,13 @@ t_a_bad_environment_number_is_refused_by_name() {
     set -e
     assert_status $rc 2
     assert_contains "$out" "LOGTRIAGE_WEIGHTS"
+    # The weights are refused under --help too, as the numbers are.
+    set +e
+    out="$(env LOGTRIAGE_WEIGHTS=heavy "$PY" "$LT" --help 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "LOGTRIAGE_WEIGHTS"
+    assert_not_contains "$out" "usage:"
 }
 
 t_a_window_that_misses_the_log_says_why() {

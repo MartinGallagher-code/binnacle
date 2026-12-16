@@ -2522,6 +2522,16 @@ def _main(argv=None):
     for key in ("samples", "csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    out = ["--" + k.replace("_", "-") for k in ("samples", "csv", "json")
+           if getattr(args, k) == ""]
+    if len(out) > 1:
+        die("%s %s standard output, where only one document can go: "
+            "give %s a path" % (" and ".join([", ".join(out[:-1]),
+                                               out[-1]]),
+                                 "both want" if len(out) == 2 else "all want",
+                                 "one of them" if len(out) == 2
+                                 else "all but one of them"))
 
     if args.rules:
         return cmd_rules()

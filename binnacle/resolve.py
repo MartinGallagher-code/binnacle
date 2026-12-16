@@ -1716,6 +1716,10 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    if args.csv == "" and args.json == "":
+        die("--csv and --json both want standard output, where only one "
+            "document can go: give one of them a path")
 
     if args.servers is None and _env("SERVERS"):
         args.servers = [s.strip() for s in _env("SERVERS").split(",")

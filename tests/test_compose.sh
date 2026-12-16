@@ -731,6 +731,42 @@ EOF
     assert_status $? 0
 }
 
+t_two_documents_never_share_stdout() {
+    # Two documents on one stdout is neither of them: a CSV with a JSON
+    # after it parses as neither.  Every tool that can write two refuses
+    # to put both there, before anything runs.
+    printf 'node01\n' > "$TEST_TMPDIR/hosts.txt"
+    local tool file
+    for tool in why_slow plumb resolve skew during logtriage reachable; do
+        # logtriage and reachable want a file to read; the rest, nothing.
+        case $tool in logtriage|reachable) file="$TEST_TMPDIR/hosts.txt" ;;
+                      *) file="" ;; esac
+        set +e
+        out="$("$PY" "$BINNACLE_DIR/$tool.py" ${file:+"$file"} \
+               --csv - --json - 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "only one document can go"
+    done
+    set +e
+    out="$("$PY" "$AG" run -S node01 --csv - --json - -- true 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "only one document can go"
+    set +e
+    out="$("$PY" "$BINNACLE_DIR/during.py" --samples - --csv - --json - 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "--samples, --csv and --json all want standard output"
+    set +e
+    out="$("$PY" "$BINNACLE_DIR/dredge.py" --cmd true --csv - --tsv - 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "only one document can go"
+}
+
 echo "compose"
 run_test "fleet triage groups by what is wrong" t_fleet_triage_groups_hosts_by_what_is_wrong
 run_test "without masking, no host can agree"   t_without_masking_every_host_is_its_own_group
@@ -751,4 +787,5 @@ run_test "an unwritable file is a finding"      t_a_file_that_cannot_be_written_
 run_test "a rewrite is all or nothing"           t_a_rewrite_is_all_or_nothing_and_keeps_the_mode
 run_test "ctrl-c is not a traceback"            t_ctrl_c_from_an_installed_command_is_not_a_traceback
 run_test "an unreachable host is a group"       t_an_unreachable_host_is_a_group_not_an_error
+run_test "two documents never share stdout"     t_two_documents_never_share_stdout
 finish

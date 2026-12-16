@@ -2772,6 +2772,16 @@ def _main(argv=None):
     for key in ("csv", "json", "merge_csv"):
         if getattr(args, key, None) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    out = ["--" + k.replace("_", "-") for k in ("csv", "json", "merge_csv")
+           if getattr(args, k, None) == ""]
+    if len(out) > 1:
+        die("%s %s standard output, where only one document can go: "
+            "give %s a path" % (" and ".join([", ".join(out[:-1]),
+                                               out[-1]]),
+                                 "both want" if len(out) == 2 else "all want",
+                                 "one of them" if len(out) == 2
+                                 else "all but one of them"))
     if getattr(args, "func", None) is None:
         if args.cmd == "watch":
             sys.stderr.write(WATCH_HELP)
