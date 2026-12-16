@@ -93,7 +93,7 @@ t_agent_writes_documented_columns() {
     wait $p1 $p2
     assert_file_exists da/report.csv
     header="$(head -1 da/report.csv)"
-    assert_eq "$header" "ts,host,dir,peer,probe,size,target_pps,sent,recv,loss_pct,rtt_min_us,rtt_avg_us,rtt_p50_us,rtt_p99_us,rtt_max_us,jitter_us,path_mtu,mtu_state,agent_cpu_pct,note,rx_usecs,flow,reply_ttl,ttl_hops,hop_ttl,hop_addr"
+    assert_eq "$header" "ts,host,dir,peer,probe,size,target_pps,sent,recv,loss_pct,rtt_min_us,rtt_avg_us,rtt_p50_us,rtt_p99_us,rtt_max_us,jitter_us,path_mtu,mtu_state,agent_cpu_pct,note,rx_usecs,flow,reply_ttl,ttl_hops,hop_ttl,hop_addr,seq_min,seq_max"
     body="$(cat da/report.csv)"
     assert_contains "$body" ",tx,b,"
     assert_contains "$body" ",rx,b,"
@@ -1685,6 +1685,234 @@ EOF
     assert_contains "$out" "skew"
 }
 
+# BN-018: the window that leaves out the fleet's start and stop was cut at
+# each host's row stamps, compared with every other host's: a host whose
+# clock was out had probes cut, or kept, at the wrong place, and that read
+# as loss.  The window is placed by the probes' sequence numbers now, so
+# the same run gives the same loss figures whatever the clocks say.
+
+# shift_clock REPORT SECONDS [FROM]: every row stamp of one host's report
+# moved by SECONDS -- its clock is out -- or only the rows from FROM seconds
+# after its first: its clock was stepped mid-run.
+shift_clock() {
+    "$PY" - "$@" <<'EOF'
+import csv, sys
+path, off = sys.argv[1], int(sys.argv[2])
+at = int(sys.argv[3]) if len(sys.argv) > 3 else None
+rows = list(csv.DictReader(open(path)))
+t0 = int(rows[0]["ts"])
+for r in rows:
+    if at is None or int(r["ts"]) - t0 >= at:
+        r["ts"] = str(int(r["ts"]) + off)
+w = csv.DictWriter(open(path, "w", newline=""), fieldnames=list(rows[0]),
+                   lineterminator="\n")
+w.writeheader()
+w.writerows(rows)
+EOF
+}
+
+# loss_figures DIR: the loss grid `summarize --grid` writes for the reports
+# in DIR, then the loss figures of its --json, one pair to a line.
+loss_figures() {
+    nm summarize --reports "$1" --no-collect --mesh /nonexistent \
+        --grid "$1.grid" >/dev/null 2>&1
+    cat "$1.grid/loss_grid.csv"
+    nm summarize --reports "$1" --no-collect --mesh /nonexistent --json \
+        2>/dev/null | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+print("overall %s" % d["loss_pct"])
+for p in sorted(d["detail"], key=lambda p: (p["src"], p["dst"])):
+    print(p["src"], p["dst"], p["sent"], p["recv"], p["loss_pct"])'
+}
+
+t_a_clock_a_minute_out_moves_no_loss() {
+    # One mesh three times: as it ran, with c's clock a minute ahead, and
+    # a minute behind.  a -> b lost 2% for a minute, nothing else lost
+    # anything.  Cut by the stamps, c ahead read 1.74% on b -> a, and c
+    # behind 3.48% on a -> c and c -> a.
+    cd "$TEST_TMPDIR"
+    for d in same ahead behind; do
+        netmesh_fleet_reports "$d" a:0:120 b:2:122 c:4:124 "loss=a>b:30:90:2"
+    done
+    shift_clock ahead/c.csv 60
+    shift_clock behind/c.csv -60
+    want="$(loss_figures same)"
+    assert_eq "$(loss_figures ahead)" "$want"
+    assert_eq "$(loss_figures behind)" "$want"
+    # And they are the right figures: 12 of a's probes to b lost, nothing
+    # else, over the 23 intervals a ran while b and c were both up.
+    assert_contains "$want" "a,,1.043,0.000"
+    assert_contains "$want" "b,0.000,,0.000"
+    assert_contains "$want" "c,0.000,0.000,"
+    assert_contains "$want" "a b 1150 1138"
+    # The forward/return split still reads the stamps, and still says so
+    # rather than printing what the clocks made up (BN-016).
+    out="$(nm summarize --reports ahead --no-collect --mesh /nonexistent)"
+    assert_contains "$out" "No forward/return split for 4 pairs"
+    assert_contains "$out" "skew"
+    assert_contains "$out" "left out: the first 5s"
+}
+
+t_a_clock_a_day_out_moves_no_loss() {
+    # There is no limit to how far out a clock may be: a day either way,
+    # far longer than the run, is the same run.  Cut by the stamps, c a
+    # day out read 9.09% on every pair into it.
+    cd "$TEST_TMPDIR"
+    for d in same ahead behind; do
+        netmesh_fleet_reports "$d" a:0:60 b:0:60 c:5:55
+    done
+    shift_clock ahead/c.csv 86400
+    shift_clock behind/c.csv -86400
+    want="$(loss_figures same)"
+    assert_contains "$want" "overall 0.0"
+    assert_eq "$(loss_figures ahead)" "$want"
+    assert_eq "$(loss_figures behind)" "$want"
+}
+
+t_a_clock_stepped_mid_run_moves_no_loss() {
+    # c's clock steps 90 s back thirty seconds in (an NTP step), or a
+    # minute forward fifty seconds in.  Its stamps then disagree with
+    # themselves, and the window cut by them read up to 3.48% on pairs
+    # that lost nothing.
+    cd "$TEST_TMPDIR"
+    for d in same back fwd; do
+        netmesh_fleet_reports "$d" a:0:120 b:2:122 c:4:124 "loss=a>b:30:90:2"
+    done
+    shift_clock back/c.csv -90 30
+    shift_clock fwd/c.csv 60 50
+    want="$(loss_figures same)"
+    assert_eq "$(loss_figures back)" "$want"
+    assert_eq "$(loss_figures fwd)" "$want"
+}
+
+t_a_host_with_nothing_in_the_window_is_named_not_lost() {
+    # c starts four seconds late and stops with the rest: none of its 5 s
+    # intervals had every agent running.  Its rows are left out, and the
+    # summary says so, rather than counting what it saw as loss -- which,
+    # with c's clock a day behind, the stamps made 40% on a -> c and b -> c.
+    cd "$TEST_TMPDIR"
+    netmesh_fleet_reports same a:0:12 b:0:12 c:4:12
+    netmesh_fleet_reports behind a:0:12 b:0:12 c:4:12
+    shift_clock behind/c.csv -86400
+    want="$(loss_figures same)"
+    assert_contains "$want" "overall 0.0"
+    assert_eq "$(loss_figures behind)" "$want"
+    out="$(nm summarize --reports behind --no-collect --mesh /nonexistent)"
+    assert_contains "$(loss_line "$out")" "LOSS       0.00% overall"
+    assert_contains "$out" "Nothing from c is counted"
+    assert_contains "$out" "left out rather than counted as loss"
+    got="$(nm summarize --reports behind --no-collect --mesh /nonexistent \
+             --json 2>/dev/null | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+w = d["window"]
+print(w["placed_by"], w["hosts_left_out"], w["hosts"]["c"], len(d["window_notes"]))')"
+    assert_eq "$got" "sequence ['c'] None 1"
+}
+
+t_a_run_too_short_to_trim_says_so() {
+    # Ten seconds of 5 s intervals with c up for seven: no interval had
+    # every agent running, so there is no window, every row is counted --
+    # the seconds c was not up among them -- and the summary says so.
+    cd "$TEST_TMPDIR"
+    netmesh_fleet_reports r a:0:10 b:0:10 c:3:10
+    out="$(nm summarize --reports r --no-collect --mesh /nonexistent)"
+    assert_contains "$out" "Every row is counted"
+    assert_contains "$out" "shorter --interval"
+    assert_not_contains "$out" "measured while every agent was running"
+    got="$(nm summarize --reports r --no-collect --mesh /nonexistent \
+             --json 2>/dev/null | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+print(d["window"], len(d["window_notes"]), d["window_notes"][0][:20])')"
+    assert_eq "$got" "None 1 Every row is counted"
+}
+
+t_reports_with_no_sequence_numbers_are_cut_by_the_clocks() {
+    # An agent older than the sequence columns wrote them: there is
+    # nothing to place its host by but its clock.  The window is cut as it
+    # always was, and the summary says that a clock that is out moves it.
+    cd "$TEST_TMPDIR"
+    netmesh_fleet_reports r a:0:60 b:0:60 c:5:55
+    for f in r/*.csv; do
+        "$PY" - "$f" <<'EOF'
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+keep = [k for k in rows[0] if k not in ("seq_min", "seq_max")]
+w = csv.DictWriter(open(sys.argv[1], "w", newline=""), fieldnames=keep,
+                   extrasaction="ignore", lineterminator="\n")
+w.writeheader()
+w.writerows(rows)
+EOF
+    done
+    out="$(nm summarize --reports r --no-collect --mesh /nonexistent)"
+    assert_contains "$(loss_line "$out")" "LOSS       0.00% overall"
+    assert_contains "$out" "left out: the first 10s, while the agents started"
+    assert_contains "$out" "placed by each host's clock"
+    assert_contains "$out" "\`skew\` checks the"
+    got="$(nm summarize --reports r --no-collect --mesh /nonexistent \
+             --json 2>/dev/null | "$PY" -c '
+import json, sys
+print(json.load(sys.stdin)["window"]["placed_by"])')"
+    assert_eq "$got" "clock"
+}
+
+t_real_agents_a_minute_apart_on_the_clock_read_no_loss() {
+    # End to end: two real agents over loopback, b started two seconds
+    # after a, run twice -- once as they are, once with b's wall clock a
+    # minute ahead (time.time moved under it by a sitecustomize).  Cut by
+    # the stamps, the second read 18% loss on a network of one machine.
+    cd "$TEST_TMPDIR"
+    mkdir -p clock
+    printf 'import time\n_wall = time.time\ntime.time = lambda: _wall() + 60\n' \
+        > clock/sitecustomize.py
+    for run in same ahead; do
+        mkdir -p "$run/da" "$run/db" "$run/reports"
+        port=5480
+        [ "$run" = same ] || port=5482
+        nm gen "a=127.0.0.1:$port" "b=127.0.0.1:$((port + 1))" \
+            --mesh "$TEST_TMPDIR/$run/m.csv" --pps 40 --no-pmtu >/dev/null
+        nm agent --mesh "$TEST_TMPDIR/$run/m.csv" --host a --dir "$run/da" \
+            --interval 1 --duration 8 --bind 127.0.0.1 2>/dev/null &
+        p1=$!
+        sleep 2
+        if [ "$run" = ahead ]; then
+            PYTHONPATH="$TEST_TMPDIR/clock" nm agent \
+                --mesh "$TEST_TMPDIR/$run/m.csv" --host b --dir "$run/db" \
+                --interval 1 --duration 8 --bind 127.0.0.1 2>/dev/null &
+        else
+            nm agent --mesh "$TEST_TMPDIR/$run/m.csv" --host b \
+                --dir "$run/db" --interval 1 --duration 8 \
+                --bind 127.0.0.1 2>/dev/null &
+        fi
+        p2=$!
+        wait $p1 $p2
+        cp "$run/da/report.csv" "$run/reports/a.csv"
+        cp "$run/db/report.csv" "$run/reports/b.csv"
+    done
+    # b's clock really was a minute ahead in the second run.
+    got="$("$PY" -c '
+import csv, sys
+first = lambda p: int(next(csv.DictReader(open(p)))["ts"])
+print(first(sys.argv[2]) - first(sys.argv[1]) >= 55)' \
+        ahead/reports/a.csv ahead/reports/b.csv)"
+    assert_eq "$got" "True"
+    for run in same ahead; do
+        out="$(nm summarize --reports "$run/reports" --no-collect \
+                 --mesh /nonexistent --grid "$run/grid")"
+        assert_contains "$out" "measured while every agent was running"
+        assert_not_contains "$out" "placed by each host's clock"
+        got="$("$PY" -c '
+import csv, sys
+cells = [float(c) for row in list(csv.reader(open(sys.argv[1])))[1:]
+         for c in row[1:] if c]
+print("ok" if len(cells) == 2 and max(cells) < 2.0 else "bad: %s" % cells)' \
+            "$run/grid/loss_grid.csv")"
+        assert_eq "$got" "ok"
+    done
+}
+
 run_test "cli basics and generated help"       t_cli_basics
 run_test "mesh file round trip"                t_mesh_round_trip
 run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
@@ -1763,4 +1991,11 @@ run_test "slow pairs between two groups"      t_slow_pairs_between_two_groups_na
 run_test "compare counts hops once"           t_compare_counts_hops_once_and_not_the_destination
 run_test "next steps name tools that are here" t_what_to_do_next_names_only_tools_that_are_here
 run_test "disagreeing clocks are not loss"    t_clocks_that_disagree_do_not_make_forward_loss
+run_test "a clock a minute out moves no loss"  t_a_clock_a_minute_out_moves_no_loss
+run_test "a clock a day out moves no loss"     t_a_clock_a_day_out_moves_no_loss
+run_test "a clock stepped mid-run, no loss"    t_a_clock_stepped_mid_run_moves_no_loss
+run_test "a host left out is named, not lost"  t_a_host_with_nothing_in_the_window_is_named_not_lost
+run_test "a run too short to trim says so"     t_a_run_too_short_to_trim_says_so
+run_test "old reports are cut by the clocks"   t_reports_with_no_sequence_numbers_are_cut_by_the_clocks
+run_test "real agents, a clock out, no loss"   t_real_agents_a_minute_apart_on_the_clock_read_no_loss
 finish

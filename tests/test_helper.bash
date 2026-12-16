@@ -759,7 +759,9 @@ EOF
 # loss= drops PCT% of SRC's probes to DST sent between FROM and TO, on
 # the way out.  p99= gives SRC -> DST rows stamped after FROM and up to
 # TO that p99 (default 400 us).  One file per host, as `collect` leaves
-# them.
+# them.  Each sender numbers its probes to a peer from 0 at its own start,
+# and every tx and rx row carries the lowest and highest number it sent
+# or received (seq_min, seq_max), as an agent writes them.
 netmesh_fleet_reports() {
     "$PY" - "$@" <<'EOF'
 import csv, io, os, sys
@@ -798,7 +800,8 @@ def row_of(h, tick):
             return t
     return None
 
-# Count every probe into its sender's tx row and its receiver's rx row.
+# Count every probe into its sender's tx row and its receiver's rx row,
+# with the sequence numbers each saw.
 tx, rx = {}, {}
 for a in hosts:
     for b in hosts:
@@ -806,9 +809,11 @@ for a in hosts:
             continue
         dropped = 0.0
         for tick in range(*up[a]):
+            seq = tick - up[a][0]
             ta = row_of(a, tick)
-            sent = tx.setdefault((a, b, ta), [0, 0])
+            sent = tx.setdefault((a, b, ta), [0, 0, seq, seq])
             sent[0] += 1
+            sent[3] = seq
             tb = row_of(b, tick)
             if tb is None:
                 continue                       # b is not running: nothing lands
@@ -819,12 +824,15 @@ for a in hosts:
                 dropped -= 1.0
                 continue
             sent[1] += 1
-            rx[(b, a, tb)] = rx.get((b, a, tb), 0) + 1
+            got = rx.setdefault((b, a, tb), [0, seq, seq])
+            got[0] += 1
+            got[2] = seq
 
 FIELDS = ["ts", "host", "dir", "peer", "probe", "size", "target_pps",
           "sent", "recv", "loss_pct", "rtt_min_us", "rtt_avg_us",
           "rtt_p50_us", "rtt_p99_us", "rtt_max_us", "jitter_us",
-          "path_mtu", "mtu_state", "agent_cpu_pct", "note", "rx_usecs"]
+          "path_mtu", "mtu_state", "agent_cpu_pct", "note", "rx_usecs",
+          "seq_min", "seq_max"]
 os.makedirs(d, exist_ok=True)
 for h in hosts:
     with io.open(os.path.join(d, "%s.csv" % h), "w", newline="",
@@ -838,7 +846,7 @@ for h in hosts:
             for b in hosts:
                 if b == h:
                     continue
-                sent, got = tx.get((h, b, t), [0, 0])
+                sent, got, smin, smax = tx.get((h, b, t), [0, 0, "", ""])
                 hi = [v for s, dd, f, to, v in p99
                       if (s, dd) == (h, b) and f < t / PPS <= to]
                 q99 = hi[-1] if hi else 400
@@ -853,14 +861,16 @@ for h in hosts:
                             "rtt_p50_us": 200 if rtt else "",
                             "rtt_p99_us": "%g" % q99 if rtt else "",
                             "rtt_max_us": "%g" % q99 if rtt else "",
-                            "jitter_us": 10 if rtt else ""})
+                            "jitter_us": 10 if rtt else "",
+                            "seq_min": smin, "seq_max": smax})
             for a in hosts:
-                n = rx.get((h, a, t), 0)
+                n, smin, smax = rx.get((h, a, t), [0, "", ""])
                 if n:
                     seen.add(a)
                 if a in seen:                  # as the agent: once heard from
                     w.writerow({"ts": ts, "host": h, "dir": "rx", "peer": a,
-                                "probe": "udp", "sent": n, "recv": n})
+                                "probe": "udp", "sent": n, "recv": n,
+                                "seq_min": smin, "seq_max": smax})
             w.writerow({"ts": ts, "host": h, "dir": "host", "peer": "*",
                         "probe": "udp", "agent_cpu_pct": "1.0"})
 EOF
