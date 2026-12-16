@@ -38,10 +38,19 @@ Common options (each also has an environment variable):
   --include-self       run an agent here too, with no ssh
   --dry-run            print each ssh/scp command instead of running it
 
+summarize counts loss only over the report intervals every agent was
+running for.  It finds them by the probe sequence numbers in the tx and rx
+rows (seq_min, seq_max), never by comparing one host's clock with
+another's: a clock that is out, by any amount, or stepped mid-run, moves
+no loss.  Reports from an older agent carry none and are cut by each
+host's clock, as before; the summary says so.  The forward/return split
+still lines rows up by their stamps (`skew` checks the clocks).
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/netmesh.html
 """
 
 import argparse
+import bisect
 import csv
 import errno
 import io
@@ -153,6 +162,12 @@ REPORT_FIELDS = [
     "rtt_min_us", "rtt_avg_us", "rtt_p50_us", "rtt_p99_us", "rtt_max_us",
     "jitter_us", "path_mtu", "mtu_state", "agent_cpu_pct", "note",
     "rx_usecs", "flow", "reply_ttl", "ttl_hops", "hop_ttl", "hop_addr",
+    # The lowest and highest probe sequence number this interval sent the
+    # peer (tx) or received from it (rx).  Both ends of a pair see the same
+    # probe, so these place one host's intervals against another's with no
+    # clock involved -- which is how `summarize` finds the span every agent
+    # was running (see seq_window).
+    "seq_min", "seq_max",
 ]
 
 CONFIG_KEYS = ("size", "port", "pps", "pmtu", "mtu_ceiling", "pmtu_every",
@@ -969,8 +984,10 @@ class PeerState(Stream):
         self.unresolved = None      # why this peer's address is unusable
         self.flows = []
         self.next_flow = 0
-        Stream.__init__(self)
+        # Before Stream.__init__, whose reset() marks where the interval's
+        # sequence numbers begin.
         self.seq = 0
+        Stream.__init__(self)
         self.next_send = 0.0
         # Path MTU search state.
         self.mtu_lo = MIN_MTU_PAYLOAD
@@ -985,6 +1002,8 @@ class PeerState(Stream):
 
     def reset(self):
         Stream.reset(self)
+        # The interval's probes are numbered from here to seq - 1.
+        self.seq_mark = self.seq
         for f in self.flows:
             f.reset()
 
@@ -997,6 +1016,10 @@ class RxState(object):
     def reset(self):
         self.recv = 0
         self.sent = 0
+        # The lowest and highest sequence number that arrived from the peer
+        # this interval: the probes this end and the sender both saw.
+        self.seq_min = None
+        self.seq_max = None
 
 
 def resolve_addr(addr):
@@ -1404,6 +1427,10 @@ class Agent(object):
                 if st is None:
                     st = self.rx[peer] = RxState(peer)
                 st.recv += 1
+                if st.seq_min is None or seq < st.seq_min:
+                    st.seq_min = seq
+                if st.seq_max is None or seq > st.seq_max:
+                    st.seq_max = seq
             # Stamp our own index, not the requester's. The reply has
             # to say who it is *from*: echoing idx back only said who
             # it was for, which the receiver already knew.
@@ -1634,6 +1661,9 @@ class Agent(object):
             # separate discoveries of the same number.
             row["flow"] = fs.port
             return row
+        if probe == "udp" and st.seq > st.seq_mark:
+            row["seq_min"] = st.seq_mark
+            row["seq_max"] = st.seq - 1
         if getattr(st, "mtu_value", None) and st.mtu_state:
             row["path_mtu"] = st.mtu_value
             row["mtu_state"] = st.mtu_state
@@ -1670,6 +1700,8 @@ class Agent(object):
             writer.writerow({
                 "ts": ts, "host": self.me, "dir": "rx", "peer": name,
                 "probe": "udp", "sent": st.sent, "recv": st.recv,
+                "seq_min": "" if st.seq_min is None else st.seq_min,
+                "seq_max": "" if st.seq_max is None else st.seq_max,
             })
         writer.writerow({
             "ts": ts, "host": self.me, "dir": "host", "peer": "*",
@@ -2567,6 +2599,24 @@ def read_reports(reports_dir):
 # every agent of the fleet's start and stop was running, read off the
 # reports themselves.
 #
+# Where one host's start and stop fall against another's is read off the
+# probes, never off the clocks.  Each host stamps its rows with its own
+# wall clock, and the fleet's clocks are not one clock: when the window
+# was cut by those stamps, a host a minute out had its rows cut a minute
+# from where everyone else's were, and the probes sent while a peer was
+# still starting, or already stopping, came back in as loss.  The probes
+# carry sequence numbers and every row says which ones it sent (tx) or
+# received (rx), so a probe the sender sent in its interval i and the
+# receiver counted in its interval j ties those two intervals together,
+# wherever either clock says they were.  From those ties, and the number
+# of intervals each report holds, every agent's start and stop are placed
+# on every other host's own run of intervals (see seq_window).  A stamp is only ever compared with the stamp of the row
+# before it on the same host, to tell one interval from the next, so an
+# offset between the clocks, of any size, and a clock stepped mid-run,
+# leave the window where it was.  Reports from an older agent carry no
+# sequence numbers, and their window is still placed by the stamps
+# (steady_span) -- the summary says so.
+#
 # Hosts start within seconds of each other.  One further apart than this
 # from the rest is not the fleet starting or stopping -- it came late, or
 # died -- and the loss to it stays in.  15 s is past the 10 s ConnectTimeout
@@ -2580,7 +2630,9 @@ def report_interval(rows):
     """The agents' report interval, read off the reports: the typical step
     between one host's consecutive row stamps.  The last row an agent
     writes on its way out, and an interval stretched by a stalled loop,
-    are the outliers a median ignores."""
+    are the outliers a median ignores -- and so is the one step a clock
+    stepped mid-run makes.  Each step is between two stamps of one host,
+    so no host's clock is read against another's."""
     seen = {}
     for r in rows:
         t = _int(r.get("ts"))
@@ -2609,10 +2661,38 @@ def host_spans(rows):
     return spans
 
 
+def _fleet_cluster(items, gap):
+    """From the fleet's end of the run inwards, as far as the times come
+    close together: a host further off than `gap` is not part of the
+    fleet's start or stop -- it came late, or died.  `items` are tuples,
+    the time first, in order from that end; the ones in the fleet's start
+    or stop are returned."""
+    out = [items[0]]
+    for it in items[1:]:
+        if abs(it[0] - out[-1][0]) >= gap:
+            break
+        out.append(it)
+    return out
+
+
+def _fleet_edge(times, gap):
+    """The innermost of the times _fleet_cluster keeps."""
+    return _fleet_cluster([(t,) for t in times], gap)[-1][0]
+
+
+def _float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def steady_span(rows, interval=None):
-    """(start, end): every row stamped strictly between the two was written
-    while every agent of the fleet's start and stop was running.  None
-    when there is no fleet to wait for.
+    """(start, end) by the hosts' clocks: every row stamped strictly
+    between the two was written while every agent of the fleet's start
+    and stop was running -- if the clocks agree.  None when there is no
+    fleet to wait for.  Only for reports with no sequence numbers to place
+    the hosts by (seq_window).
 
     A row stamped t covers the interval before t, and an agent's first row
     is one interval after it started.  `start` is the first row of the
@@ -2626,46 +2706,288 @@ def steady_span(rows, interval=None):
     if len(spans) < 2:
         return None
     gap = max(EDGE_GAP_MIN, 3 * (interval or report_interval(rows)))
-
-    def edge(times):
-        # From the fleet's end of the run inwards, as far as the times come
-        # close together: a host further off is not part of the fleet.
-        at = times[0]
-        for t in times[1:]:
-            if abs(t - at) >= gap:
-                break
-            at = t
-        return at
-    start = edge(sorted(lo for lo, _ in spans.values()))
-    end = edge(sorted((hi for _, hi in spans.values()), reverse=True))
+    start = _fleet_edge(sorted(lo for lo, _ in spans.values()), gap)
+    end = _fleet_edge(sorted((hi for _, hi in spans.values()), reverse=True),
+                      gap)
     return (start, end) if start < end else None
+
+
+def host_intervals(rows):
+    """host -> its rows, one list per report interval, in the order the
+    agent wrote them.
+
+    An agent writes every row of an interval under one stamp and closes
+    the interval with its `host` row, so the next interval begins after a
+    `host` row or where the stamp changes.  A stamp is compared only with
+    the row before it on the same host, and only for equality: the short
+    interval an agent writes on its way out, in the same second as the one
+    before it, is still an interval of its own.
+    """
+    out, prev = {}, {}
+    for r in rows:
+        host = r.get("host")
+        if not host:
+            continue
+        ivs = out.setdefault(host, [])
+        last = prev.get(host)
+        if last is None or last[0] != r.get("ts") or last[1] == "host":
+            ivs.append([])
+        ivs[-1].append(r)
+        prev[host] = (r.get("ts"), r.get("dir"))
+    return out
+
+
+def _seq(v):
+    """A probe sequence number from a report cell, or None when blank."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def has_sequence(groups):
+    """Does every host's report carry the sequence columns?  An agent that
+    predates them wrote none, and then there is nothing to place that
+    host by but its clock."""
+    return all(any("seq_min" in r for iv in ivs for r in iv)
+               for ivs in groups.values())
+
+
+def seq_window(groups, interval):
+    """Each host's run of intervals while every agent of the fleet was
+    running, placed by the probes and not by any clock.
+
+    `groups` is host_intervals(), every report carrying the sequence
+    columns, and `interval` the fleet's report interval.  Returns {host:
+    (first, last)}, the indices of the first and last of the host's own
+    intervals to keep, or None for a host with none left.
+
+    Everything is measured in seconds of each host's own run, from 0 at
+    its start: interval i begins at i whole intervals, and is one interval
+    long but for the last, written on the way out, which lasts as long as
+    its probes took to send at the pair's rate.  The probes in an interval
+    go out evenly paced, so the place of probe s among its interval's
+    probes is when, on the sender's run, it was sent.  The receiver's row
+    says which of its intervals the probe arrived in; and as both ends of
+    one probe are the same moment, each rx row bounds the offset between
+    the two hosts' runs -- to within the part of the interval it did not
+    hear, a probe's spacing for a row that heard the whole interval.  The
+    offset between two hosts is the median over every such row, in both
+    directions, of the middle of its bounds.  No row stamp is read for it:
+    an offset between the clocks, of any size, or a clock stepped mid-run,
+    changes nothing.
+
+    Each peer's start and stop on a host's run follow from the offset and
+    the peer's own count of intervals.  Then, as by the clocks before, the
+    fleet's start is the latest of the starts that came close together,
+    the host's own (0) among them, and its stop the earliest of the stops
+    that came close together, the host's own among them; a host further
+    off came late or died, and the loss to it stays in.  The intervals
+    kept are those that began after the fleet's start and ended before its
+    stop, each peer's moment moved inwards by how far its offset may be
+    off, and by half a second more for the pacing's jitter.  (Transit
+    needs none: a probe's own transit carries it past the peer's start,
+    and the 0.3 s an agent drains for before its last row covers the
+    probes still in flight at its stop.)
+
+    A peer whose report never tied with the host's -- no probe got
+    through either way -- is not placed, and changes nothing: every probe
+    to it is lost whatever the window.
+    """
+    count = dict((h, len(ivs)) for h, ivs in groups.items())
+    sent, got = {}, {}
+    # How long each host's intervals are, and its last one, in seconds:
+    # how many probes it sent in them at the pair's rate -- its own count,
+    # no stamp.  The last interval can have sent none at all, when the
+    # agent's --duration ran out as an interval did: it lasted less than
+    # one probe's spacing.
+    whole, short = {}, {}
+    for h, ivs in groups.items():
+        for i, iv in enumerate(ivs):
+            for r in iv:
+                lo, hi = _seq(r.get("seq_min")), _seq(r.get("seq_max"))
+                peer, d = r.get("peer"), r.get("dir")
+                if not peer:
+                    continue
+                n = hi - lo + 1 if lo is not None and hi is not None else 0
+                if n < 0:
+                    continue
+                if d == "tx" and not r.get("flow") and r.get("probe") != "ping":
+                    rate = _float(r.get("target_pps"))
+                    if rate > 0 and i == count[h] - 1:
+                        short.setdefault(h, []).append((peer, n / rate))
+                    elif rate > 0 and n:
+                        whole.setdefault(h, []).append(n / rate)
+                    if n:
+                        sent.setdefault((h, peer), []).append((lo, hi, i))
+                elif d == "rx" and n:
+                    got.setdefault((h, peer), []).append((i, lo, hi))
+    for v in sent.values():
+        v.sort()
+    step = dict((h, _median(whole.get(h, ())) or float(interval))
+                for h in groups)
+    # Only the peers the host did send to: one it never could (a name that
+    # did not resolve) sent nothing in its last interval either.
+    tail = {}
+    for h in groups:
+        last = [x for peer, x in short.get(h, ()) if (h, peer) in sent]
+        tail[h] = min(step[h], _median(last)) if last else step[h]
+    lows = dict((k, [lo for lo, _, _ in v]) for k, v in sent.items())
+
+    def span(h, i):
+        """(begin, length) of h's interval i, in seconds of its run."""
+        return i * step[h], tail[h] if i == count[h] - 1 else step[h]
+
+    def when(src, dst, seq):
+        """When, on src's run, it sent dst probe `seq`; None if its report
+        does not have it."""
+        v = sent.get((src, dst))
+        if not v:
+            return None
+        n = bisect.bisect_right(lows[(src, dst)], seq) - 1
+        if n < 0 or not v[n][0] <= seq <= v[n][1]:
+            return None
+        lo, hi, i = v[n]
+        begin, length = span(src, i)
+        return begin + (seq - lo) * length / (hi - lo + 1)
+
+    def offset(h, p):
+        """(h's run minus p's at the same moment, how far that may be
+        off), or None when no probe crossed between them."""
+        bounds = []
+        for j, lo, hi in got.get((p, h), ()):       # p heard h in its j
+            a, b = when(h, p, lo), when(h, p, hi)
+            if a is not None and b is not None:
+                begin, length = span(p, j)
+                bounds.append((b - begin - length, a - begin, length))
+        for k, lo, hi in got.get((h, p), ()):       # h heard p in its k
+            a, b = when(p, h, lo), when(p, h, hi)
+            if a is not None and b is not None:
+                begin, length = span(h, k)
+                bounds.append((begin - a, begin + length - b, length))
+        if not bounds:
+            return None
+        # A row that heard most of its interval pins the offset to a
+        # probe's spacing; one that heard part of it (the sender came up,
+        # or went, partway through) only to the part it did not hear.
+        tight = [(x, y) for x, y, n in bounds if y - x <= n / 4.0]
+        use = tight or [(x, y) for x, y, _ in bounds]
+        mid = _median([(x + y) / 2.0 for x, y in use])
+        return mid, max(0.0, max(y - x for x, y in use) / 2.0) + 0.5
+
+    # Once a pair: p's offset from h is h's from p, turned round.
+    offsets = {}
+    for h in groups:
+        for p in groups:
+            if h < p:
+                o = offset(h, p)
+                if o is not None:
+                    offsets[(h, p)] = o
+                    offsets[(p, h)] = (-o[0], o[1])
+
+    gap = max(EDGE_GAP_MIN, 3 * interval)
+    kept = {}
+    for h in groups:
+        starts = [(0.0, 0.0)]
+        stops = [(span(h, count[h] - 1)[0] + tail[h], 0.0)]
+        for p in groups:
+            o = offsets.get((h, p))
+            if o is None:
+                continue
+            off, slack = o
+            starts.append((off, slack))
+            stops.append((off + span(p, count[p] - 1)[0] + tail[p], slack))
+        lo = max(t + e for t, e in _fleet_cluster(sorted(starts), gap))
+        hi = min(t - e for t, e in
+                 _fleet_cluster(sorted(stops, reverse=True), gap))
+        # Never the host's own first interval.  Each interval's last probe
+        # goes out as it closes and its reply is counted in the next, so a
+        # window opening mid-run takes in one reply and lets one out; one
+        # opening on an agent's first interval takes in none, and a
+        # lossless pair reads a probe short.
+        ks = [k for k in range(1, count[h])
+              if span(h, k)[0] >= lo - 1e-6 and sum(span(h, k)) <= hi + 1e-6]
+        kept[h] = (ks[0], ks[-1]) if ks else None
+    return kept
 
 
 def window_rows(rows):
     """The rows a summary is made of, and what was left out.
 
-    Returns (rows, trim).  trim is None when there was nothing to trim or
-    trimming would leave no probe rows -- a run too short to have an
-    interval with every agent up -- and then every row is used, as before.
+    Returns (rows, trim).  trim is None when there is no fleet to wait for
+    (one report): every row is used.  Otherwise trim says how the window
+    was placed ("by": "sequence", or "clock" for reports with no sequence
+    numbers), what each host left out of its own run ("hosts"), and which
+    hosts had no interval left at all ("without") -- their rows are left
+    out, not counted as loss.  When no row with a probe in it is left
+    anywhere -- a run too short to have an interval with every agent up --
+    trim["whole"] is set and every row is used: the summary says so.
     """
-    span = steady_span(rows)
-    if span:
-        lo, hi = span
-        kept = [r for r in rows if lo < _int(r.get("ts")) < hi]
-        if any(r.get("dir") == "tx" for r in kept):
-            stamps = [_int(r.get("ts")) for r in rows if _int(r.get("ts"))]
-            kept_ts = [_int(r.get("ts")) for r in kept]
-            return kept, {
-                "first": min(kept_ts), "last": max(kept_ts),
-                "left_out_start": min(kept_ts) - min(stamps),
-                "left_out_stop": max(stamps) - max(kept_ts),
-            }
-    return rows, None
+    groups = host_intervals(rows)
+    if len(groups) < 2:
+        return rows, None
+    trim = {"by": "sequence" if has_sequence(groups) else "clock",
+            "hosts": {}, "without": [], "whole": False}
+    if trim["by"] == "sequence":
+        where = seq_window(groups, report_interval(rows))
+        kept = []
+        for h in sorted(groups):
+            if where[h] is not None:
+                a, b = where[h]
+                for iv in groups[h][a:b + 1]:
+                    kept.extend(iv)
+    else:
+        span = steady_span(rows)
+        kept = []
+        if span:
+            lo, hi = span
+            kept = [r for r in rows if lo < _int(r.get("ts")) < hi]
+    if not any(r.get("dir") == "tx" for r in kept):
+        trim["whole"] = True
+        return rows, trim
+
+    # What each host left out, on its own clock: the seconds from its first
+    # row to its first counted one, and from its last counted row to its
+    # last.  Never one host's stamp against another's -- except in "first"
+    # and "last", which are stamps and say so.
+    stamps, counted = {}, {}
+    for r in rows:
+        t = _int(r.get("ts"))
+        if t and r.get("host"):
+            stamps.setdefault(r["host"], []).append(t)
+    for r in kept:
+        t = _int(r.get("ts"))
+        if t and r.get("host"):
+            counted.setdefault(r["host"], []).append(t)
+    for h in sorted(groups):
+        if h not in counted:
+            trim["without"].append(h)
+            trim["hosts"][h] = None
+            continue
+        own, cnt = stamps[h], counted[h]
+        trim["hosts"][h] = {
+            "first": min(cnt), "last": max(cnt),
+            "left_out_start": max(0, min(cnt) - min(own)),
+            "left_out_stop": max(0, max(own) - max(cnt)),
+        }
+    every = [v for v in trim["hosts"].values() if v]
+    trim["first"] = min(v["first"] for v in every)
+    trim["last"] = max(v["last"] for v in every)
+    if trim["by"] == "sequence":
+        trim["left_out_start"] = max(v["left_out_start"] for v in every)
+        trim["left_out_stop"] = max(v["left_out_stop"] for v in every)
+    else:
+        # As it always was, by the clocks: the fleet's first counted row
+        # against its first row.
+        allts = [t for ts in stamps.values() for t in ts]
+        trim["left_out_start"] = trim["first"] - min(allts)
+        trim["left_out_stop"] = max(allts) - trim["last"]
+    return kept, trim
 
 
 def trim_note(trim):
     """What window_rows left out, in words, or ''."""
-    if not trim:
+    if not trim or trim["whole"]:
         return ""
     parts = []
     if trim["left_out_start"]:
@@ -2676,6 +2998,35 @@ def trim_note(trim):
                      % fmt_secs(trim["left_out_stop"]))
     return ("measured while every agent was running; left out: %s"
             % " and ".join(parts)) if parts else ""
+
+
+def trim_caveats(trim):
+    """Where the window could not be placed as it should be, in words: a
+    run with no interval every agent was running for, a host with none
+    left, reports placed by the clocks.  One sentence each, or []."""
+    if not trim:
+        return []
+    if trim["whole"]:
+        return ["Every row is counted: no report interval had every agent "
+                "running, so the figures include the seconds while the "
+                "agents started and stopped.  Run for longer, or with a "
+                "shorter --interval."]
+    out = []
+    if trim["without"]:
+        one = len(trim["without"]) == 1
+        out.append("Nothing from %s is counted: no interval of %s had every "
+                   "agent running, so %s probes are left out rather than "
+                   "counted as loss."
+                   % (", ".join(trim["without"]),
+                      "its report" if one else "their reports",
+                      "its" if one else "their"))
+    if trim["by"] == "clock" and trim_note(trim):
+        out.append("The window was placed by each host's clock: these "
+                   "reports carry no probe sequence numbers (an older agent "
+                   "wrote them), so a host whose clock is out is cut at the "
+                   "wrong place, and its loss moves with it.  `skew` checks "
+                   "the clocks.")
+    return out
 
 
 def _match_stamps(sender, receiver, tol):
@@ -3596,13 +3947,18 @@ def cmd_summarize(args, mesh=None, fleet=None):
             % ("the reports collected" if getattr(args, "reports_temp", False)
                else args.reports), 1)
     # Only the span every agent was running: the seconds while the fleet
-    # came up and went down are not the network.  `ts` below still spans
-    # every row, so the header says how long the reports run, and the
-    # note under it says what was left out.
+    # came up and went down are not the network.  The header says how long
+    # the longest report runs, by its own host's clock -- from one host's
+    # first stamp to another's last would add however far apart their
+    # clocks are -- and the notes under it say what was left out.
     spans = host_spans(rows)
-    ts = [_int(r.get("ts")) for r in rows if r.get("ts")]
     rows, trim = window_rows(rows)
-    pairs, hosts, cpu = build_pairs(rows, spans)
+    # A host with nothing left in the window has no rx row in it either:
+    # its pairs have no forward/return split, as for a host with no report,
+    # rather than every probe to it read as lost on the way out.
+    pairs, hosts, cpu = build_pairs(rows, dict(
+        (h, v) for h, v in spans.items()
+        if not trim or h not in trim["without"]))
     if not pairs:
         die("reports contain no probe rows", 1)
 
@@ -3628,14 +3984,16 @@ def cmd_summarize(args, mesh=None, fleet=None):
 
     worst = sorted(measured, key=lambda p: p.rank(), reverse=True)
     dur = ""
-    if ts:
-        dur = fmt_secs(max(max(ts) - min(ts), 1))
+    if spans:
+        dur = fmt_secs(max(max(hi - lo for lo, hi in spans.values()), 1))
 
     log("")
     log("%s summarize -- %d hosts, %d measured pairs, reports span %s"
         % (PROG, len(hosts), len(measured), dur or "one interval"))
-    if trim:
+    if trim_note(trim):
         log("(%s)" % trim_note(trim))
+    for note in trim_caveats(trim):
+        log("  %s" % _wrap_text(note, 2))
     log("")
     hi = max((_pair_p50(p) or 0) for p in measured) if measured else 0
     log("  BASELINE   p50 %s across all pairs   worst pair p50 %s"
@@ -3985,12 +4343,28 @@ def _emit_json(measured, med, jit, sent, recv, black, trim=None):
         "loss_pct": loss_of(sent, recv),
         # What the numbers are of: the stamps of the first and last rows
         # counted, and the seconds left out either side while the fleet
-        # started and stopped.  null when every row was counted.
-        "window": None if not trim else {
+        # started and stopped -- the most any host left out, each on its
+        # own clock -- then the same for each host, how the hosts were
+        # placed against each other ("sequence": by the probes; "clock":
+        # by the stamps, for reports with no sequence numbers), and the
+        # hosts with nothing left to count.  null when every row was
+        # counted, and window_notes then says why.
+        "window": None if not trim or trim["whole"] else {
             "first_row_ts": trim["first"], "last_row_ts": trim["last"],
             "left_out_start_s": trim["left_out_start"],
             "left_out_stop_s": trim["left_out_stop"],
+            "placed_by": trim["by"],
+            "hosts": dict(
+                (h, None if v is None else {
+                    "first_row_ts": v["first"], "last_row_ts": v["last"],
+                    "left_out_start_s": v["left_out_start"],
+                    "left_out_stop_s": v["left_out_stop"]})
+                for h, v in trim["hosts"].items()),
+            "hosts_left_out": list(trim["without"]),
         },
+        # Where the window could not be placed as it should be, in the
+        # report's words: [] when nothing needs saying.
+        "window_notes": trim_caveats(trim),
         "blackhole_pairs": [[p.src, p.dst] for p in black],
         "detail": [
             {"src": p.src, "dst": p.dst, "probe": p.probe,

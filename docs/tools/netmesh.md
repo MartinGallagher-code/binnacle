@@ -158,7 +158,7 @@ interval:
 ts,host,dir,peer,probe,size,target_pps,sent,recv,loss_pct,
 rtt_min_us,rtt_avg_us,rtt_p50_us,rtt_p99_us,rtt_max_us,jitter_us,
 path_mtu,mtu_state,agent_cpu_pct,note,rx_usecs,flow,
-reply_ttl,ttl_hops,hop_ttl,hop_addr
+reply_ttl,ttl_hops,hop_ttl,hop_addr,seq_min,seq_max
 ```
 
 `dir` is `tx` (this host probed peer), `rx` (this host answered peer) or
@@ -173,6 +173,13 @@ often it moved, described under [Did the path hold
 still?](#did-the-path-hold-still). Percentiles come from a constant-memory
 quarter-octave histogram — about 20% wide, which is ample to tell 200 µs
 from 8 ms.
+
+Every probe an agent sends a peer carries a sequence number, counted from
+0 at the agent's start. `seq_min` and `seq_max` are the lowest and highest
+the row's interval sent (on a `tx` row) or received (on an `rx` row), blank
+when there were none. They are how `summarize` lines the hosts' reports up
+without reading their clocks; see [What summarize
+computes](#what-summarize-computes).
 
 **A blank cell means "not measured", never zero.** A pair whose replies
 dried up writes no RTT at all, because averaging blanks in as zeroes would
@@ -225,14 +232,40 @@ loaded one can share a file.
   say it never arrived: counted, those seconds read as forward loss on a
   network that lost nothing. One agent of three starting one interval
   late and stopping one early read as 5.88% loss over a clean minute, and
-  the diagnosis blamed its NIC. The summary is made of the rows stamped
-  after the last agent of the fleet's start wrote its first row and
-  before the first agent of its stop wrote its last — a row covers the
-  interval before its stamp, and an agent's first row is one interval
-  after it started — and says what it left out under the header. A host
-  15 s or more (three report intervals, if longer) apart from the rest
-  is not the fleet starting or stopping: it came late, or died, and the
-  loss to it stays in. If no row falls inside, every row is used.
+  the diagnosis blamed its NIC. The summary is made of each host's report
+  intervals that began after the last agent of the fleet's start was up
+  and ended before the first agent of its stop went down, and says what
+  it left out under the header: the most any host left out, each counted
+  on its own clock. A host 15 s or more (three report intervals, if
+  longer) apart from the rest is not the fleet starting or stopping: it
+  came late, or died, and the loss to it stays in.
+- **The window is placed by the probes, not the clocks.** A probe that
+  host A sent in its interval *i* and host B counted in its interval *j*
+  ties those two intervals together, wherever either clock says they
+  were. Each row's `seq_min` and `seq_max` say which probes it covers,
+  and the probes go out evenly paced, so every tie says how far apart the
+  two hosts' runs are, to within a fraction of an interval; the median of
+  every tie between two hosts is taken. Each host's intervals are then
+  counted from its own start — their length is the number of probes they
+  sent at the pair's rate, so not even a host's own clock is read for it
+  — and every other agent's start and stop are placed on that run. A
+  stamp is compared only with the stamp of the row before it on the same
+  host, to tell one interval from the next. So a clock that is out, by a
+  minute or by a day, or stepped mid-run, leaves the window where it was,
+  and the same run gives the same loss figures whatever the clocks say.
+  An agent's own first interval is never counted: the reply to an
+  interval's last probe lands in the next one, and a window opening on an
+  agent's first interval would read a lossless pair a probe short.
+- **Where the window cannot be placed, the summary says so** rather than
+  counting what it cannot place as loss. A host none of whose intervals
+  had every agent running (it started late in a short run, say) is left
+  out — `Nothing from HOST is counted` — and its pairs get no
+  forward/return split. A run too short for any interval to have every
+  agent running counts every row, start and stop included, and says
+  `Every row is counted`; run for longer, or with a shorter `--interval`.
+  Reports from an agent that predates the sequence columns are cut by each
+  host's clock, as before, and the summary says the window was placed by
+  the clocks and points at [`skew`](skew.md).
 - **The forward/return split compares the same seconds.** Each agent
   writes on its own clock, so the receiver's rows and the sender's are up
   to an interval apart; summed across a window they compared different
@@ -241,18 +274,21 @@ loaded one can share a file.
   receiver was not running at all, which is forward loss as plainly as
   anything is. A host's first and last rows border the time it was not
   running, and stay out of the split.
-- **The window and the split read each host's wall clock.** RTT never
-  does — one clock times each probe — but every report row is stamped with
-  the time on the host that wrote it, and the span every agent was running,
-  the forward/return split and `run`'s loaded window (`--load-split`, from
-  the controller's clock) all line those stamps up. Hosts whose clocks
+- **The split and the loaded window read each host's wall clock.** RTT
+  never does — one clock times each probe — and the window above does not.
+  But every report row is stamped with the time on the host that wrote it,
+  and the forward/return split and `run`'s loaded window (`--load-split`,
+  from the controller's clock) line those stamps up. Hosts whose clocks
   differ by less than a report interval line up as they should. Further
   apart, the split matches the wrong seconds: a host a minute ahead read as
   32% forward loss on a network that lost nothing. A split that says the
   far end received more than came back for less than was sent — which only
   disagreeing clocks produce — is withheld for that pair and the report
-  says so, pointing at [`skew`](skew.md); the window is not checked, so
-  run `skew` first on a fleet whose clocks you do not trust.
+  says so, pointing at [`skew`](skew.md). The loaded window is not
+  checked, so run `skew` first on a fleet whose clocks you do not trust.
+- **`reports span`** in the header is the longest any one host's report
+  runs, from its first stamp to its last: from one host's first stamp to
+  another's last would add however far apart their clocks are.
 - **`QUEUE AT HOP`** — with `--hops`, the first hop whose own delay rose
   under load: the buffer that filled, rather than the pair that felt it.
 - **`PATH CHANGED`** — replies for a pair came back over more than one hop
@@ -279,6 +315,14 @@ loaded one can share a file.
   that are here.
 - **`--json`** prints the summary as JSON and nothing else on stdout; the
   human report and progress go to stderr, so `--json > s.json` keeps both.
+  `window` says what the figures are of: `first_row_ts` and `last_row_ts`,
+  the stamps of the first and last rows counted; `left_out_start_s` and
+  `left_out_stop_s`, the most any host left out; `placed_by`, `sequence`
+  or `clock`; `hosts`, the same for each host on its own clock (`null` for
+  a host with nothing counted); and `hosts_left_out`. It is `null` when
+  every row was counted. `window_notes` holds the summary's sentences
+  about where the window could not be placed as it should be, `[]` when
+  there are none.
 
 ## Verbs
 
