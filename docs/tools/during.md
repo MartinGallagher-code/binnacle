@@ -104,7 +104,10 @@ VERDICT   The CPU slowed down partway through, so this run averages two
 A bottleneck attributed from an invalid run is a *confident wrong answer*,
 which is worse than no answer — so `SHORT_RUN`, `STEAL`, `INTRUDER`,
 `CLOCK_DRIFT`, `BURST_EXHAUSTED` and `UNSTABLE` all rank above `BOUND_BY` in
-the verdict, while still appearing as findings in their own right.
+the verdict, while still appearing as findings in their own right. So does
+`WARMUP` when it is a **WARN** — a third or more of the run spent warming
+up, so its average is a number the system never held. Below that it is INFO
+and stays a footnote under the bottleneck.
 
 ## The rules
 
@@ -114,8 +117,8 @@ the verdict, while still appearing as findings in their own right.
 | `BOUND_BY` | one state holds ≥ 50% of the run | the attribution itself |
 | `SHORT_RUN` | < 10 samples | every share below is a coin toss dressed as a percentage |
 | `UNSTABLE` | key metric varies ≥ 20% in steady state | the run cannot be compared with itself an hour later |
-| `WARMUP` | ≥ 10% of samples before steady state | averaging it in reports a number never sustained |
-| `INTRUDER` | a process ≥ 20% CPU in part of the window | the result measures the benchmark *and* it |
+| `WARMUP` | ≥ 10% of samples before steady state (WARN from 30%) | averaging it in reports a number never sustained |
+| `INTRUDER` | a process ≥ 20% CPU in part of the window, the busiest in its samples | the result measures the benchmark *and* it |
 | `CLOCK_DRIFT` | clock ≥ 7% lower by the end | the run averages two different machines |
 | `BURST_EXHAUSTED` | throughput collapses, utilisation stays pinned | a credit budget ran out, not a busier device |
 | `STEAL` | ≥ 3% steal across the run | not repeatable by anyone, including you |
@@ -141,6 +144,15 @@ interloper detection — re-derived every sample, so a benchmark that forks
 workers mid-run is still recognised as itself. Without a wrapped command
 nothing can be excluded, and the finding says so rather than pretending.
 
+Each sample records **one** process: the busiest outside the benchmark
+(`top_comm`, `top_cpu_pct`). That keeps the series one row per sample, and
+it is the limit of what `INTRUDER` can see: two interlopers in the same
+second show as whichever was busier, and one that is never the busiest in
+any sample is not seen at all. A sample in which nothing outside the
+benchmark used more than 0.5% of a core records `top_cpu_pct` 0 and no
+name; `--no-procs` leaves both blank, and only then does `--all` say no
+process was sampled.
+
 ## Steady state
 
 Warmup is found by comparing each sample against the median of the run's
@@ -149,6 +161,13 @@ than 20%. The stability figure is then computed over the steady window only.
 Both are judged on whichever series the run was actually leaning on — the
 busiest core, the disk, the interface — rather than always on the CPU, which
 would call every disk-bound run unstable each time the CPU idled.
+
+`--settle S` drops every sample from the first `S` seconds — live, or from a
+saved series with `--from-samples`, so a run `WARMUP` flagged can be
+re-read without its warmup rather than re-run. The window in the header is
+what the samples kept span, first to last, so a series cut down by
+`--settle` or by hand reports the window it covers rather than the run it
+came from.
 
 ## Two grains of CSV
 
@@ -159,7 +178,26 @@ would call every disk-bound run unstable each time the CPU idled.
   deterministic — the artifact for plotting. Blank means not measured.
 
 `--samples`, `--csv` and `--json` each write to stdout when the path is
-left out or is `-`, and to the file named otherwise.
+left out or is `-`, and to the file named otherwise. The report prints
+unless one of them is on stdout: there it would make the document
+unreadable, and beside a file it is the only thing on the terminal.
+
+`tcp_retrans_pct` is in the series and no rule reads it. It counts every
+TCP connection on the box, not the test's own, so a retransmit rate cannot
+be pinned on the benchmark from here; it is recorded to be read beside the
+rest of the series.
+
+`--min-severity` and `--quiet` shape the **printout only**. The verdict,
+`--csv`, `--json` and `--exit-code` count every finding, so the verdict can
+lead with a WARN that `--min-severity critical` keeps out of the list — and
+the report then says how many it hid. `--quiet` keeps the verdict, the
+findings and what to do next, and drops the rest.
+
+A setting from the environment (`DURING_SECONDS`, `DURING_INTERVAL`,
+`DURING_SETTLE`, `DURING_MIN_SEVERITY`, `DURING_EXPECT_MBPS`,
+`DURING_RTT_MS`, `DURING_PROC`, `DURING_SYS`) is a default the flag
+replaces. One that is not a number, or not one of the values it can take,
+is refused by name before anything runs, `--help` included.
 
 ```bash
 # Every host diagnosed while the fleet is under load, grouped by what bound it

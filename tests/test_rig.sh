@@ -143,6 +143,21 @@ t_braces_that_are_not_a_name_are_left_alone() {
         "find . -exec echo '{}' + '{a,b}' -a 1"
 }
 
+t_awk_braces_are_refused_alike() {
+    # `{print}` and `{print $1}` are both awk, and both open with a word
+    # the way a {name} does.  One refused and the other passed by whether
+    # it had a space in it; now they are one rule, with one way round.
+    cd "$TEST_TMPDIR"
+    printf 'a=1\n' > app.conf
+    rc=0; out="$(rg app.conf -n -- awk '{print $1}' f 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "{{print \$1}}"
+    assert_eq "$(rg app.conf -n -- awk '{{print $1}}' f)" "awk '{print \$1}' f -a 1"
+    # A group that opens any other way is still the command's own.
+    assert_eq "$(rg app.conf -n -- awk 'BEGIN{FS=":"}' '${HOME:-x}')" \
+        "awk 'BEGIN{FS=\":\"}' '\${HOME:-x}' -a 1"
+}
+
 t_a_placeholder_needs_exactly_one_value() {
     cd "$TEST_TMPDIR"
     printf 'h=a\nh=b\nv\n' > app.conf
@@ -484,6 +499,87 @@ t_init_asks_the_tool_and_not_a_run_of_it() {
     assert_eq "$(cat gtool.log)" "--help"
 }
 
+# A tool written the way this package writes one: its own summary of the
+# flags, and then argparse's list under it, which says some things the
+# summary does not.
+fake_house_tool() {
+    export PATH="$FAKE_BIN:$PATH"
+    cat > "$FAKE_BIN/btool" <<'EOF'
+#!/bin/sh
+case "$1" in --help) cat <<'HELP'
+usage: btool [-h] [-o FILE] [--require {ssh,ping,both,any}] FILE
+
+btool -- a tool in the house style.
+
+Options:
+  -o, --output FILE   write the annotated list here      (default: stdout)
+      --require WHAT  what counts as usable: ssh (default), ping, both, any
+  --servers FILE|SPEC server list: a file, a range like node[01-24], or -
+                      for stdin                            (BTOOL_SERVERS)
+  --ssh CMD/--scp CMD transports                     (BTOOL_SSH / BTOOL_SCP)
+  --head N/--tail N   only the first/last N lines
+  -v/--verbose        say more
+
+positional arguments:
+  FILE                  server list, one per line
+
+options:
+  -h, --help            show this help message and exit
+  -o, --output FILE
+  --require {ssh,ping,both,any}
+HELP
+exit 0 ;; esac
+EOF
+    chmod +x "$FAKE_BIN/btool"
+}
+
+t_init_leaves_a_default_that_is_not_a_value_blank() {
+    # `(default: stdout)` is where the output goes without the flag.
+    # Taken as the value, the line uncommented writes a file called stdout.
+    fake_house_tool
+    cd "$TEST_TMPDIR"
+    rg - --init -- btool > b.conf 2>/dev/null
+    f="$(cat b.conf)"
+    assert_contains "$f" "$(printf '(default: stdout)\n#output=\n')"
+    assert_not_contains "$f" "#output=stdout"
+}
+
+t_init_takes_choices_from_the_second_description() {
+    # The summary says WHAT; argparse's list under it says which.  A
+    # choice is what the file should ask, not a blank.
+    fake_house_tool
+    cd "$TEST_TMPDIR"
+    rg - --init -- btool > b.conf 2>/dev/null
+    f="$(cat b.conf)"
+    assert_contains "$f" "#require=ssh|ping|both|any"
+    # ...and the second description adds no line of its own.
+    assert_eq "$(grep -c '^#output=' b.conf)" "1"
+}
+
+t_init_keeps_an_argument_a_flag_takes() {
+    # FILE|SPEC is an argument, not a choice between the words FILE and
+    # SPEC; --ssh CMD/--scp CMD is two flags, each taking a command.  Read
+    # as switches, uncommenting them made a command line with a hole.
+    fake_house_tool
+    cd "$TEST_TMPDIR"
+    rg - --init -- btool > b.conf 2>/dev/null
+    f="$(cat b.conf)"
+    assert_contains "$f" "#servers="
+    assert_not_contains "$f" "#servers=FILE"
+    assert_contains "$f" "#ssh="
+    assert_contains "$f" "#scp="
+    assert_contains "$f" "#head="
+    assert_contains "$f" "#tail="
+    # A short and a long flag alone are one flag spelled two ways.
+    assert_contains "$f" "#verbose"
+    assert_eq "$(grep -c '^#v$' b.conf)" "0"
+}
+
+t_help_names_the_environment_it_reads() {
+    # Every variable a tool reads is in its --help.
+    assert_contains "$(rg --help)" "RIG_TEST_KEYS"
+}
+
 t_version_matches_the_house_format() {
     out="$(rg --version)"
     assert_contains "$out" "Copyright (C) 2026 Martin J. Gallagher"
@@ -527,4 +623,9 @@ run_test "--init never overwrites"            t_init_never_writes_over_a_file
 run_test "--init with nothing is exit 1"      t_init_with_nothing_to_read_is_exit_1
 run_test "--init asks the tool, not a run"    t_init_asks_the_tool_and_not_a_run_of_it
 run_test "--version matches the house format" t_version_matches_the_house_format
+run_test "awk braces are refused alike"      t_awk_braces_are_refused_alike
+run_test "--init: a described default"       t_init_leaves_a_default_that_is_not_a_value_blank
+run_test "--init: choices from the list"     t_init_takes_choices_from_the_second_description
+run_test "--init: an argument stays one"     t_init_keeps_an_argument_a_flag_takes
+run_test "--help names RIG_TEST_KEYS"        t_help_names_the_environment_it_reads
 finish

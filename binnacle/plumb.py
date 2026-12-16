@@ -17,12 +17,16 @@ Options:
   --max-mb N         skip files over N MiB, 0 for no ceiling
                      (default 256)                          (PLUMB_MAX_MB)
   --one-fs           do not cross into other filesystems when walking
-  --min-severity L   info | warn | critical -- hide findings below L
+  --min-severity L   info | warn | critical -- print no finding below L.
+                     Printing only: the verdict, CSV, JSON and --exit-code
+                     still count every finding      (PLUMB_MIN_SEVERITY)
   --all              also list skipped rules and unchecked files, and why
-  --quiet            the verdict and the findings, nothing else
+  --quiet            the verdict, the findings and what to do next, without
+                     the differences; like --min-severity, printing only
   --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
-  --csv [PATH]       findings as CSV (stdout if PATH is - or left out)
-  --json [PATH]      meta + facts + findings + skipped (stdout likewise)
+  --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
+                     out; written to PATH, the report still prints
+  --json [PATH]      meta + facts + findings + skipped, the same way
   --facts            print the fact dictionary and exit
   --from-facts FILE  run the rules against a saved fact file, reading
                      nothing -- this is how the rules are tested
@@ -61,11 +65,12 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "plumb.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
 SEVERITY_ORDER = {CRITICAL: 3, WARN: 2, INFO: 1}
+SEVERITIES = ("info", "warn", "critical")
 
 PROC_ROOT = "/proc"
 SYS_ROOT = "/sys"
@@ -126,21 +131,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -152,6 +193,28 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("PLUMB_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default, cast=float):
+    """A number from PLUMB_<name>, refused by name when it is not one:
+    argparse never checks a default, so PLUMB_MAX_MB=abc was a ValueError
+    traceback -- even for --help, which builds the same parser."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("PLUMB_%s is not a number: %r" % (name, v))
+
+
+def _env_choice(name, default, choices):
+    """One of CHOICES from PLUMB_<name>, refused naming them otherwise:
+    argparse's choices= is never applied to a default."""
+    v = _env(name, default)
+    if v not in choices:
+        die("PLUMB_%s is not one of %s: %r" % (name, ", ".join(choices), v))
+    return v
 
 
 def _read(path, default=None):
@@ -684,11 +747,18 @@ class Diff(object):
         # Whole pages, give or take bytes that match by coincidence at
         # either edge: the unit the page cache works in, so the shape a
         # page-cache bug leaves and a flipped bit or a patch does not.
+        #
+        # A page is measured by the part of it the file fills: a file
+        # shorter than a page, or the last page of any file, is a whole
+        # page cached even though it is not 4096 bytes long.  Requiring
+        # nearly 4096 bytes left every small file "not page-shaped", so a
+        # wholly zeroed /etc file read as a targeted write.
         def whole_pages(s, e):
-            head = s % PAGE
-            tail = (PAGE - e % PAGE) % PAGE
-            return (e - s >= PAGE - 2 * RANGE_GAP and head <= RANGE_GAP
-                    and (tail <= RANGE_GAP or e >= size - RANGE_GAP))
+            first = s - s % PAGE
+            end = e + (PAGE - e % PAGE) % PAGE
+            end = min(end, max(size, e))
+            slack = min(RANGE_GAP, (end - first) // 8)
+            return s - first <= slack and end - e <= slack
         aligned = bool(self.ranges) and all(whole_pages(s, e)
                                             for s, e in self.ranges)
         first = None
@@ -1402,22 +1472,54 @@ def _log_hint(f, keys):
     return out
 
 
-def memory_cause(f):
+# How a privileged role reads in a sentence.
+ROLE_NAMES = {"setuid": "a setuid program", "setgid": "a setgid program",
+              "auth": "an auth file", "pam": "a PAM module",
+              "loader": "a loader library"}
+
+
+def memory_cause(f, role=None):
+    """What one flipped bit is consistent with, and what the box says
+    about its memory.
+
+    ROLE is given for a privileged file.  There one bit is also all a
+    targeted write needs -- "1000" becomes "0000" in /etc/passwd by
+    clearing one bit -- so the bytes are described and the hardware
+    evidence weighed, but the flip is never put down to hardware as a
+    fact: that would let the one attack that looks like a bad DIMM be
+    filed as one.
+    """
     e = f.get("ctx.edac")
-    if e and (e.get("ue") or e.get("ce")):
-        return ("failing memory -- a single flipped bit, and the memory "
-                "controller has logged %d corrected and %d uncorrected "
-                "errors since boot" % (e.get("ce") or 0, e.get("ue") or 0))
-    if "M" in [t[0] for t in _taint_letters(f)]:
-        return ("failing hardware -- a single flipped bit, and the kernel has "
-                "recorded a machine check since boot")
-    if e is None:
-        return ("memory, most likely -- one flipped bit is the signature of "
-                "hardware, not software, and no EDAC driver is loaded "
-                "here, so memory errors would go unreported")
-    return ("a flipped bit, the signature of hardware -- though EDAC has "
-            "logged no memory errors, so if this memory has ECC the flip "
-            "happened somewhere ECC does not cover")
+    edac_errors = bool(e and (e.get("ue") or e.get("ce")))
+    machine_check = "M" in [t[0] for t in _taint_letters(f)]
+    if edac_errors:
+        seen = ("the memory controller has logged %d corrected and %d "
+                "uncorrected errors since boot"
+                % (e.get("ce") or 0, e.get("ue") or 0))
+        plain = "failing memory -- a single flipped bit, and " + seen
+    elif machine_check:
+        seen = "the kernel has recorded a machine check since boot"
+        plain = "failing hardware -- a single flipped bit, and " + seen
+    elif e is None:
+        seen = ("no EDAC driver is loaded here, so memory errors would go "
+                "unreported")
+        plain = ("memory, most likely -- one flipped bit is the signature "
+                 "of hardware, not software, and " + seen)
+    else:
+        seen = ("EDAC has logged no memory errors, so if this memory has "
+                "ECC the flip happened somewhere ECC does not cover")
+        plain = "a flipped bit, the signature of hardware -- though " + seen
+    if role is None:
+        return plain
+    what = ROLE_NAMES.get(role, "a privileged file")
+    if edac_errors or machine_check:
+        return ("one flipped bit in %s -- consistent with failing memory, "
+                "since %s; but one bit is also all a targeted write needs "
+                "(a uid of 1000 becomes 0000), so the bytes alone do not "
+                "rule out an attack" % (what, seen))
+    return ("one flipped bit in %s -- the shape of a memory fault, and also "
+            "all a targeted write needs (a uid of 1000 becomes 0000); "
+            "nothing here points at the hardware: %s" % (what, seen))
 
 
 def judge(x, f):
@@ -1501,24 +1603,59 @@ def judge(x, f):
     elif elf.get("at_entry"):
         where = " at the program's entry point"
 
+    # In a privileged file the shapes an attacker can make are worded as
+    # what they are consistent with, never as a certainty: the bytes say
+    # what changed, not who changed them.
+    priv = role in PRIVILEGED
     if wrong == "cache":
         if d.get("single_bit"):
             j["kind"] = "corrupt"
-            j["cause"] = memory_cause(f)
-        elif role in PRIVILEGED and not (d.get("cache_zero")
-                                         and d.get("page_aligned")):
+            j["cause"] = memory_cause(f, role if priv else None)
+        elif priv and not (d.get("cache_zero") and d.get("page_aligned")):
             j["kind"] = "tampered"
-            j["cause"] = ("a write into the page cache -- %s rewritten in "
-                          "memory%s, the disk untouched -- how Copy Fail, "
-                          "Dirty Frag, Fragnesia and pedit COW (2026) turn "
-                          "a local user into root"
-                          % (_size(d.get("bytes") or 0), where))
-            j["hints"] = writer_candidates(f)
+            if d.get("page_aligned"):
+                # Whole pages of other data: what a kernel bug serving
+                # the wrong page would leave, and also what a write of a
+                # page or more leaves.  With privilege at stake it is
+                # treated as the write until shown otherwise.
+                j["cause"] = ("whole pages rewritten in memory%s, the disk "
+                              "untouched -- the shape of a page-cache "
+                              "write of the kind Copy Fail, Dirty Frag, "
+                              "Fragnesia and pedit COW (2026) make; a kernel "
+                              "bug serving the wrong page would look the "
+                              "same, so it is treated as a write until "
+                              "shown otherwise" % where)
+                j["hints"] = writer_candidates(f)
+                j["hints"] += _log_hint(f, ("pagecache", "memory"))
+            else:
+                j["cause"] = ("a write into the page cache -- %s rewritten "
+                              "in memory%s, the disk untouched -- how Copy "
+                              "Fail, Dirty Frag, Fragnesia and pedit COW "
+                              "(2026) turn a local user into root"
+                              % (_size(d.get("bytes") or 0), where))
+                j["hints"] = writer_candidates(f)
+        elif priv:
+            # Whole pages served empty: the shape a page-cache bug leaves,
+            # since a write that empties a page grants nothing -- but it
+            # is still a privileged file, and nothing on the bytes proves
+            # who emptied it.
+            j["kind"] = "corrupt"
+            j["cause"] = ("whole pages served empty in memory, the disk "
+                          "intact -- consistent with a kernel bug in the "
+                          "page cache rather than a flipped bit or a few "
+                          "bytes patched in; a deliberate wipe would look "
+                          "the same, so keep the evidence")
+            j["hints"] = writeback_candidates(x.get("fstype"),
+                                              f.get("sys.kernel"))
+            j["hints"] += _log_hint(f, ("pagecache", "memory"))
         elif d.get("cache_zero") or d.get("page_aligned"):
             j["kind"] = "corrupt"
-            j["cause"] = ("a kernel bug in the page cache -- whole pages served "
-                          "wrong, which is not the shape of a flipped bit or "
-                          "of a targeted write")
+            j["cause"] = ("most likely a kernel bug in the page cache -- %s, "
+                          "which is not the shape of a flipped bit or of a "
+                          "targeted write"
+                          % ("whole pages served wrong"
+                             if d.get("page_aligned") else
+                             "data served as zeros"))
             j["hints"] = writeback_candidates(x.get("fstype"),
                                               f.get("sys.kernel"))
             j["hints"] += _log_hint(f, ("pagecache", "memory"))
@@ -1565,11 +1702,11 @@ def judge(x, f):
     else:
         j["kind"] = "differ"
         if d.get("single_bit"):
-            j["cause"] = memory_cause(f)
+            j["cause"] = memory_cause(f, role if priv else None)
         elif role in PRIVILEGED and (d.get("bytes") or 0) <= PAGE:
-            j["cause"] = ("%s rewritten%s in a %s file is the shape of a "
+            j["cause"] = ("%s rewritten%s in %s is the shape of a "
                           "page-cache write" % (_size(d.get("bytes") or 0),
-                                                where, role))
+                                                where, ROLE_NAMES[role]))
             j["hints"] = writer_candidates(f)
         else:
             j["cause"] = "not identifiable from the bytes alone"
@@ -1616,6 +1753,10 @@ MISSING_REASONS = {
 }
 
 RULES = []
+
+
+def _reasons_hint():
+    return "`%s --all` lists each one with its reason." % PROG
 
 
 def rule(rid, title, needs, why):
@@ -1793,7 +1934,10 @@ def _disk_wrong():
       "else's bytes with privilege. The 2026 page-cache bugs -- Copy Fail, "
       "Dirty Frag, Fragnesia, pedit COW -- all work this way, and none of "
       "them leaves anything on disk: the evidence is in memory, and goes "
-      "when the page does.")
+      "when the page does. Every change but one flipped bit or a page "
+      "served empty lands here, whole pages of other data included: a "
+      "kernel bug serving the wrong page would look the same, and is "
+      "treated as a write until shown otherwise.")
 def _cache_tampered():
     def level(f):
         return CRITICAL if _of_kind(f, "tampered") else None
@@ -1853,9 +1997,12 @@ def _block_advice(f):
 # 5 ------------------------------------------------------------------------
 @rule("CACHE_CORRUPT", "corrupted in memory", ("files.all",),
       "The disk copy is right and the copy every program reads is not. "
-      "What the difference looks like says why: one flipped bit is "
-      "hardware, whole pages of zeros or of the wrong data are a kernel "
-      "bug, a few bytes rewritten in place is a page-cache write.")
+      "The shape of the difference says what it is consistent with: one "
+      "flipped bit with failing memory, whole pages wrong with a kernel "
+      "bug in the page cache, a few bytes rewritten in place with a "
+      "page-cache write. In a privileged file only one flipped bit or a "
+      "page served empty is reported here, and then as what an attacker "
+      "could also have done; any other change there is CACHE_TAMPERED.")
 def _cache_corrupt():
     def level(f):
         return CRITICAL if _of_kind(f, "corrupt") else None
@@ -1863,8 +2010,10 @@ def _cache_corrupt():
     def say(f):
         items = _of_kind(f, "corrupt")
         x, j = items[0]
-        return "%s: %s wrong in memory%s, disk intact%s" % (
-            x["path"], _amount(x), _where(x), _more(items))
+        role = (" (%s)" % x.get("role")
+                if x.get("role") in PRIVILEGED else "")
+        return "%s%s: %s wrong in memory%s, disk intact%s" % (
+            x["path"], role, _amount(x), _where(x), _more(items))
 
     def fix(f):
         x, j = _of_kind(f, "corrupt")[0]
@@ -1874,6 +2023,13 @@ def _cache_corrupt():
             s += ("  `edac-util -v` or `ras-mc-ctl --errors` names the "
                   "DIMM, where there is ECC to report it; a memory test "
                   "is the answer where there is not.")
+        if x.get("role") in PRIVILEGED:
+            # Evicting the page destroys the only record of what was in
+            # it, and in a privileged file that record may be evidence.
+            s += ("  Before anything else keep the evidence: `cat %s > "
+                  "~/%s.evidence` saves the bytes every program is "
+                  "reading, and `last` and the auth log show who was "
+                  "logged in." % (x["path"], os.path.basename(x["path"])))
         s += "  To make programs read the good copy again: "
         s += _evict_advice(x, f)
         if _has_disk_wrong(f):
@@ -1933,10 +2089,12 @@ def _nothing_compared():
         if not f["files.all"]:
             return ("Nothing matched.  Name the files or directories to "
                     "check: `%s /usr/bin /etc`." % PROG)
-        return ("Every file was skipped -- the NOT CHECKED reasons above "
-                "say why.  %s" % (
-                    "Run it with sudo." if f.get("sys.euid") else
-                    "Point it at files on a local disk."))
+        # The NOT CHECKED list is printed only under --all, so pointing
+        # "above" at it sent the reader to a section that was not there.
+        return ("Every file was skipped.  %s  %s" % (
+            _reasons_hint(),
+            "Run it with sudo." if f.get("sys.euid") else
+            "Point it at files on a local disk."))
     return level, say, fix
 
 
@@ -2083,7 +2241,7 @@ def _not_checked():
 
     def fix(f):
         codes = set(x.get("skip") for x in skipped(f))
-        s = "`%s --all` lists each one with its reason." % PROG
+        s = _reasons_hint()
         if "perm" in codes and f.get("sys.euid"):
             s = ("Rerun with sudo to check the ones that need root -- "
                  "/etc/shadow and the boot images usually do.  " + s)
@@ -2328,6 +2486,17 @@ def _detail_lines(x, j, f):
     return out
 
 
+def _shown_fix(f, args):
+    """A finding's fix as this report prints it.  The fix is written once,
+    for every output; under --all the reasons are already on the screen,
+    so "run --all to see them" becomes a pointer to them."""
+    if args.all and not args.quiet:
+        return f.fix.replace(_reasons_hint(),
+                             "The NOT CHECKED list above gives each "
+                             "one's reason.")
+    return f.fix
+
+
 def render_human(facts, findings, skipped, passed, args, C):
     out = []
     compared = _compared(facts)
@@ -2398,16 +2567,17 @@ def render_human(facts, findings, skipped, passed, args, C):
                 "into a kernel just installed, the same check across the "
                 "fleet:", 4))
             out.append("")
-            out.append("    %s" % _wrap(
-                "agree script ./plumb.py --servers prod.txt --fleet-csv "
-                "-- --csv", 4))
+            # Named as this run was called: agree finds an installed
+            # tool by its bare name and a copy by its path.
+            out.append("    agree script %s --servers prod.txt --fleet-csv "
+                       "-- --csv" % PROG)
         for f in shown:
             if f.severity == INFO:
                 out.append("")
-                out.append("    * %s" % _wrap(f.fix, 6))
+                out.append("    * %s" % _wrap(_shown_fix(f, args), 6))
     else:
         for f in shown[:4]:
-            out.append("    * %s" % _wrap(f.fix, 6))
+            out.append("    * %s" % _wrap(_shown_fix(f, args), 6))
     out.append("")
     return "\n".join(out)
 
@@ -2472,10 +2642,11 @@ def build_parser():
                    ) % (PROG, VERSION))
     p.add_argument("paths", nargs="*", metavar="PATH")
     p.add_argument("--max-mb", type=int,
-                   default=int(_env("MAX_MB", DEFAULT_MAX_MB)))
+                   default=_env_num("MAX_MB", DEFAULT_MAX_MB, int))
     p.add_argument("--one-fs", action="store_true")
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
-                   choices=["info", "warn", "critical"])
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY", "info", SEVERITIES),
+                   choices=SEVERITIES)
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--exit-code", action="store_true")
@@ -2515,7 +2686,7 @@ def cmd_explain(rid):
     die("no such rule: %s  (try --rules)" % rid)
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     global NO_EXEC
     args = build_parser().parse_args(argv)
@@ -2574,12 +2745,16 @@ def main(argv=None):
                             "--facts." % PROG)]
 
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(facts, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(facts, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_json(facts, findings, skipped, args.json or None)
-    if args.csv is None and args.json is None:
+        with _WriteGuard(args.json or None) as wg:
+            render_json(facts, findings, skipped, wg.target)
+    # A document on stdout has stdout to itself, so it can be piped; one
+    # written to a file leaves stdout free, and the report goes there as
+    # it would without the flag.  Writing a file used to silence the
+    # report entirely, which the help never said.
+    if args.csv != "" and args.json != "":
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())
         sys.stdout.write(render_human(facts, findings, skipped, passed, args,
@@ -2593,12 +2768,19 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

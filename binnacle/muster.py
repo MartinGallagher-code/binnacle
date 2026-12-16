@@ -19,20 +19,24 @@ Options:
                       default muster.csv here)
       --lease DUR     how long a take holds for    (MUSTER_LEASE, default 1h)
       --as WHO        holder name to record        (MUSTER_AS,
-                      default user@host:pid)
+                      default user@host:pid; without it, release --item
+                      takes any of this user@host's holds as yours)
   -o, --output FILE   write the ticket here        (default stdout)
       --item NAME     name items; repeatable, and
                       itself a delimited list       (take/done/release/reset)
       --state STATE   filter: available, held, done, any     (list)
       --csv           one summary row instead of the page:      (status)
                       pool,total,done,held,available,done_pct,stuck
-      --lock-timeout S  how long to wait for the pool lock   (default 30)
-      --stale-lock S  break a lock older than this           (default 120)
-      --quiet         no summary, just the data
+      --lock-timeout S  how long to wait for the pool lock
+                      (MUSTER_LOCK_TIMEOUT, default 30)
+      --stale-lock S  break a lock older than this
+                      (MUSTER_STALE_LOCK, default 120)
+      --quiet         no summary, just the data; the exit status is the same
 
 Exit status
   0   nothing wrong
-  1   something worth seeing: a conflict, an unknown item, a stuck item
+  1   something worth seeing: a conflict, an unknown item, a stuck item,
+      a take that took nothing
   2   usage error, or the pool could not be locked
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/muster.html
@@ -51,7 +55,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"
@@ -108,21 +112,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -134,6 +174,21 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("MUSTER_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default):
+    """MUSTER_<NAME> as a number of seconds, or DEFAULT when it is unset.
+
+    Read while the parser is built, so a value that is not a number used
+    to be a traceback before anything else -- --help included.  It is
+    refused by name instead, as netmesh refuses its own."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return float(v)
+    except ValueError:
+        die("MUSTER_%s is not a number: %r" % (name, v))
 
 
 def note(msg, quiet=False):
@@ -195,6 +250,18 @@ def expand_range(spec):
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
                 continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
+                continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
             items.append(part)
@@ -208,21 +275,35 @@ def expand_range(spec):
 # Time
 # ---------------------------------------------------------------------------
 
-def _float_or_die(num, text):
+def _float_of(num, text):
     """A run of digits and dots is not always a number: "." and "1.2.3"
     both get this far and both used to raise a bare ValueError, which is
     a traceback where a one-line refusal belongs."""
     try:
         return float(num)
     except ValueError:
-        die("bad duration: %s" % text)
+        raise ValueError("bad duration: %s" % text)
 
 
-def parse_duration(text):
-    """'45m', '2h', '90', '1h30m' -> seconds.  A bare number is seconds."""
+def parse_duration(text, name=None):
+    """'45m', '2h', '90', '1h30m' -> seconds.  A bare number is seconds.
+    NAME is the variable TEXT came from, when it did not come from
+    --lease, so the refusal says where to look."""
+    try:
+        return _duration(text)
+    except ValueError as exc:
+        if name is None:
+            die(str(exc))
+        die("%s is not a duration: %r (want 45m, 2h, 1h30m or seconds)"
+            % (name, text))
+
+
+def _duration(text):
+    """parse_duration's arithmetic; ValueError, with the refusal, when
+    TEXT is not a duration."""
     s = str(text).strip().lower()
     if not s:
-        die("empty duration")
+        raise ValueError("empty duration")
     total, num, seen = 0.0, "", False
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
     for ch in s:
@@ -230,18 +311,18 @@ def parse_duration(text):
             num += ch
         elif ch in units:
             if not num:
-                die("bad duration: %s" % text)
-            total += _float_or_die(num, text) * units[ch]
+                raise ValueError("bad duration: %s" % text)
+            total += _float_of(num, text) * units[ch]
             num, seen = "", True
         else:
-            die("bad duration: %s" % text)
+            raise ValueError("bad duration: %s" % text)
     if num:
-        total += _float_or_die(num, text)
+        total += _float_of(num, text)
         seen = True
     if not seen:
-        die("bad duration: %s" % text)
+        raise ValueError("bad duration: %s" % text)
     if total <= 0:
-        die("duration must be more than zero: %s" % text)
+        raise ValueError("duration must be more than zero: %s" % text)
     return total
 
 
@@ -274,6 +355,24 @@ def whoami():
     except OSError:
         host = "?"
     return "%s@%s:%d" % (user, host, os.getpid())
+
+
+def same_holder(recorded, given):
+    """Is RECORDED, the holder on a row, the worker asking?
+
+    GIVEN is --as.  With it, the names must match exactly.  Without it,
+    the default holder is user@host:pid, and the pid is this process's:
+    no take ever recorded it, since every take is a process of its own,
+    so the comparison refused every item, every time.  What a person
+    running `release --item` by hand means by "mine" is this user on this
+    host, so that is what is compared, and a holder named some other way
+    still needs --as.
+    """
+    if given:
+        return recorded == given
+    me = whoami().rsplit(":", 1)[0]
+    head, _, pid = recorded.rpartition(":")
+    return recorded == me or (head == me and pid.isdigit())
 
 
 def new_lease_id():
@@ -466,9 +565,10 @@ def read_pool(path):
 
 def write_pool(path, items):
     """Replace the pool atomically, so a reader never sees half of it."""
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    with _WriteGuard(tmp):
-        with io.open(tmp, "w", encoding="utf-8", newline="") as fh:
+    # The guard writes beside the pool and renames over it, mode and owner
+    # carried across; fsync first, so the rename never lands an empty file.
+    with _WriteGuard(path) as wg:
+        with io.open(wg.target, "w", encoding="utf-8", newline="") as fh:
             # lineterminator is explicit: csv defaults to CRLF, and this
             # file is meant to be read, diffed and committed.
             writer = csv.DictWriter(fh, fieldnames=FIELDS,
@@ -478,14 +578,6 @@ def write_pool(path, items):
                 writer.writerow(it.row())
             fh.flush()
             os.fsync(fh.fileno())
-    try:
-        os.replace(tmp, path)
-    except OSError as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        die("cannot replace %s: %s" % (path, exc))
 
 
 def reclaim(items, now):
@@ -712,7 +804,12 @@ def cmd_take(args):
     # before anything is leased, so a refusal costs nothing.
     not_the_pool(args.output, args, "the ticket to write")
 
-    lease_secs = parse_duration(args.lease)
+    if args.lease is not None:
+        lease_secs = parse_duration(args.lease)
+    elif _env("LEASE") is not None:
+        lease_secs = parse_duration(_env("LEASE"), "MUSTER_LEASE")
+    else:
+        lease_secs = parse_duration(DEFAULT_LEASE)
     holder = args.holder or whoami()
     now = time.time()
     lease_id = new_lease_id()
@@ -740,6 +837,13 @@ def cmd_take(args):
                                     % (it.holder, fmt_ts(it.expires_ts))))
                 else:
                     taken.append(it)
+            # All of the named items or none of them.  Naming items is
+            # asking for that set -- often the hosts that go together --
+            # and a take that quietly kept the rest left the worker
+            # holding part of a set it could not act on, and the others
+            # waiting on it until the lease ran out.
+            if refused:
+                taken = []
         else:
             want = args.count if args.count is not None else 1
             for it in items:
@@ -791,9 +895,17 @@ def cmd_take(args):
         note("took %d item(s), lease %s for %s, %d still available"
              % (len(taken), lease_id, fmt_secs(lease_secs), available_left),
              args.quiet)
+    elif refused:
+        note("took nothing: --item takes every item named or none of them",
+             args.quiet)
     else:
         note("took nothing: the pool has no available items", args.quiet)
-    return 1 if refused else 0
+    # The empty ticket above is still written, so a ticket left from an
+    # earlier take cannot be mistaken for this one; but a take that took
+    # nothing is not a success.  It exited 0, so `while muster take -o t;
+    # do ...; done` never stopped, and a script could not tell an empty
+    # pile from work to do without reading the ticket.
+    return 1 if refused or not taken else 0
 
 
 def give_back(args, lease_id):
@@ -852,7 +964,7 @@ def _close(args, verb):
                 # lease exists to prevent, and `--item` was doing it
                 # silently while the same release through a ticket refused.
                 # `reset` is the verb for putting an item back regardless.
-                mine = it.holder == (args.holder or whoami())
+                mine = same_holder(it.holder, args.holder)
             if verb == "done":
                 if not mine and it.state == HELD:
                     late = now - _num(it.taken_ts)
@@ -1140,10 +1252,9 @@ def _common(p, defaults=False):
         return value if defaults else argparse.SUPPRESS
     p.add_argument("--pool", default=d(_env("POOL", DEFAULT_POOL)))
     p.add_argument("--lock-timeout", type=float,
-                   default=d(float(_env("LOCK_TIMEOUT",
-                                        DEFAULT_LOCK_TIMEOUT))))
+                   default=d(_env_num("LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT)))
     p.add_argument("--stale-lock", type=float,
-                   default=d(float(_env("STALE_LOCK", DEFAULT_STALE_LOCK))))
+                   default=d(_env_num("STALE_LOCK", DEFAULT_STALE_LOCK)))
     p.add_argument("--as", dest="holder", default=d(_env("AS")))
     p.add_argument("--quiet", action="store_true", default=d(False))
     return p
@@ -1172,7 +1283,9 @@ def build_parser():
     t.add_argument("count", nargs="?", type=int, metavar="N")
     t.add_argument("--item", action="append", default=[], metavar="NAME")
     t.add_argument("-o", "--output", metavar="FILE")
-    t.add_argument("--lease", default=_env("LEASE", DEFAULT_LEASE))
+    # None, not MUSTER_LEASE: a bad value there is refused by its name,
+    # and only by a take, the one verb that reads it (cmd_take).
+    t.add_argument("--lease", default=None)
 
     d = _common(sub.add_parser("done", help="the work on these is finished"))
     d.add_argument("ticket", nargs="?", metavar="TICKET")
@@ -1215,7 +1328,7 @@ VERBS = {"add": cmd_add, "take": cmd_take, "done": cmd_done,
          "list": cmd_list}
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     argv = list(sys.argv[1:] if argv is None else argv)
     parser, sub = build_parser()
@@ -1244,19 +1357,28 @@ def main(argv=None):
     return VERBS[args.cmd](args)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
     except BrokenPipeError:
-        # `muster list | head` is a normal way to use this.
+        # Nothing more can reach the reader.  stdout goes to /dev/null so
+        # the interpreter's own flush at exit does not complain as well.
         try:
-            sys.stdout.close()
-        except Exception:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
             pass
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

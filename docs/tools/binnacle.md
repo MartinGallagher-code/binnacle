@@ -22,21 +22,24 @@ the arguments are handed straight to the agree beside it.
 ## What you get
 
 ```text
-binnacle 0.6.0 -- the housing, and what is in it
+binnacle 0.14.0 -- the housing, and what is in it
 
-  why-slow   0.6.0  why is this box slow?
-  agree      0.6.0  which hosts in this fleet disagree with the rest?
-  logtriage  0.6.0  which ten lines of this log matter?
-  netmesh    0.6.0  is it the network, and which link is sick?
-  reachable  0.6.0  which entries in this server list are still real?
-  resolve    0.6.0  is it DNS, and which resolver is wrong?
-  during     0.6.0  what limited this run, and can you trust the number?
-  skew       0.6.0  does this box know what time it is?
-  muster     0.6.0  who has which of these, and what is still outstanding?
-  manifest   0.6.0  which servers are those, in the layout?
-  dredge     0.6.0  bring that file back from every host, kept apart
+  why-slow   0.14.0  why is this box slow?
+  agree      0.14.0  which hosts in this fleet disagree with the rest?
+  logtriage  0.14.0  which ten lines of this log matter?
+  netmesh    0.14.0  is it the network, and which link is sick?
+  reachable  0.14.0  which entries in this server list are still real?
+  resolve    0.14.0  is it DNS, and which resolver is wrong?
+  during     0.14.0  what limited this run, and can you trust the number?
+  skew       0.14.0  does this box know what time it is?
+  muster     0.14.0  who has which of these, and what is still outstanding?
+  manifest   0.14.0  which servers are those, in the layout?
+  dredge     0.14.0  bring that file back from every host, kept apart
+  rig        0.14.0  run that command with the settings in this file
+  reckon     0.14.0  what should this run have reached, and where did it fall short?
+  plumb      0.14.0  does what this box reads match what is on its disk?
 
-  11 instruments, all at 0.6.0.
+  14 instruments, all at 0.14.0.
 
   binnacle help        every instrument's --help, in one page
   binnacle help TOOL   just that one
@@ -128,7 +131,8 @@ know nothing about.
 ```text
 --paths      name the file each instrument was loaded from, in place of the
              question it answers -- which install am I actually running?
---quiet      the table alone: no heading, no verdict, no hints
+--quiet      the table alone: no heading, no verdict, no hints; the exit
+             status still says what the verdict would have
 -d, --dir    with copy, where the files land (default: here)
 --all        with copy, every installed instrument
 --force      with copy, overwrite a file already there
@@ -142,12 +146,14 @@ know nothing about.
 | Code | Meaning |
 |---|---|
 | `0` | every instrument loaded and agreed on a version; or, for `copy`, every named file is now here |
-| `1` | an instrument could not be loaded, or a version disagrees; or, for `copy`, a file could not be written or would have overwritten one |
+| `1` | an instrument could not be loaded, a version disagrees, or no instruments were found beside `binnacle` at all; or, for `copy`, a file could not be written or would have overwritten one |
 | `2` | usage error — an unknown verb, or a tool that is not installed |
 
 The non-zero cases are both *"this install is not self-consistent"*, which
 makes `binnacle >/dev/null` a usable post-install check in a Dockerfile or a
-configuration-management run.
+configuration-management run. `--quiet` changes only what is printed, so
+`binnacle --quiet` is the same check with the table to look at.
+`binnacle watch` exits as `agree watch` does.
 
 ## Why this one file may read its siblings
 

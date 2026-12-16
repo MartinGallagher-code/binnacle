@@ -61,6 +61,12 @@ row is every server in it, and `uplinks=8 uplink_gbps=100` on a row means
 off the rack itself; `--group-kind pod` reads it off another container kind
 instead, for a layout that groups servers some other way.
 
+A rack's uplinks are modelled as **one pool**, `uplinks` × `uplink_gbps`,
+that every flow leaving or entering it shares; there is no attribute for
+uplinks of different speeds. Declare a mixed set by its total — two 100 G
+and two 40 G as `uplinks=1 uplink_gbps=280` — and the capacity is right,
+though the HARDWARE line then reads "1 x 280 Gb/s".
+
 **A value that is not a number is reported, never guessed at.** `nic_gbps=25g`,
 `uplinks=eight`, `nic_gbps=nan`, `nic_gbps=0` and `uplinks=2` with no
 `uplink_gbps=` each become a finding naming the element, and the value is
@@ -87,7 +93,9 @@ The negotiated speed is what the packets met, so it is the one the model
 uses; the disagreement is a finding, not a silent substitution. Lower than
 declared is **CRITICAL** — a link that came up at 10 G in a 25 G fabric caps
 everything through it — and higher is a **WARN** that the layout is stale. A
-host reporting `-1` is a link that is down, and is said to be.
+host reporting `-1` is a link that is down, and is said to be. When a WARN
+leads the verdict, it says the layout and the hosts disagree, not that a
+link came up slow.
 
 ## The runs it reads
 
@@ -239,7 +247,7 @@ the cause, and "short" is its symptom.
 | `GROUP_REGRESSED` | half a rack fell `--drop` points while the other racks held |
 | `FLEET_REGRESSED` | the median host fell `--drop` points, still above `--short` |
 | `FLOW_SHORT` | flows below `--short` between hosts that are otherwise fine |
-| `LOSS_BELOW_CAPACITY` | ≥1% loss on flows the hardware has room for |
+| `LOSS_BELOW_CAPACITY` | ≥1% loss on paced flows the hardware has room for |
 | `QUEUEING` | loaded RTT ≥ `--bloat` × idle, and 50 µs more |
 
 `reckon --rules` prints each with its reasoning, and `--explain RULE` one.
@@ -263,6 +271,11 @@ rack's hosts share.
 worker 75% of a core — and for iperf, the overlay's peak CPU and `during`'s
 90% softirq line, so this never calls a host CPU-bound that the tool which
 measured it called fine.
+
+`LOSS_BELOW_CAPACITY` reads **paced** flows only. An unpaced flow asks for
+more than any link has, so it always meets a full one and some loss there
+is that link filling; whether it got its share is what the shortfall rules
+judge.
 
 `QUEUEING` splits too. A queue where the model says a link is full is
 expected, and reported as INFO. A queue on a path the declared hardware has
@@ -312,6 +325,12 @@ host:
 - **`FLEET_REGRESSED`** — the median host fell. Every host at once is the
   test's settings, a roll-out, or the switches; when the two runs were
   described differently (another packet size, another window) it says so.
+
+`--baseline` compares **efficiency**, nothing else. Loss and queueing are
+judged in each run on its own — `LOSS_BELOW_CAPACITY` and `QUEUEING` fire
+in the run that has them — but not against the baseline, so a fault that
+shows only as new loss or a longer queue, with every flow still at its
+rate, is reported without a "since".
 
 A host already below `--short` is not reported a second time as fallen.
 Its shortfall finding carries its old figure instead — *"…; it was 98% in
@@ -527,7 +546,20 @@ one file.
   block with who fell, who rose, and what could not be compared.
 
 Each of these, and `--overlay`, writes to stdout when its path is left out
-or is `-`, and to the file named otherwise.
+or is `-`, and to the file named otherwise. The report prints when none of
+them is on stdout.
+
+The HOSTS and FLOWS tables are **worst first**: anything above
+`ABOVE_HARDWARE`'s 105% leads, highest first — it is what the verdict
+names — and then the rest from the lowest up.
+
+`--min-severity` and `--quiet` shape the **printout only**. The verdict,
+`--csv`, `--json` and `--exit-code` count every finding, so the verdict can
+lead with a WARN that `--min-severity critical` keeps out of the list, and
+the report then says how many it hid. `--quiet` keeps the verdict, the
+findings and what to do next. A setting from the environment (`RECKON_*`,
+each named in `--help`) is a default the flag replaces; one that is not a
+number, or not one of the values it can take, is refused by name.
 
 Blank means not measured in all of them. A flow with no expectation has an
 empty `expected`, not a zero, and its limit says `UNMODELLED`.
@@ -537,7 +569,7 @@ empty `expected`, not a zero, and its limit says `UNMODELLED`.
 | Code | Meaning |
 |---|---|
 | 0 | compared, whatever was found |
-| 1 | nothing to compare: no flow has both a measurement and an expectation |
+| 1 | nothing to compare: no flow has both a measurement and an expectation — the report still prints, because its findings say why |
 | 2 | usage error, or an input could not be read |
 
 `--exit-code` makes it 0 / 10 / 20 for the worst finding — ok, warn,

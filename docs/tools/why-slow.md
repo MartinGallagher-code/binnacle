@@ -4,9 +4,9 @@
 
 Samples `/proc` twice a couple of seconds apart, adds the things only
 visible once — the kernel log, cgroup limits, filesystem fullness, the
-kernel's own tables and their ceilings — runs thirty rules over the result,
-and prints the highest-severity finding as a verdict with the exact command
-to run next.
+kernel's own tables and their ceilings — runs thirty-one rules over the
+result, and prints the cause that explains the rest as a verdict with the
+exact command to run next.
 
 ```bash
 why-slow                      # diagnose this box (2s sample)
@@ -20,29 +20,44 @@ why-slow --explain SWAP_THRASH
 ## What it looks like
 
 ```text
-why-slow -- node07, 2.0s sample, Linux 6.1.0-18, 16 cores, container: no
+why-slow -- node07, 2.0s sample, Linux 6.1.0-18-amd64, 16 cores
 
-  VERDICT   This box is memory-starved and swapping. Everything else you
-            see is a consequence of that.
+  VERDICT   This box is memory-starved and swapping. Everything else you see
+            is a consequence of that.
 
-  CRITICAL  memory exhausted     MemAvailable 412 MB of 62.7 GB (0.6%)
-  CRITICAL  swap thrashing       14.2k pg/s in, 9.8k out (~55 MB/s)
-  WARN      cpu saturated        load 34.1 over 16 cores, 61% in system time
-  ok        no steal, no I/O errors, disks < 60% busy, no OOM kills this boot
-  skipped   per-process I/O (needs root)
+  CRITICAL  swap thrashing         24000 pages/s in+out (~94 MB/s), memory
+                                   pressure full 61%
+  CRITICAL  memory exhausted       MemAvailable 412M of 62.7G (0.6%)
+  WARN      cpu saturated          load 34.1 over 16 cores (2.1 per core),
+                                   92% busy, 61% of it system time
+  ok        a kernel limit was actually hit, accept queue overflowing,
+            connection tracking table filling, cpu clocked down, disk at its
+            limit, disk hardware errors (+18)
 
   EVIDENCE
-    top rss    java(1842) 48.1G   postgres(991) 6.2G   node(2210) 1.1G
-    pressure   cpu some 41%  io some 12%  mem some 88%  mem full 61%  (avg10)
-    disks      sda  22% busy  1.1k IOPS  await 3.1ms
+    top rss    java(1842) 48.1G  postgres(991) 6.2G  node(2210) 1.1G
+    top cpu    java(1842) 610%  kswapd0(88) 97%
+    pressure   cpu some 14%  io some 12%  io full 0%  mem full 61%  (avg10)
+    disks      sda  22% busy  1100 IOPS  await 3.1ms
+    memory     412M available of 62.7G (0.6%)
+    limits     fds 0%  tasks 0%  conntrack 0%  ports 0%  arp 1%  (of ceiling)
 
   WHAT TO DO NEXT
-    * java (pid 1842) holds 48.1 GB of 62.7 GB. Cap it and the rest of this
-      report goes away: `systemd-run --scope -p MemoryMax=32G ...` on the
-      next restart, or set -Xmx directly.
-    * While it swaps, nothing you tune elsewhere will help -- the CPU number
-      above is queueing on page faults, not on work.
-    * Confirm after: why-slow --interval 10
+    * This is why *everything* is slow, including processes that never
+      allocate. Cap the biggest consumer (java, 48.1G) or give the box more
+      RAM. While it swaps, any CPU number above is queueing on page faults
+      rather than doing work -- fix this first and re-measure. vm.swappiness
+      is a knob, not a cure.
+    * Ignore the 'free' column -- MemAvailable is the number. java (pid
+      1842) holds 48.1G. Cap it and most of this report goes away:
+      `systemd-run --scope -p MemoryMax=...` on the next restart, or the
+      application's own heap limit. If it is meant to hold that much, this
+      box needs RAM, not a knob.
+    * This is real CPU demand, not a queue behind something else. Busiest:
+      java(1842) 610% kswapd0(88) 97%. Renice it, move the work, or add
+      cores -- nothing else on this box will be fast until the run queue
+      drops.
+    * Confirm before acting: why-slow --interval 10
 ```
 
 ## Causes outrank symptoms
@@ -70,10 +85,18 @@ just does not get to be the headline while something upstream of it is
 burning. Failing disks and OOM kills outrank everything, because no amount
 of tuning fixes a dying drive.
 
+The table decides whatever the severities: a box swapping at `WARN` is
+CPU-saturated at `CRITICAL` *because* it swaps, so the swapping still leads
+the verdict, the findings list and the CSV. Only an `INFO` finding (today,
+`GOVERNOR`) always comes last, since an observation is never the reason a
+box is slow. `--exit-code` still answers for the worst severity found,
+wherever it sits in the list.
+
 ## The rules
 
-Thirty, each a pure function of a fact dictionary. `--rules` prints them all
-with their thresholds and the reasoning; `--explain ID` prints one.
+Thirty-one, each a pure function of a fact dictionary. `--rules` prints them
+all with their thresholds (the `fires:` line) and the reasoning; `--explain
+ID` prints one.
 
 | Rule | Fires when | Why it matters |
 |---|---|---|
@@ -93,6 +116,7 @@ with their thresholds and the reasoning; `--explain ID` prints one.
 | `IO_ERRORS` | in the kernel log | failing hardware; stop tuning |
 | `DSTATE_PROCS` | ≥ 3 in uninterruptible sleep | stuck on a device or mount, unkillable |
 | `THERMAL_THROTTLE` | clock < 70% of max while busy | paying for silicon you are not getting |
+| `THERMAL_EVENTS` | a thermal throttling line in the kernel log | the clock is back up by now; the log is the only witness |
 | `NET_DROPS` | ≥ 0.01% of rx dropped | ring buffer or softirq cannot keep up |
 | `LISTEN_OVERFLOW` | any overflow | connections dropped *silently* |
 | `TCP_RETRANS` | ≥ 2% retransmitted | loss on the path; throughput collapses |
@@ -123,6 +147,16 @@ drained since, so the ratios are all healthy and only the line the kernel
 wrote at the time survives — which is why it ranks with `OOM_KILLS` rather
 than with the ratios it explains.
 
+### How far back the kernel log counts
+
+`OOM_KILLS`, `IO_ERRORS`, `LIMIT_HITS` and `THERMAL_EVENTS` count a kernel
+line only if it was written within `--boot-window` seconds (default 3600,
+`WHY_SLOW_BOOT_WINDOW`), whichever source it came from: `dmesg` (its
+seconds-since-boot stamps or the `-T` clock times), `journalctl -k`, or
+`/var/log/kern.log` and `/var/log/messages` (syslog or ISO 8601 stamps). A
+line whose stamp cannot be read is counted rather than dropped, since the
+line dropped could be the OOM kill that explains the box.
+
 ## Containers
 
 Detected from `/proc/1/cgroup` and `/.dockerenv`. Inside one, your **own
@@ -142,9 +176,11 @@ Every fact is `None` when it could not be measured, never `0`, and any rule
 that needed it is reported as **skipped with the reason**:
 
 ```text
-  skipped   oom kills          kernel log unreadable -- rerun with sudo to
-                               check for OOM kills and I/O errors
-  skipped   tasks waiting      no /proc/pressure -- kernel < 4.20 or CONFIG_PSI=n
+  skipped   tasks waiting for cpu  no /proc/pressure -- kernel < 4.20 or
+                                   CONFIG_PSI=n
+  skipped   kernel killed something
+                                   kernel log unreadable -- rerun with sudo
+                                   to check for OOM kills and I/O errors
 ```
 
 A tool that quietly checks less when run without root is worse than one that
@@ -155,9 +191,25 @@ it, because it is the biggest thing you lose.
 ## What it needs
 
 Nothing beyond Python 3.6+ and the standard library — no packages, and no
-root. Without root you lose the kernel log (so OOM kills and I/O errors) and
-per-process I/O, and the report tells you exactly that rather than quietly
-checking less. `--no-exec` runs without spawning a single subprocess.
+root. Without root you may lose the kernel log (so OOM kills, I/O errors,
+table overflows and thermal events), and the report tells you exactly that
+rather than quietly checking less. `--no-exec` runs without spawning a
+single subprocess.
+
+## What the printing flags change
+
+`--min-severity` and `--quiet` shape only what is printed. `--min-severity
+L` leaves out the findings below `L`; `--quiet` prints the verdict, the
+findings and what to do next, and leaves out the evidence and the list of
+rules that passed. Neither changes the verdict, the CSV, the JSON or
+`--exit-code`, which count every finding: `--min-severity critical
+--exit-code` on a box with only warnings still exits `10`.
+
+Every default can come from the environment: `WHY_SLOW_INTERVAL`,
+`WHY_SLOW_TOP`, `WHY_SLOW_MIN_SEVERITY`, `WHY_SLOW_BOOT_WINDOW`,
+`WHY_SLOW_SSH`, `WHY_SLOW_PROC` and `WHY_SLOW_SYS`. A value that is not a
+number, or a severity that is not `info`, `warn` or `critical`, is refused
+by name with status `2`.
 
 ## One remote box
 
@@ -212,7 +264,9 @@ agree script why-slow --servers prod.txt --fleet-csv --merge-csv triage.csv -- -
 That reports *"44 hosts healthy, 4 agree they are swapping, 2 unreachable"*.
 
 `--csv` and `--json` each write to stdout when the path is left out or
-is `-`, and to the file named otherwise.
+is `-`, and then stdout carries that document alone, ready for a pipe.
+Given a file, they write it and the report still prints on stdout as it
+would without them.
 
 ## Exit codes
 
@@ -232,8 +286,8 @@ why-slow --facts > facts.json          # capture this box
 why-slow --from-facts facts.json       # re-run the rules anywhere
 ```
 
-That is also how the tool is tested: the suite drives all thirty rules from
-JSON fixtures, including boundary cases either side of every threshold.
+That is also how the tool is tested: the suite drives all thirty-one rules
+from JSON fixtures, including boundary cases either side of every threshold.
 `--proc-root` and `--sys-root` point the fact layer at a synthetic tree for
 testing the parsers, and `--no-exec` forbids subprocesses entirely.
 

@@ -12,21 +12,28 @@ Usage: during.py -- ./benchmark.sh          wrap a command, diagnose the window
 
 Options:
   --seconds S        how long to watch when not wrapping a command
-  --interval S       seconds between samples        (default 1.0)
-  --settle S         ignore the first S seconds outright (default 0)
+                                                    (DURING_SECONDS)
+  --interval S       seconds between samples (DURING_INTERVAL, default 1.0)
+  --settle S         ignore the first S seconds outright, live or with
+                     --from-samples          (DURING_SETTLE, default 0)
   --samples [PATH]   the raw time series as tidy CSV (stdout if PATH is -
                      or left out)
   --from-samples F   analyse a saved series, measuring nothing -- this is
                      how the analysis is tested
   --baseline FILE    compare against a previous run's samples
   --no-procs         do not scan /proc/<pid> (cheaper, loses the interloper)
-  --min-severity L   info | warn | critical -- hide findings below L
+  --min-severity L   info | warn | critical -- print no finding below L
+                                     (DURING_MIN_SEVERITY, default info)
   --all              also list the rules that were skipped, and why
-  --quiet            the verdict and the findings, nothing else
+  --quiet            the verdict, the findings and what to do next
+  (--min-severity and --quiet shape the printout only: the verdict,
+  --csv, --json and --exit-code count every finding)
   --no-timeline      omit the per-sample timeline block
   --csv [PATH]       findings as CSV, same shape as why-slow's (stdout
                      likewise)
   --json [PATH]      meta + summary + findings + skipped (stdout likewise)
+                     -- the report prints unless --samples, --csv or
+                     --json is on stdout
   --peer-samples F   the other end's series, so which machine was the
                      limit becomes a finding rather than something you
                      read off two reports side by side
@@ -59,7 +66,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "during.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -128,21 +135,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -154,6 +197,35 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("DURING_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default=None):
+    """A numeric environment default, refused by name when it is not one.
+
+    argparse checks what is typed on the command line; a value from the
+    environment arrives as the default and is never checked, so
+    DURING_INTERVAL=1s was a ValueError traceback -- even for --help.
+    """
+    raw = _env(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        die("DURING_%s is not a number: %r" % (name, raw))
+
+
+def _env_choice(name, choices, default):
+    """An enumerated environment default, refused by name, naming the
+    values it can take: argparse never checks a default against choices,
+    so DURING_MIN_SEVERITY=warning was a KeyError after the whole run."""
+    raw = _env(name)
+    if raw is None:
+        return default
+    if raw not in choices:
+        die("DURING_%s is not one of %s: %r"
+            % (name, ", ".join(choices), raw))
+    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -720,6 +792,11 @@ def derive(prev, cur, elapsed, host, exclude_tree=None):
                 best = (comm, pct)
         if best and best[1] > 0.5:
             s["top_comm"], s["top_cpu_pct"] = best[0], best[1]
+        else:
+            # Sampled, and nothing outside the benchmark was busy.  A zero,
+            # not a blank: blank is what --no-procs writes, and the
+            # analysis has to tell "nobody else ran" from "nobody looked".
+            s["top_cpu_pct"] = 0.0
     return s
 
 
@@ -958,18 +1035,35 @@ def find_steady(samples, field, tol=20.0):
     return None
 
 
+def _window(samples):
+    """How long the samples span: last minus first, and the one interval
+    the first sample covers.
+
+    Read off the last row's elapsed time alone, a series with its first
+    rows cut -- by --settle, or by hand -- still claimed the whole run: a
+    file trimmed to its last 30 of 60 samples said "60s window".  One
+    sample spans an interval nothing here records, so it has no window.
+    """
+    times = [_num(s, "elapsed_s") for s in samples]
+    times = [t for t in times if t is not None]
+    if len(times) < 2:
+        return None
+    steps = sorted(b - a for a, b in zip(times, times[1:]))
+    return times[-1] - times[0] + steps[len(steps) // 2]
+
+
 def analyse(samples, meta=None):
     """Sample series -> summary.  A pure function, which is what makes
     --from-samples a complete harness for everything below."""
     f = dict(meta or {})
     f["run.samples"] = len(samples)
     f["run.host"] = samples[0].get("host") if samples else None
-    f["run.seconds"] = (_num(samples[-1], "elapsed_s") if samples else None)
     f["run.interval_s"] = None
     if len(samples) >= 2:
         a, b = _num(samples[0], "elapsed_s"), _num(samples[1], "elapsed_s")
         if a is not None and b is not None:
             f["run.interval_s"] = round(b - a, 3)
+    f["run.seconds"] = _window(samples)
 
     states = [classify(s) for s in samples]
     f["bound.states"] = states
@@ -1031,8 +1125,12 @@ def analyse(samples, meta=None):
         f["drift.disk_util_tail"] = _mean([_num(s, "disk_util_pct")
                                            for s in tail])
 
-    # Somebody else's work, inside your window.
+    # Somebody else's work, inside your window.  A sample with a
+    # top_cpu_pct was taken with per-process sampling on, even where it
+    # names nobody; only a series with none was taken without it.
     f["intruders"] = None
+    if any(s.get("top_cpu_pct") not in (None, "") for s in samples):
+        f["intruders"] = []
     comms = [s.get("top_comm") for s in samples if s.get("top_comm")]
     if comms:
         counts = {}
@@ -1122,8 +1220,9 @@ MISSING_REASONS = {
     "steady.from_index": "no steady state could be identified: fewer than "
                          "six samples, or the run never settled",
     "key.metric": "no usable series -- every candidate metric was blank",
-    "intruders": "per-process sampling is off (--no-procs) or /proc/<pid> "
-                 "was unreadable",
+    "intruders": "no process was sampled: --no-procs, a series written "
+                 "before every sample said so, or /proc/<pid> was "
+                 "unreadable",
     "drift.freq_start_ghz": "no cpufreq information on this machine",
     "drift.throttle_late_pct": "not in a CPU-limited cgroup",
     "baseline.key_delta_pct": "no --baseline given",
@@ -1886,7 +1985,12 @@ def verdict_line(findings, summary):
                               # Two windows that did not overlap are two
                               # experiments; every two-ended conclusion
                               # below is derived from comparing them.
-                              "PEER_NOT_CONCURRENT")]
+                              "PEER_NOT_CONCURRENT")
+             # A third or more of the run spent warming up makes its
+             # average a number the system never held -- the same
+             # can-you-trust-it question.  Under that it is INFO, and
+             # stays a footnote.
+             or (f.rule.id == "WARMUP" and f.severity == WARN)]
     bound_by = summary.get("bound.by")
     share = summary.get("bound.share")
     if trust:
@@ -1904,6 +2008,8 @@ def verdict_line(findings, summary):
             "UNSTABLE": "This run never settled, so its number cannot be "
                         "compared with any other -- including the same "
                         "benchmark an hour from now.",
+            "WARMUP": "Much of this run was warmup, so an average over it "
+                      "is a number the system never sustained.",
             "WINDOW_LIMITED": "This run could not have filled the link on a "
                               "single flow: the receive window is smaller "
                               "than the bandwidth-delay product, so the "
@@ -2092,7 +2198,8 @@ def render_human(samples, summary, findings, skipped, passed, args, C):
     bits = []
     if summary.get("run.seconds") is not None:
         bits.append("%.0fs window" % summary["run.seconds"])
-    bits.append("%d samples" % summary.get("run.samples", 0))
+    n = summary.get("run.samples", 0)
+    bits.append("%d sample%s" % (n, "" if n == 1 else "s"))
     if summary.get("run.wrapped"):
         bits.append("wrapping %s" % summary["run.wrapped"])
     if summary.get("run.interrupted"):
@@ -2114,6 +2221,14 @@ def render_human(samples, summary, findings, skipped, passed, args, C):
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
         out.append("  %s  %-22s %s" % (tag, f.rule.title, f.say))
+    # --min-severity shapes the printout only -- the verdict above, --csv,
+    # --json and --exit-code count every finding -- so say what it hid.
+    hidden = len(findings) - len(shown)
+    if hidden:
+        out.append("  %s" % C.dim("%d finding%s below %s not shown "
+                                  "(--min-severity)"
+                                  % (hidden, "" if hidden == 1 else "s",
+                                     args.min_severity)))
     if passed and not args.quiet:
         titles = sorted(set(r.title for r in passed))
         names = ", ".join(titles[:4])
@@ -2141,7 +2256,13 @@ def render_human(samples, summary, findings, skipped, passed, args, C):
         out.append("")
 
     out.append("  %s" % C.bold("WHAT TO DO NEXT"))
-    if not shown:
+    if not shown and findings:
+        out.append("    %s" % _wrap(
+            "Nothing at %s or above, but --min-severity hid %d finding%s "
+            "below it that the verdict counts -- run without it to see %s."
+            % (args.min_severity, hidden, "" if hidden == 1 else "s",
+               "it" if hidden == 1 else "them"), 4))
+    elif not shown:
         out.append("    %s" % _wrap(
             "Nothing about this run looks untrustworthy: it settled, nothing "
             "else competed for the machine, the clock held, and the limit "
@@ -2199,6 +2320,26 @@ def write_samples(samples, path):
     finally:
         if path:
             fh.close()
+
+
+def settle(samples, seconds, path):
+    """--settle on a saved series: the rows from `seconds` on, as a live
+    run would have kept them.
+
+    It was ignored with --from-samples, so re-analysing yesterday's run
+    with the warmup cut off -- what WARMUP tells you to do -- analysed it
+    with the warmup in, and said so again.
+    """
+    if not seconds:
+        return samples
+    kept = [s for s in samples
+            if (_num(s, "elapsed_s") or 0.0) >= seconds]
+    if not kept:
+        last = _num(samples[-1], "elapsed_s")
+        die("--settle %g leaves nothing of %s: its last sample is at %s"
+            % (seconds, path, "%gs" % last if last is not None else
+               "an unknown time"))
+    return kept
 
 
 def read_samples(path):
@@ -2259,22 +2400,21 @@ def build_parser():
                        "There is no warranty, to the extent permitted by law."
                    ) % (PROG, VERSION))
     p.add_argument("--seconds", type=float,
-                   default=float(_env("SECONDS", 0)) or None)
+                   default=_env_num("SECONDS", 0) or None)
     p.add_argument("--interval", type=float,
-                   default=float(_env("INTERVAL", 1.0)))
-    p.add_argument("--settle", type=float, default=float(_env("SETTLE", 0)))
+                   default=_env_num("INTERVAL", 1.0))
+    p.add_argument("--settle", type=float, default=_env_num("SETTLE", 0))
     p.add_argument("--samples", nargs="?", const="", metavar="PATH")
     p.add_argument("--from-samples", metavar="FILE")
     p.add_argument("--baseline", metavar="FILE")
     p.add_argument("--peer-samples", metavar="FILE")
     p.add_argument("--expect-mbps", type=float, metavar="MBPS",
-                   default=(float(_env("EXPECT_MBPS"))
-                            if _env("EXPECT_MBPS") else None))
-    p.add_argument("--rtt-ms", type=float,
-                   default=(float(_env("RTT_MS")) if _env("RTT_MS")
-                            else None))
+                   default=_env_num("EXPECT_MBPS"))
+    p.add_argument("--rtt-ms", type=float, default=_env_num("RTT_MS"))
     p.add_argument("--no-procs", action="store_true")
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY",
+                                       ["info", "warn", "critical"], "info"),
                    choices=["info", "warn", "critical"])
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
@@ -2372,7 +2512,7 @@ def add_peer(summary, samples, path):
     return summary
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     global PROC, SYS
     args = build_parser().parse_args(argv)
@@ -2402,7 +2542,8 @@ def main(argv=None):
     meta = {}
 
     if args.from_samples:
-        samples = read_samples(args.from_samples)
+        samples = settle(read_samples(args.from_samples), args.settle,
+                         args.from_samples)
         meta["run.wrapped"] = None
         interrupted = False
     else:
@@ -2474,15 +2615,18 @@ def main(argv=None):
     findings, skipped, passed = evaluate(summary)
 
     if args.samples is not None:
-        with _WriteGuard(args.samples or None):
-            write_samples(samples, args.samples or None)
+        with _WriteGuard(args.samples or None) as wg:
+            write_samples(samples, wg.target)
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(summary, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(summary, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_json(summary, findings, skipped, args.json or None)
-    if args.csv is None and args.json is None and args.samples != "":
+        with _WriteGuard(args.json or None) as wg:
+            render_json(summary, findings, skipped, wg.target)
+    # The report prints unless stdout is carrying a document: with --csv
+    # FILE or --json FILE it is the only thing on the terminal, and with
+    # either on stdout it would make that document unreadable.
+    if "" not in (args.samples, args.csv, args.json):
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())
         sys.stdout.write(render_human(samples, summary, findings, skipped,
@@ -2504,12 +2648,19 @@ def main(argv=None):
     return child_status
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

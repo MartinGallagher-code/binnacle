@@ -6,19 +6,23 @@
 Usage: manifest dc.dc 'rack[1-3]'          every server in racks 1 to 3
        manifest dc.dc 'row[A,C]' +gpu      gpu servers in rows A and C
        manifest dc.dc r1u1,r1u7,r5u27      those three by name
+       manifest dc.dc 'web[05-08]'         by name too, where web is no kind
        manifest dc.dc 'room[1]' --csv      the same, with where each one is
        manifest --sample > floor.dc        a layout to start from
 
 Options:
-      --layout FILE   the layout, if not the first argument   (MANIFEST_LAYOUT)
+      --layout FILE   the layout, if not the first argument   (MANIFEST_LAYOUT;
+                      a .dc file given first is the layout even so)
       --role ROLE     what counts as a server                 (MANIFEST_ROLE,
-                      default server; --role any for everything)
+                      default server; --role any for everything; a
+                      role=ROLE selector says it too)
       --path          print the full path instead of the name
       --csv           name,path,kind,role,room,row,rack,slot
       --count         print how many matched, and nothing else
       --explain       say what each selector named, on stderr
       --sort          sort the output (default: layout order)
-      --quiet         no summary on stderr
+      --quiet         no notes or summary on stderr; the answer and the
+                      exit status are the same
       --sample        print a layout to start from, and nothing else
 
 Exit status
@@ -37,7 +41,7 @@ import os
 import re
 import sys
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "manifest.py"
 
 DEFAULT_ROLE = "server"
@@ -87,6 +91,10 @@ def die(msg, code=2):
 def note(msg, quiet=False):
     if not quiet:
         sys.stderr.write("[%s] %s\n" % (PROG, msg))
+
+
+def _n(count, word):
+    return "%d %s%s" % (count, word, "" if count == 1 else "s")
 
 
 def _env(name, default=None):
@@ -147,6 +155,18 @@ def expand_range(spec):
             if len(a) == 1 and len(b) == 1 and a.isalpha() and b.isalpha():
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
+                continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
                 continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
@@ -423,12 +443,40 @@ MAX_RANGE = 2000000
 
 
 def _range_size(body):
-    """Roughly what `body` will expand to, worked out before expanding it."""
+    """Roughly what `body` will expand to, worked out before expanding it.
+
+    `r01-r40` counts the same as `01-40`: letters in front of the number
+    are no reason to let a typed zero too many past.
+    """
     total = 0
     for part in body.split(","):
-        m = re.match(r"^(\d+)-(\d+)$", part.strip())
-        total += max(1, int(m.group(2)) - int(m.group(1)) + 1) if m else 1
+        m = re.match(r"^(.*?)(\d+)-(.*?)(\d+)$", part.strip())
+        total += max(1, int(m.group(4)) - int(m.group(2)) + 1) if m else 1
     return total
+
+
+def name_index(names):
+    """Names, matched the way a bare selector matches one: the element's
+    name or id, ignoring case, or a glob of either.  No forgiveness for
+    padding here -- a host name is spelled the one way."""
+    exact, globs = set(), []
+    for name in names:
+        low = name.lower()
+        if GLOB_CHARS_RE.search(low):
+            globs.append(low)
+        else:
+            exact.add(low)
+
+    def hit(el):
+        for field in (el.name, el.id):
+            f = (field or "").lower()
+            if f in exact:
+                return True
+            for pattern in globs:
+                if fnmatch.fnmatch(f, pattern):
+                    return True
+        return False
+    return hit
 
 
 class LooseIds(object):
@@ -532,10 +580,13 @@ def _plural_kinds(kind, kinds):
 def compile_term(term, kinds, unknown, loose=None):
     """One OR-branch of a selector, as a predicate over elements.
 
-    A kind this layout has never heard of is recorded in `unknown` rather
-    than refused: `rack[1],cage[2]` is a reasonable thing to type against
-    a floor plan that might have either, and the caller says so only if
-    the whole question came back empty.
+    `word[...]` is kind[ids] when the word is a kind this layout has, and
+    a range of names when it is not: `web[05-08]` against a floor with no
+    kind called web is web05 to web08, the way every other tool here
+    reads that bracket.  The word is still recorded in `unknown`, so if
+    the whole question comes back empty the caller can say the layout
+    has no such kind -- `rack[1],cage[2]` is a reasonable thing to type
+    against a floor plan that might have either, so it is not refused.
 
     `loose`, where given, collects the bare-number matches this term made,
     so an answer that reached further than it looked can say which ids
@@ -548,14 +599,15 @@ def compile_term(term, kinds, unknown, loose=None):
     m = re.match(r"^([A-Za-z_][\w-]*)\[(.+)\]$", term)
     if m:
         kind = _plural_kinds(m.group(1).lower(), kinds)
-        if kind not in kinds:
-            unknown.add(m.group(1))
         # Both spellings: rack[1-3] as this package writes ranges, and
         # rack[1..3] as the layout file does.
         body = m.group(2).replace("..", "-")
         if _range_size(body) > MAX_RANGE:
             die("%s expands to more ids than any building holds -- a zero "
                 "too many?" % term)
+        if kind not in kinds:
+            unknown.setdefault(m.group(1), term)
+            return name_index(expand_range(m.group(1) + "[" + body + "]"))
         seen = LooseIds(term, m.group(1))
         if loose is not None:
             loose.append(seen)
@@ -594,7 +646,7 @@ class Selector(object):
     out rather than only how many machines came back.
     """
 
-    __slots__ = ("text", "negate", "preds", "loose", "cache")
+    __slots__ = ("text", "negate", "preds", "loose", "cache", "roles")
 
     def __init__(self, text, kinds, unknown):
         self.text = text
@@ -606,6 +658,14 @@ class Selector(object):
         self.loose = []
         self.preds = [compile_term(t, kinds, unknown, self.loose)
                       for t in terms]
+        # `role=tor` and nothing else is --role's question asked as a
+        # selector, so the patterns are kept for the caller to answer it
+        # with.  A negated one only excludes, and says nothing about what
+        # should count.
+        roles = [t.split("=", 1)[1].lower() for t in terms
+                 if t.lower().startswith("role=")]
+        self.roles = roles if roles and len(roles) == len(terms) \
+            and not self.negate else None
         # One answer per element, kept because the walk below asks the
         # same question of the same rack once for every machine in it.
         self.cache = {}
@@ -654,6 +714,39 @@ def compile_selector(text, kinds, unknown):
 CSV_FIELDS = ["name", "path", "kind", "role", "room", "row", "rack", "slot"]
 
 
+def _is_layout(arg):
+    """A .dc file that is there: the one argument that cannot be a
+    selector, whatever MANIFEST_LAYOUT says."""
+    return arg.lower().endswith(".dc") and os.path.isfile(arg)
+
+
+def why_empty(layout, picked, unknown, kinds, want):
+    """The one line that says why the answer is empty."""
+    if picked:
+        # Say what they are, so the way out is a role that exists rather
+        # than --role any and a second look.
+        roles = sorted(set(el.role().lower() for el in picked if el.role()))
+        if len(roles) == 1:
+            what = " (they are role=%s) -- --role %s prints those," % (
+                roles[0], roles[0])
+        elif roles:
+            what = " (their roles: %s) --" % ", ".join(roles)
+        else:
+            what = " --"
+        return ("%s matched, none of them role=%s%s --role any prints them "
+                "all" % (_n(len(picked), "element"), want, what))
+    if unknown:
+        # The layout is the authority on what kinds exist, so say which
+        # ones rather than leaving someone to guess at the spelling of a
+        # word this file has never contained -- and that, read as names
+        # instead, the same words found nothing either.
+        return ("no %s in %s -- it has %s -- and nothing in it is named %s"
+                % (", ".join(sorted(unknown)), layout,
+                   ", ".join(sorted(kinds)),
+                   " or ".join(unknown[k] for k in sorted(unknown))))
+    return "nothing matched in %s" % layout
+
+
 def _has_children(el, elements):
     # Cheap enough: only reached for layouts with no roles at all, which
     # are the small hand-written ones.
@@ -695,15 +788,15 @@ def explain_steps(layout, elements, steps, servers, want):
     selector actually named, and how many were still standing after it.
     """
     w = sys.stderr.write
-    w("[%s] explain: %s, %d element(s), role=%s\n"
-      % (PROG, layout, len(elements), want or "any"))
+    w("[%s] explain: %s, %s, role=%s\n"
+      % (PROG, layout, _n(len(elements), "element"), want or "any"))
     if not steps:
         w("  no selectors -- every machine in the layout\n")
     for i, (sel, before, named, after) in enumerate(steps, 1):
         w("  %d. %s\n" % (i, sel.text))
-        w("       %s %d element(s); %d -> %d element(s)\n"
+        w("       %s %s; %d -> %s\n"
           % ("excludes" if sel.negate else "names",
-             len(named), before, after))
+             _n(len(named), "element"), before, _n(after, "element")))
         if not named:
             w("       nothing carries that -- the answer is empty here\n")
         # Only the ids that reached across spellings are flagged: a bare
@@ -718,7 +811,7 @@ def explain_steps(layout, elements, steps, servers, want):
                  else ""))
         if len(named) > EXPLAIN_MAX:
             w("       ... and %d more\n" % (len(named) - EXPLAIN_MAX))
-    w("  = %d server(s)\n" % len(servers))
+    w("  = %s\n" % _n(len(servers), "server"))
 
 
 def ambiguity_notes(steps, quiet):
@@ -816,8 +909,10 @@ def build_parser():
                    ) % (PROG, VERSION))
     p.add_argument("args", nargs="*", metavar="LAYOUT SELECTOR",
                    help="the layout file, then one or more selectors")
-    p.add_argument("--layout", default=_env("LAYOUT"))
-    p.add_argument("--role", default=_env("ROLE", DEFAULT_ROLE))
+    # No defaults from the environment here: whether a value came from
+    # the command line is part of what it means (see _main).
+    p.add_argument("--layout")
+    p.add_argument("--role")
     p.add_argument("--path", action="store_true")
     p.add_argument("--csv", action="store_true")
     p.add_argument("--count", action="store_true")
@@ -828,7 +923,7 @@ def build_parser():
     return p
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     args = build_parser().parse_args(argv)
 
@@ -840,10 +935,19 @@ def main(argv=None):
 
     rest = list(args.args)
     layout = args.layout
-    if layout is None:
-        if not rest:
-            die("which layout? give a .dc file, or set MANIFEST_LAYOUT")
+    if layout is not None:
+        if rest and _is_layout(rest[0]):
+            die("two layouts: --layout %s and %s -- give one"
+                % (layout, rest[0]))
+    elif rest and (_env("LAYOUT") is None or _is_layout(rest[0])):
+        # A .dc file given first is the layout even with MANIFEST_LAYOUT
+        # set: read as a selector it would name nothing, and an empty
+        # answer from the wrong building looks like a fact about this one.
         layout = rest.pop(0)
+    else:
+        layout = _env("LAYOUT")
+        if layout is None:
+            die("which layout? give a .dc file, or set MANIFEST_LAYOUT")
     if os.path.isdir(layout):
         # A directory reads as zero bytes rather than as an error, and
         # "describes no elements" would send someone looking for the bug
@@ -857,7 +961,7 @@ def main(argv=None):
         die("%s describes no elements" % layout, 1)
     kinds = set(el.kind.lower() for el in elements)
 
-    picked, unknown = elements, set()
+    picked, unknown = elements, {}
     steps = []
     for text in rest:
         sel = compile_selector(text, kinds, unknown)
@@ -868,19 +972,32 @@ def main(argv=None):
         picked = [el for el in picked if sel(el)]
         steps.append((sel, before, named, len(picked)))
 
-    want = (args.role or "").lower()
-    if want in ("any", "all", ""):
-        servers = list(picked)
-    elif any(el.role() for el in elements):
-        servers = [el for el in picked if el.role().lower() == want]
-    else:
-        # The layout sets no roles at all, so filtering by one would
-        # answer nothing however the question was asked. Fall back to the
-        # machines: leaf elements of kind `node`.
+    by_selector = [sel.roles for sel, _, _, _ in steps if sel.roles]
+    if args.role is None and by_selector:
+        # `role=tor` has already said which machines count, which is the
+        # question --role answers; filtering what it picked by the default
+        # role as well would leave nothing.  So it answers it, in place of
+        # MANIFEST_ROLE or the default.  --role given outright still wins.
+        want = ",".join(p for pats in by_selector for p in pats)
         servers = [el for el in picked
-                   if el.kind.lower() == "node" and not _has_children(el, elements)]
-        note("%s sets no role= anywhere; treating leaf nodes as the "
-             "machines" % os.path.basename(layout), args.quiet)
+                   if all(any(fnmatch.fnmatch(el.role().lower(), p)
+                              for p in pats) for pats in by_selector)]
+    else:
+        want = (args.role if args.role is not None
+                else _env("ROLE", DEFAULT_ROLE)).lower()
+        if want in ("any", "all", ""):
+            servers = list(picked)
+        elif any(el.role() for el in elements):
+            servers = [el for el in picked if el.role().lower() == want]
+        else:
+            # The layout sets no roles at all, so filtering by one would
+            # answer nothing however the question was asked. Fall back to
+            # the machines: leaf elements of kind `node`.
+            servers = [el for el in picked
+                       if el.kind.lower() == "node"
+                       and not _has_children(el, elements)]
+            note("%s sets no role= anywhere; treating leaf nodes as the "
+                 "machines" % os.path.basename(layout), args.quiet)
 
     if args.sort:
         servers.sort(key=lambda el: (el.name, el.path))
@@ -892,9 +1009,7 @@ def main(argv=None):
 
     if args.count:
         sys.stdout.write("%d\n" % len(servers))
-        return 0 if servers else 1
-
-    if args.csv:
+    elif args.csv:
         writer = csv.DictWriter(sys.stdout, fieldnames=CSV_FIELDS,
                                 lineterminator="\n")
         writer.writeheader()
@@ -908,36 +1023,39 @@ def main(argv=None):
             sys.stdout.write("\n".join(out) + "\n")
 
     if not servers:
-        if picked:
-            note("%d element(s) matched, none of them role=%s -- --role any "
-                 "prints them all" % (len(picked), want), args.quiet)
-        elif unknown:
-            # The layout is the authority on what kinds exist, so say
-            # which ones rather than leaving someone to guess at the
-            # spelling of a word this file has never contained.
-            note("no %s in %s -- it has %s"
-                 % (", ".join(sorted(unknown)), layout,
-                    ", ".join(sorted(kinds))), args.quiet)
-        else:
-            note("nothing matched in %s" % layout, args.quiet)
+        # The same explanation whatever was printed: a 0 from --count is
+        # the answer a script stops on, and the person reading why should
+        # not have to run it again without --count to find out.
+        note(why_empty(layout, picked, unknown, kinds, want), args.quiet)
         return 1
-    note("%d of %d element(s)" % (len(servers), len(elements)), args.quiet)
+    if not args.count:
+        note("%d of %s" % (len(servers), _n(len(elements), "element")),
+             args.quiet)
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
     except BrokenPipeError:
-        # `manifest ... | head` is a normal way to use this.
+        # Nothing more can reach the reader.  stdout goes to /dev/null so
+        # the interpreter's own flush at exit does not complain as well.
         try:
-            sys.stdout.close()
-        except Exception:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
             pass
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

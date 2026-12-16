@@ -792,4 +792,129 @@ run_test "unreadable is a reason, not a crash"  t_what_cannot_be_read_is_a_reaso
 run_test "the default set covers the targets"   t_the_default_set_covers_what_an_attack_would_aim_at
 run_test "json carries the judgements"          t_json_carries_the_judgements
 run_test "a dash is stdout, not a file"           t_a_dash_is_stdout_not_a_file
+
+# --- BN-016 -----------------------------------------------------------------
+
+t_a_bad_environment_value_is_refused_by_name() {
+    # argparse never checks a default: PLUMB_MAX_MB=abc was a ValueError
+    # traceback and PLUMB_MIN_SEVERITY=bad a KeyError, --help included.
+    set +e
+    out="$(PLUMB_MAX_MB=abc "$PY" "$PL" --help 2>&1)"
+    rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "PLUMB_MAX_MB is not a number: 'abc'"
+    assert_not_contains "$out" "Traceback"
+    plumb_facts_json "$TEST_TMPDIR/f.json"
+    out="$(PLUMB_MIN_SEVERITY=bad "$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "PLUMB_MIN_SEVERITY is not one of info, warn, critical"
+    assert_not_contains "$out" "Traceback"
+}
+
+t_a_report_file_leaves_the_report_on_stdout() {
+    # --csv FILE and --json FILE silenced the report entirely.
+    plumb_facts_json "$TEST_TMPDIR/f.json" '+differ={"written_since_boot":false}'
+    out="$("$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" --csv "$TEST_TMPDIR/o.csv")"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(cat "$TEST_TMPDIR/o.csv")" "CACHE_TAMPERED,CRITICAL"
+    out="$("$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" --json "$TEST_TMPDIR/o.json")"
+    assert_contains "$out" "VERDICT"
+    out="$("$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_not_contains "$out" "VERDICT"
+}
+
+t_the_advice_names_the_tool_and_what_is_on_screen() {
+    # The fleet advice named ./plumb.py whatever this was called; under
+    # --all the NOT_CHECKED advice still said "run --all".
+    plumb_facts_json "$TEST_TMPDIR/f.json" sys.euid=0 '+skip={}'
+    out="$(plf --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "agree script plumb.py --servers prod.txt"
+    assert_not_contains "$out" "./plumb.py"
+    assert_contains "$out" "--all\` lists each one with its reason"
+    out="$(plf --from-facts "$TEST_TMPDIR/f.json" --all)"
+    assert_not_contains "$out" "--all\` lists"
+    assert_contains "$out" "The NOT CHECKED list above gives each one's reason"
+    # With every file skipped, the advice pointed "above" at a list that
+    # only --all prints.
+    plumb_facts_json "$TEST_TMPDIR/none.json" 'files.all=[]' '+skip={}'
+    out="$(plf --from-facts "$TEST_TMPDIR/none.json")"
+    assert_not_contains "$out" "reasons above"
+    assert_contains "$out" "--all\` lists each one with its reason"
+}
+
+t_one_bit_in_a_privileged_file_is_not_put_down_to_hardware() {
+    # One bit is all a targeted write needs ("1000" to "0000" in passwd),
+    # so with nothing pointing at the memory it must not read as hardware.
+    plumb_facts_json "$TEST_TMPDIR/f.json" \
+        '+differ={"path":"/etc/passwd","role":"auth","elf":null,"written_since_boot":false,"diff":{"bytes":1,"single_bit":true}}'
+    csv="$("$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_contains "$csv" "CACHE_CORRUPT,CRITICAL"
+    out="$(plf --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "one flipped bit in an auth file"
+    assert_contains "$out" "all a targeted write needs"
+    assert_contains "$out" "nothing here points at the hardware"
+    assert_contains "$out" "keep the evidence"
+    assert_not_contains "$out" "the signature of hardware"
+    # With the memory controller reporting errors, memory is named -- and
+    # the attack is still not ruled out.
+    plumb_facts_json "$TEST_TMPDIR/ue.json" 'ctx.edac={"controllers":1,"ce":0,"ue":2}' \
+        '+differ={"path":"/etc/passwd","role":"auth","elf":null,"written_since_boot":false,"diff":{"bytes":1,"single_bit":true}}'
+    out="$(plf --from-facts "$TEST_TMPDIR/ue.json")"
+    assert_contains "$out" "consistent with failing memory"
+    assert_contains "$out" "do not rule out an attack"
+}
+
+t_a_small_privileged_file_emptied_is_page_shaped() {
+    # A setuid file shorter than a page, served as zeros: the whole page
+    # the file fills was emptied, the shape a page-cache bug leaves.  The
+    # length test wanted nearly 4096 bytes, so it read as a targeted write.
+    # The bits go on after the write: an unprivileged write clears them.
+    mkfile "$TEST_TMPDIR/su" 1
+    twin "$TEST_TMPDIR/su"
+    zero "$TEST_TMPDIR/su" 0 1024
+    chmod 4755 "$TEST_TMPDIR/su"
+    f="$(facts_of "$TEST_TMPDIR/su" --disk-view "$TEST_TMPDIR/dv")"
+    assert_eq "$(jget "$f" 'f["files.all"][0]["role"]')" "setuid"
+    assert_eq "$(jget "$f" 'f["files.all"][0]["diff"]["page_aligned"]')" "True"
+    csv="$(pl "$TEST_TMPDIR/su" --disk-view "$TEST_TMPDIR/dv" --csv)"
+    assert_contains "$csv" "CACHE_CORRUPT,CRITICAL"
+    assert_not_contains "$csv" "CACHE_TAMPERED"
+    out="$(flat "$(pl "$TEST_TMPDIR/su" --disk-view "$TEST_TMPDIR/dv")")"
+    assert_contains "$out" "a deliberate wipe would look the same"
+    assert_contains "$out" "keep the evidence"
+    # A few bytes changed near the end of a short file are still not
+    # page-shaped.
+    mkfile "$TEST_TMPDIR/sg" 1
+    twin "$TEST_TMPDIR/sg"
+    poke "$TEST_TMPDIR/sg" 1000 deadbeef
+    chmod 2755 "$TEST_TMPDIR/sg"
+    f="$(facts_of "$TEST_TMPDIR/sg" --disk-view "$TEST_TMPDIR/dv")"
+    assert_eq "$(jget "$f" 'f["files.all"][0]["diff"]["page_aligned"]')" "False"
+}
+
+t_whole_pages_of_other_data_say_what_else_they_fit() {
+    # --explain CACHE_CORRUPT said whole pages "of the wrong data" are a
+    # kernel bug; in a privileged file the code calls them tampering.  The
+    # two now agree, and the finding says what else the shape fits.
+    plumb_facts_json "$TEST_TMPDIR/f.json" \
+        '+differ={"written_since_boot":false,"elf":{"at_entry":false},"diff":{"bytes":4096,"page_aligned":true,"ranges":[[4096,8192]]}}'
+    csv="$("$PY" "$PL" --from-facts "$TEST_TMPDIR/f.json" --csv)"
+    assert_contains "$csv" "CACHE_TAMPERED,CRITICAL"
+    out="$(plf --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "a kernel bug serving the wrong page would look the same"
+    ex="$(flat "$("$PY" "$PL" --explain CACHE_CORRUPT)")"
+    assert_contains "$ex" "any other change there is CACHE_TAMPERED"
+    assert_not_contains "$ex" "of the wrong data are a kernel bug"
+    ex="$(flat "$("$PY" "$PL" --explain CACHE_TAMPERED)")"
+    assert_contains "$ex" "whole pages of other data included"
+}
+
+run_test "a bad env value is refused by name"   t_a_bad_environment_value_is_refused_by_name
+run_test "a report file leaves the report"      t_a_report_file_leaves_the_report_on_stdout
+run_test "advice names the tool and the screen" t_the_advice_names_the_tool_and_what_is_on_screen
+run_test "one privileged bit is not hardware"   t_one_bit_in_a_privileged_file_is_not_put_down_to_hardware
+run_test "a small file emptied is page-shaped"  t_a_small_privileged_file_emptied_is_page_shaped
+run_test "whole pages say what else they fit"   t_whole_pages_of_other_data_say_what_else_they_fit
 finish

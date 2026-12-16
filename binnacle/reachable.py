@@ -25,8 +25,10 @@ Options:
       --recheck-only  re-test the already-commented hosts and nothing else
       --csv [PATH]    host,addr,ping,ssh,usable,outcome,detail,duration_s
       --json [PATH]   the same, with a summary block -- either goes to
-                      stdout if PATH is - or left out
-      --quiet         no progress and no summary, just the list
+                      stdout if PATH is - or left out, in the list's place
+                      there; to a file, the list still prints
+      --quiet         no progress and no summary on stderr, just the list;
+                      the exit status and --csv/--json are the same
       --dry-run       check nothing; print what would be contacted
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/reachable.html
@@ -47,7 +49,7 @@ import sys
 import time
 from datetime import date
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "reachable.py"
 
 # Lines this tool has commented out carry this marker, so a later run can
@@ -66,6 +68,7 @@ DNS = "dns"
 TIMEOUT = "timeout"
 NO_ROUTE = "no-route"
 DOWN = "down"
+NO_PING = "no-ping"
 UNKNOWN = "unknown"
 
 OUTCOME_TEXT = {
@@ -76,6 +79,7 @@ OUTCOME_TEXT = {
     TIMEOUT: "ssh timed out",
     NO_ROUTE: "no route to host",
     DOWN: "no ping, no ssh",
+    NO_PING: "answers ssh, not ping",
     UNKNOWN: "could not be determined",
 }
 
@@ -114,21 +118,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -140,6 +180,22 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("REACHABLE_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default, cast=float):
+    """REACHABLE_<NAME> as a number, or DEFAULT when it is unset.
+
+    Read while the parser is built, so a value that is not a number used
+    to be a traceback before anything else -- --help included.  It is
+    refused by name instead, as netmesh refuses its own."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("REACHABLE_%s is not a %s: %r"
+            % (name, "whole number" if cast is int else "number", v))
 
 
 def note(msg, quiet=False):
@@ -183,6 +239,18 @@ def expand_range(spec):
             if len(a) == 1 and len(b) == 1 and a.isalpha() and b.isalpha():
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
+                continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
                 continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
@@ -274,7 +342,15 @@ def token_address(tok):
 # The file, line by line
 # ---------------------------------------------------------------------------
 
-BLANK, COMMENT, ENTRY = "blank", "comment", "entry"
+BLANK, COMMENT, ENTRY, SPLIT_HEAD = "blank", "comment", "entry", "split"
+
+# The line a range is written back as when it has to be split into one
+# line per host, above those lines: what the user wrote, so a later run
+# can put it back once every host in it answers again (join_splits).
+SPLIT = "#[split]"
+
+# The date at the end of a line this tool commented out: when it did.
+MARKED_ON_RE = re.compile(r" - (\d{4}-\d{2}-\d{2})\s*$")
 
 
 class Line(object):
@@ -286,7 +362,7 @@ class Line(object):
     """
 
     __slots__ = ("raw", "kind", "payload", "was_commented", "tokens",
-                 "results")
+                 "results", "since", "commented", "split", "checked")
 
     def __init__(self, raw):
         self.raw = raw.rstrip("\n")
@@ -295,12 +371,29 @@ class Line(object):
         self.was_commented = False
         self.tokens = []
         self.results = {}
+        # spec -> the date this tool commented it out on, which is kept
+        # while it stays out: rewriting it to today on every run made the
+        # file change daily with nothing in the fleet changed, and lost
+        # the one thing the date is for -- how long a host has been gone.
+        self.since = {}
+        # the specs this tool had commented out on this line
+        self.commented = set()
+        # this line stands for a #[split] block: the range it was split
+        # from, with one host per line below it in the file
+        self.split = False
+        # the specs probed for this line; render judges only these
+        self.checked = set()
         self._classify()
 
     def _classify(self):
         stripped = self.raw.strip()
         if not stripped:
             self.kind = BLANK
+            return
+        if stripped.startswith(SPLIT):
+            self.kind = SPLIT_HEAD
+            body = self.raw.lstrip()[len(SPLIT):]
+            self.payload = body[1:] if body.startswith(" ") else body
             return
         if stripped.startswith("#"):
             if MARKER in self.raw:
@@ -313,6 +406,10 @@ class Line(object):
                 self.kind = ENTRY
                 self.payload = body.rstrip()
                 self.was_commented = True
+                self.commented = set(self.host_specs())
+                m = MARKED_ON_RE.search(self.raw)
+                if m:
+                    self.since = dict((s, m.group(1)) for s in self.commented)
             else:
                 self.kind = COMMENT
             return
@@ -329,45 +426,96 @@ class Line(object):
             out.extend(expand_range(tok))
         return out
 
+    def trailing(self):
+        """The inline comment each host of a split range carries.
+
+        Everything after the first # is carried across verbatim, spacing
+        included: stripping it turned "# the slow one" into "#the slow
+        one" on every host the range split into, which is a diff against
+        a file this tool promises only to comment and uncomment."""
+        if "#" not in self.payload:
+            return ""
+        return "  #" + self.payload.split("#", 1)[1].rstrip()
+
+    def bad(self, usable_by_spec):
+        return [s for s in self.tokens
+                if s in self.checked and not usable_by_spec.get(s, True)]
+
     def render(self, usable_by_spec, today):
         """This line as it should appear in the output."""
-        if self.kind in (BLANK, COMMENT):
+        if self.kind in (BLANK, COMMENT, SPLIT_HEAD):
             return self.raw
         specs = self.tokens
         if not specs:
             return self.raw
-        bad = [s for s in specs if not usable_by_spec.get(s, True)]
+        bad = self.bad(usable_by_spec)
         if not bad:
             # Reachable: strip our marker if it was there, restoring the
-            # line to exactly what the user originally wrote.
+            # line to exactly what the user originally wrote -- a split
+            # range included, as the one line it was.
             return self.payload
         if len(bad) < len(specs):
             # A range line with mixed results cannot be half-commented, so
             # it is expanded into one line per host and each judged on its
             # own.  Doing anything else would either comment out working
-            # hosts or leave dead ones live.
-            lines = []
-            trailing = ""
-            if "#" in self.payload:
-                # Everything after the first # is carried across verbatim,
-                # spacing included: stripping it turned "# the slow one"
-                # into "#the slow one" on every host the range split into,
-                # which is a diff against a file this tool promises only to
-                # comment and uncomment.
-                trailing = "  #" + self.payload.split("#", 1)[1].rstrip()
+            # hosts or leave dead ones live.  The range goes above them,
+            # marked, so it can be put back when they all answer again.
+            trailing = self.trailing()
+            lines = ["%s %s" % (SPLIT, self.payload)]
             for s in specs:
-                if usable_by_spec.get(s, True):
+                if s not in bad:
                     lines.append("%s%s" % (s, trailing))
                 else:
-                    lines.append(_comment(s + trailing,
-                                          self.results.get(s), today))
+                    lines.append(_comment(s + trailing, self.results.get(s),
+                                          self.since.get(s, today)))
             return "\n".join(lines)
-        return _comment(self.payload, self.results.get(bad[0]), today)
+        dates = sorted(self.since[s] for s in bad if s in self.since)
+        return _comment(self.payload, self.results.get(bad[0]),
+                        dates[0] if dates else today)
 
 
 def _comment(payload, result, today):
     reason = result.detail if result else "not checked"
     return "# %s  %s %s - %s" % (payload, MARKER, reason, today)
+
+
+def join_splits(lines):
+    """Fold each #[split] block back into the range line it came from.
+
+    A block is the marked range and, right below it, one line per host
+    of it, in order, each exactly as this tool wrote it (live, or
+    commented out with the marker).  Folded, it is judged as the range:
+    put back as written when every host answers, split again when they
+    are mixed.  A block that has been edited since -- a host moved, a
+    note added -- is not folded: its range line is then only a comment,
+    and its hosts are lines of their own, as any other."""
+    out, i = [], 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.kind != SPLIT_HEAD:
+            out.append(ln)
+            i += 1
+            continue
+        block = Line(ln.payload)
+        specs = block.host_specs() if block.kind == ENTRY else []
+        subs = lines[i + 1:i + 1 + len(specs)]
+        trailing = block.trailing()
+        if specs and len(subs) == len(specs) and all(
+                sub.kind == ENTRY and sub.payload == spec + trailing
+                for sub, spec in zip(subs, specs)):
+            block.split = True
+            for sub, spec in zip(subs, specs):
+                if sub.was_commented:
+                    block.was_commented = True
+                    block.commented.add(spec)
+                    block.since.update(sub.since)
+            out.append(block)
+            i += 1 + len(specs)
+            continue
+        ln.kind = COMMENT
+        out.append(ln)
+        i += 1
+    return out
 
 
 def read_lines(path):
@@ -557,6 +705,17 @@ class Prober(object):
             r.usable = bool(r.ssh) or r.ping is True
         if self.args.keep_auth and r.outcome == AUTH:
             r.usable = True
+        if not r.usable and r.ssh:
+            # ssh answered, so --require ping or both is what failed it.
+            # Left as "ok, reachable", such a host was commented out with
+            # "reachable" as the reason, was missing from the summary,
+            # which has no line for ok, and was counted among the hosts
+            # the advice says were kept.
+            if r.ping is False:
+                r.outcome, r.detail = NO_PING, "answers ssh, not ping"
+            else:
+                r.outcome, r.detail = UNKNOWN, "ping could not be run"
+            r.detail += " (--require %s)" % req
         return r
 
 
@@ -609,13 +768,16 @@ def summarize(results, restored, commented, args):
         by[r.outcome] = by.get(r.outcome, 0) + 1
     usable = sum(1 for r in results if r.usable)
     lines = []
+    if not results:
+        return ["nothing commented out, nothing rechecked"], []
     lines.append("%d of %d usable" % (usable, len(results)))
     bad = [r for r in results if not r.usable]
     if bad:
         groups = {}
         for r in bad:
             groups.setdefault(r.outcome, []).append(r.name)
-        for outcome in (DNS, NO_ROUTE, DOWN, TIMEOUT, REFUSED, AUTH, UNKNOWN):
+        for outcome in (DNS, NO_ROUTE, DOWN, TIMEOUT, REFUSED, AUTH, NO_PING,
+                        UNKNOWN):
             if outcome not in groups:
                 continue
             names = groups[outcome]
@@ -645,11 +807,18 @@ def summarize(results, restored, commented, args):
         hints.append("Hosts under 'dns' never resolved, so nothing was "
                      "contacted. That is usually a stale name in the list "
                      "rather than a broken host.")
-    if any(r.ping is False and r.ssh for r in results):
-        n = sum(1 for r in results if r.ping is False and r.ssh)
+    if any(r.outcome == NO_PING for r in bad):
+        hints.append("Hosts under 'no-ping' answer ssh but not ping, and "
+                     "--require %s needs ping to answer. If ICMP is blocked "
+                     "there by policy, --require ssh keeps them."
+                     % args.require)
+    # Only the hosts that were kept: under --require ping or both, a host
+    # answering ssh and not ping is the one commented out.
+    kept = sum(1 for r in results if r.ping is False and r.ssh and r.usable)
+    if kept:
         hints.append("%d host%s answered ssh but not ping -- kept, because "
                      "ICMP is blocked on plenty of healthy networks."
-                     % (n, "" if n == 1 else "s"))
+                     % (kept, "" if kept == 1 else "s"))
     return lines, hints
 
 
@@ -675,8 +844,9 @@ def build_parser():
     p.add_argument("-i", "--in-place", action="store_true")
     p.add_argument("--no-backup", action="store_true")
     p.add_argument("-j", "--jobs", type=int,
-                   default=int(_env("JOBS", min(32, 4 * (os.cpu_count() or 4)))))
-    p.add_argument("--timeout", type=float, default=float(_env("TIMEOUT", 8)))
+                   default=_env_num("JOBS", min(32, 4 * (os.cpu_count() or 4)),
+                                    int))
+    p.add_argument("--timeout", type=float, default=_env_num("TIMEOUT", 8.0))
     p.add_argument("--ping-timeout", type=float, default=2.0)
     p.add_argument("--ping-count", type=int, default=1)
     p.add_argument("--require", default="ssh",
@@ -694,7 +864,7 @@ def build_parser():
     return p
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     args = build_parser().parse_args(argv)
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
@@ -708,7 +878,7 @@ def main(argv=None):
     if args.in_place and args.output:
         die("use either --in-place or --output, not both")
 
-    lines = read_lines(args.path)
+    lines = join_splits(read_lines(args.path))
 
     specs = []
     seen = set()
@@ -718,12 +888,19 @@ def main(argv=None):
         if args.recheck_only and not ln.was_commented:
             continue
         ln.tokens = ln.host_specs()
+        # --recheck-only re-tests what this tool commented out and nothing
+        # else -- in a split range, only its hosts that are out.
+        ln.checked = set(ln.commented if args.recheck_only and ln.split
+                         else ln.tokens)
         for s in ln.tokens:
-            if s not in seen:
+            if s in ln.checked and s not in seen:
                 seen.add(s)
                 specs.append(s)
-    if not specs:
-        die("no host entries found in %s" % args.path, 1)
+    if not specs and not (args.recheck_only
+                          and any(ln.kind == ENTRY for ln in lines)):
+        # A list with no hosts in it is a usage error, not a host that
+        # failed: 1 is the status cron reads as "something is down".
+        die("no host entries found in %s" % args.path)
 
     # Parse every token before anything is probed or written.  A token this
     # tool cannot understand has to stop the run up front, not surface from
@@ -737,11 +914,22 @@ def main(argv=None):
         return 0
 
     prober = Prober(args)
-    if not prober.have_ping and not args.no_ping:
+    if specs and args.require in ("ping", "both") and not prober.have_ping:
+        # Every host would fail the gate on a probe that never ran, and be
+        # commented out for it: a whole list lost to a missing binary.
+        die("--require %s needs ping, and %s"
+            % (args.require, "--no-ping turns it off" if args.no_ping else
+               "there is no %s here" % prober.ping_cmd[0]))
+    if specs and not prober.have_ping and not args.no_ping:
         note("ping is unavailable here, judging on ssh alone", args.quiet)
 
-    note("checking %d hosts, %d at a time" % (len(specs), args.jobs),
-         args.quiet)
+    if specs:
+        note("checking %s, %d at a time"
+             % ("1 host" if len(specs) == 1 else "%d hosts" % len(specs),
+                args.jobs), args.quiet)
+    else:
+        note("nothing in %s is commented out, so there is nothing to "
+             "recheck" % args.path, args.quiet)
     workers = max(1, min(args.jobs, len(specs)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(prober.check, specs))
@@ -753,8 +941,17 @@ def main(argv=None):
         if ln.kind != ENTRY or not ln.tokens:
             continue
         ln.results = {s: by_spec[s] for s in ln.tokens if s in by_spec}
-        bad = [s for s in ln.tokens if not usable_by_spec.get(s, True)]
-        if bad and not ln.was_commented:
+        bad = ln.bad(usable_by_spec)
+        if ln.split or 0 < len(bad) < len(ln.tokens):
+            # A range that is, or was, one line per host is counted host
+            # by host, as the lines it is in the file.
+            for s in ln.checked:
+                if s in bad and s not in ln.commented:
+                    commented += 1
+                elif s not in bad and s in ln.commented:
+                    restored += 1
+                    by_spec[s].restored = True
+        elif bad and not ln.was_commented:
             commented += 1
         elif not bad and ln.was_commented:
             restored += 1
@@ -784,20 +981,23 @@ def main(argv=None):
     elif args.output:
         write_atomic(args.output, text)
         note("wrote %s" % args.output, args.quiet)
-    elif args.csv is None and args.json is None:
+    elif "" not in (args.csv, args.json):
+        # The list is the report on stdout.  A --csv or --json that goes
+        # to stdout takes its place there, alone; one written to a file
+        # leaves it where it was.
         sys.stdout.write(text)
 
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            write_csv(results, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            write_csv(results, wg.target)
 
     summary_lines, hints = summarize(results, restored, commented, args)
     summary = {"total": len(results),
                "usable": sum(1 for r in results if r.usable),
                "commented": commented, "restored": restored}
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            write_json(results, args.json or None, summary)
+        with _WriteGuard(args.json or None) as wg:
+            write_json(results, wg.target, summary)
 
     if not args.quiet:
         sys.stderr.write("\n")
@@ -825,12 +1025,19 @@ def _wrap(text, indent, width=76):
     return ("\n" + " " * indent).join(lines)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

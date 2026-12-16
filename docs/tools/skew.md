@@ -57,32 +57,54 @@ measured — until this.
 Each configured source is queried over SNTP and reported separately:
 
 ```text
-skew -- node07, 3 sources, chronyd, from /etc/chrony.conf
+skew -- node07, 3 sources, from /etc/chrony.conf
 
-  VERDICT   No time source is reachable from this box. The daemon is
-            running and has nothing to steer towards, so the clock
-            drifts and nothing on the box reports a fault.
+  VERDICT   Sources are configured and nothing is running to use them, so
+            this clock is free-running.
 
-  CRITICAL  no source answered         all 3 configured sources unreachable:
-                                       10.0.0.1 10.0.0.2 10.0.0.3
-  WARN      the clock is wrong         4m 12s behind the 0 sources that answered
+  CRITICAL  no time daemon running     3 sources configured and no chronyd,
+                                       ntpd or systemd-timesyncd running
+  WARN      the clock is wrong         4m 12s behind the 3 sources that
+                                       answered
+  WARN      daemon reports not synchronised
+                                       timedatectl reports
+                                       NTPSynchronized=no
+  ok        a long way from a real clock, a source not answering, a source
+            says do not trust it, local time is not UTC, no source answered
+            (+4)
 
   SOURCES
-    10.0.0.1                 no answer  (no reply)
-    10.0.0.2                 no answer  (no reply)
-    10.0.0.3                 no answer  (no reply)
+    10.0.0.1                    4m 12s     1.2ms  stratum 2
+    10.0.0.2                    4m 12s     1.4ms  stratum 2
+    10.0.0.3                    4m 12s     1.9ms  stratum 3
+
+  CLOCK
+    system vs sources        4m 12s behind
+    timezone                 UTC
 
   WHAT TO DO NEXT
-    * Nothing is correcting this clock, whatever the daemon's status says.
-      Check egress on UDP 123 first -- it is the usual cause, and a
-      firewall added for something else is the usual reason.
+    * Nothing is acting on the configuration. Start and enable the daemon
+      that owns /etc/chrony.conf. If it was running and is not now,
+      why-slow's failed-unit rule will name the unit and the reason it
+      stopped.
+    * Every timestamp this box writes is 4m 12s behind, including the ones
+      you are about to compare against another machine's.
+    * The daemon knows it is not synchronised. Whatever the sources above
+      say, it is not currently steering this clock towards them.
 ```
 
 Note which finding is the verdict. The offset is the larger, more alarming
-number, and it is a *consequence*: a box with no reachable source is
-diagnosed as having no reachable source, because that is what someone has
-to fix. **Causes outrank symptoms**, the same way `why-slow` puts swapping
-above the CPU number it produces.
+number, and it is a *consequence*: a box with nothing running to steer its
+clock is diagnosed as having nothing running, because that is what someone
+has to fix. **Causes outrank symptoms**, the same way `why-slow` puts
+swapping above the CPU number it produces. A box whose sources cannot be
+reached at all is `NO_SYNC_SOURCE` the same way; there is then no offset to
+report, because nothing answered to measure it against.
+
+The offset is the median over the sources that answered *and* are
+synchronised. A source answering with stratum 16 or the leap alarm is
+named by `SOURCE_UNUSABLE` and left out of the offset, the spread and the
+furthest stratum, since it is not a source of time.
 
 ### Offset and delay, not just "ping the server"
 
@@ -106,6 +128,34 @@ makes the result independent of the path being symmetric in throughput.
 A reply whose originate timestamp does not echo the transmit timestamp that
 was sent is discarded and the wait continues, so neither a late reply to an
 earlier query nor an off-path forgery can be counted as this one's answer.
+
+### Where the sources are read from
+
+With no `--server`, the sources come from the first configuration that
+names any: chrony's (`/etc/chrony/chrony.conf` or `/etc/chrony.conf`), then
+ntp's, then timesyncd's. Each is read the way its daemon reads it, as plain
+files:
+
+- **chrony** — `include`, `confdir` (`*.conf`) and `sourcedir`
+  (`*.sources`) are followed, so Debian's and Ubuntu's stock layout, which
+  keeps the sources in `/etc/chrony/sources.d` and DHCP's in
+  `/run/chrony-dhcp`, is read whole.
+- **timesyncd** — `timesyncd.conf`, then the drop-ins in
+  `timesyncd.conf.d` under `/etc`, `/run`, `/usr/local/lib` and `/usr/lib`
+  (or `FILE.d` beside a `--timesyncd-conf FILE`), in name order; an empty
+  `NTP=` empties the list, as it does for systemd.
+- **timesyncd with nothing configured** — Ubuntu's stock `timesyncd.conf`
+  is every line commented out, and timesyncd then uses the servers compiled
+  into it. That is a working configuration, not a missing one: the report
+  says `(built-in servers)`, asks `timedatectl show-timesync` which servers
+  those are, and does not fire `NO_SYNC_CONFIGURED`. When another daemon is
+  the one running, timesyncd's defaults are not what it follows, and an
+  empty configuration is still reported.
+
+A daemon is looked for in the process table. If that table cannot be read
+whole — `/proc` unreadable, or mounted `hidepid` so other users' processes
+are hidden — not finding one is unknown rather than "none running", and
+`NO_SYNC_DAEMON` is skipped with that reason instead of firing.
 
 ### A source that answers is not necessarily a source of time
 
@@ -139,7 +189,7 @@ The tool earns its place here. One command, and you find out that six boxes
 in one rack have been quietly four minutes out for a week:
 
 ```bash
-agree script ./skew.py --servers prod.txt --fleet-csv \
+agree script skew --servers prod.txt --fleet-csv \
     --scrub '[0-9]+[.][0-9]+' -- --csv
 ```
 
@@ -160,25 +210,28 @@ fault; across a fleet it is how you find the one box that was built from a
 different image, whose logs will never line up with the rest by eye.
 
 `--csv` and `--json` each write to stdout when the path is left out or
-is `-`, and to the file named otherwise.
+is `-`, and then stdout carries that document alone, ready for a pipe.
+Given a file, they write it and the report still prints on stdout as it
+would without them.
 
 ## Rules
 
-`skew --rules` prints all of them with their thresholds; `skew --explain
-RULE_ID` prints why one exists. In verdict precedence order:
+`skew --rules` prints all of them with what each needs and why it exists;
+`skew --explain RULE_ID` prints one. The thresholds are in this table. In
+verdict precedence order:
 
 | Rule | Severity | Fires when |
 |---|---|---|
-| `NO_SYNC_CONFIGURED` | CRITICAL | no `server`, `pool` or `peer` line anywhere |
+| `NO_SYNC_CONFIGURED` | CRITICAL | no `server`, `pool` or `peer` line anywhere, and not timesyncd on its built-in servers |
 | `SYNC_DISABLED` | CRITICAL | `timedatectl` reports `NTP=no` |
-| `NO_SYNC_DAEMON` | CRITICAL | sources configured, nothing running to use them |
+| `NO_SYNC_DAEMON` | CRITICAL | sources configured, nothing running to use them (skipped when the process table cannot be read whole) |
 | `NO_SYNC_SOURCE` | CRITICAL | every configured source unreachable |
 | `CLOCK_OFFSET` | CRITICAL / WARN | past `--max-offset` (300s) / `--warn-offset` (1s) |
-| `SOURCES_DISAGREE` | WARN | answering sources span more than a second |
+| `SOURCES_DISAGREE` | WARN | synchronised sources span more than a second |
 | `SOURCE_UNUSABLE` | WARN | a source reports itself unsynchronised |
 | `NOT_SYNCHRONIZED` | WARN | `timedatectl` reports `NTPSynchronized=no` |
 | `SOURCE_DEAD` | WARN | some, not all, sources unreachable |
-| `STRATUM_HIGH` | WARN | furthest answering source is stratum 10+ |
+| `STRATUM_HIGH` | WARN | furthest synchronised source is stratum 10+ |
 | `RTC_DRIFT` | WARN | hardware clock more than a minute from the system clock |
 | `SINGLE_SOURCE` | INFO | one source, so it cannot be checked against anything |
 | `TZ_NOT_UTC` | INFO | local time is not UTC |
@@ -188,6 +241,13 @@ minutes is where Kerberos and AD stop accepting a ticket, so it is the
 point at which the clock is breaking things rather than merely being wrong.
 One second is where correlating this box's logs against another's stops
 being safe. Both move with a flag or an environment variable.
+
+Past a minute out, the advice says how long chronyd will take: it slews any
+offset, at no more than 83ms a second, and steps only where `makestep`
+allows, which stock configurations limit to the first few updates after it
+starts. So four minutes out is at least fifty minutes of slewing, and
+`chronyc makestep` closes it at once. ntpd steps by itself, but refuses an
+offset over 1000 seconds unless started with `-g`.
 
 ## What it needs, and what it guarantees
 
@@ -201,6 +261,20 @@ being safe. Both move with a flag or an environment variable.
   time — which is also how the rules are tested.
 - **Exit status is 0 unless you ask for `--exit-code`**, so it is safe in a
   pipeline by default.
+- **`--min-severity` and `--quiet` shape only what is printed.**
+  `--min-severity L` leaves out the findings below `L`; `--quiet` prints the
+  verdict, the findings and what to do next, without the sources and clock
+  tables. Neither changes the verdict, the CSV, the JSON or `--exit-code`,
+  which count every finding.
+- **Defaults can come from the environment:** `SKEW_SERVERS` (a
+  comma-separated list, used as if each were given with `--server`),
+  `SKEW_TIMEOUT`, `SKEW_ATTEMPTS`, `SKEW_SAMPLES`, `SKEW_MAX_OFFSET`,
+  `SKEW_WARN_OFFSET`, `SKEW_MIN_SEVERITY`, `SKEW_CHRONY_CONF`,
+  `SKEW_NTP_CONF`, `SKEW_TIMESYNCD_CONF`, `SKEW_PROC` and `SKEW_RTC`. A flag
+  replaces the environment's value and never adds to it: `--server
+  10.0.0.1` asks that one source, whatever `SKEW_SERVERS` holds. A value
+  that is not a number, or a severity that is not `info`, `warn` or
+  `critical`, is refused by name with status `2`.
 
 ## Where it does not help
 

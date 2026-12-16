@@ -67,7 +67,19 @@ yesterday's against today's — and so a fleet's results can be grouped at all.
 ## Every knob has a flag and an environment variable
 
 So a setting can live in a profile or a unit file instead of on every
-command line. See the [CLI reference](cli.md) for the full table.
+command line. Each tool's `--help`, gathered in the
+[CLI reference](cli.md), lists the variables that tool reads.
+
+A flag given on the command line **replaces** the variable's value; it never
+adds to it. `RESOLVE_SERVERS=a,b resolve -S c` asks `c` alone, and
+`AGREE_SERVERS` gives way to `--servers` the same way.
+
+A variable that should hold a number and does not is refused by name, with
+exit status 2, before anything runs and whatever else was asked, `--help`
+included: `WHY_SLOW_TOP is not a number: 'abc'`. So is a value a variable
+does not accept (`PLUMB_MIN_SEVERITY=bad`), naming the values it does. A
+typo in a profile is found the first time the tool runs, not as a
+traceback.
 
 ## Tidy CSV, kept separate from rendering
 
@@ -80,6 +92,37 @@ and their kin) writes to stdout when the path is left out or is `-`. A `-`
 is never a file name: taken literally it leaves a file called `-` in the
 current directory, and one was once committed to this repository that way.
 For a file that really is called `-`, write `./-`.
+
+When the CSV or JSON goes to stdout, stdout carries that document and
+nothing else, so it can be piped straight into the next program. When it is
+written to a file, the human report still prints, as it would without the
+flag.
+
+An output is written beside the file it replaces and renamed over it when
+it is complete. A run that fails part way (a full disk, a quota, Ctrl-C)
+leaves the previous file whole, and a rerun keeps the file's mode and owner
+and writes through a symlink rather than replacing it.
+
+## What is printed is not what is counted
+
+`--min-severity` and `--quiet` shape the printed report only. The verdict,
+the CSV, the JSON and `--exit-code` count every finding, so turning the
+report down never turns a CRITICAL into a clean exit status, and a script
+that reads the CSV sees what the tool saw. To act only on the worst, filter
+the CSV's `severity` column.
+
+`logtriage` is the exception, and says so in its `--help`: it ranks
+templates rather than judging a box, has no verdict and no `--exit-code`,
+and its `--min-severity` and `--min-count` are filters that the CSV and
+JSON follow as well. Only `--top` shapes the report alone there.
+
+## Ctrl-C is a stop, not a crash
+
+An interrupted tool says `interrupted` and exits 130, the shell's own status
+for SIGINT, whether it was installed or is run as `python3 FILE`. The tools
+whose output is made to be piped on (`binnacle`, `dredge`, `logtriage`,
+`manifest`, `muster`, `reckon`) also end quietly, with status 0, when the
+reader stops reading (`| head`).
 
 ## Standard library only, no imports between modules
 

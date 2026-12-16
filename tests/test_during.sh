@@ -479,6 +479,140 @@ t_a_recorded_numa_node_of_zero_does_not_crash() {
     assert_not_contains "$out" "Traceback"
 }
 
+# --- BN-016: what the book found ------------------------------------------
+
+# Thirty samples, the first eleven a ramp: 37% warmup, which is a WARN.
+long_warmup() {
+    during_samples "$1" 30 \
+        cpu_busy_pct=10,16,22,28,34,40,46,52,58,64,70,76,82,88,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90 \
+        cpu_max_core_pct=12,18,24,30,36,42,48,54,60,66,72,78,84,90,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95
+}
+
+t_environment_values_are_refused_by_name() {
+    # DURING_INTERVAL=1s was float('1s'): a ValueError traceback, exit 1,
+    # even for --help.  DURING_MIN_SEVERITY=warning got through argparse,
+    # which never checks a default against its choices, and was a KeyError.
+    for v in SECONDS INTERVAL SETTLE EXPECT_MBPS RTT_MS; do
+        set +e
+        out="$(env "DURING_$v=1s" "$PY" "$DU" --help 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "DURING_$v is not a number: '1s'"
+        assert_not_contains "$out" "Traceback"
+    done
+    during_samples "$TEST_TMPDIR/s.csv" 10
+    set +e
+    out="$(DURING_MIN_SEVERITY=warning du_ --from-samples "$TEST_TMPDIR/s.csv" 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "DURING_MIN_SEVERITY is not one of info, warn, critical"
+    # Every one of them is in --help.
+    help="$(du_ --help)"
+    for v in SECONDS INTERVAL SETTLE MIN_SEVERITY EXPECT_MBPS RTT_MS PROC SYS; do
+        assert_contains "$help" "DURING_$v"
+    done
+}
+
+t_the_report_prints_beside_a_file() {
+    # --csv FILE and --json FILE silenced the report although nothing else
+    # was on stdout.  Only a document on stdout keeps it off.
+    during_samples "$TEST_TMPDIR/s.csv" 30
+    cd "$TEST_TMPDIR"
+    out="$(du_ --from-samples s.csv --csv f.csv --json f.json)"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(head -1 f.csv)" "host,ts,rule_id"
+    out="$(du_ --from-samples s.csv --csv)"
+    assert_eq "$(printf '%s\n' "$out" | head -1)" "host,ts,rule_id,severity,title,detail,fix"
+    assert_not_contains "$out" "VERDICT"
+    out="$(du_ --from-samples s.csv --json f2.json --csv -)"
+    assert_not_contains "$out" "VERDICT"
+}
+
+t_settle_applies_to_a_saved_series() {
+    # --settle was ignored with --from-samples, so re-analysing a run with
+    # its warmup cut, as WARMUP advises, reported the same warmup again.
+    long_warmup "$TEST_TMPDIR/s.csv"
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --csv)"
+    assert_contains "$out" "WARMUP"
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --settle 15 --csv)"
+    assert_not_contains "$out" "WARMUP"
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --settle 15 --quiet)"
+    assert_contains "$out" "16s window, 16 samples"
+    set +e
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --settle 90 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "--settle 90 leaves nothing of"
+}
+
+t_the_window_is_what_the_samples_span() {
+    # The header read the window off the last row's elapsed time, so a
+    # series with its first rows cut still claimed the whole run.
+    during_samples "$TEST_TMPDIR/all.csv" 60
+    { head -1 "$TEST_TMPDIR/all.csv"; tail -30 "$TEST_TMPDIR/all.csv"; } \
+        > "$TEST_TMPDIR/cut.csv"
+    out="$(du_ --from-samples "$TEST_TMPDIR/cut.csv" --quiet)"
+    assert_contains "$out" "30s window, 30 samples"
+    out="$(du_ --from-samples "$TEST_TMPDIR/all.csv" --quiet)"
+    assert_contains "$out" "60s window, 60 samples"
+    during_samples "$TEST_TMPDIR/one.csv" 1
+    out="$(du_ --from-samples "$TEST_TMPDIR/one.csv" --quiet)"
+    assert_contains "$out" ", 1 sample"
+    assert_not_contains "$out" "1 samples"
+}
+
+t_process_sampling_that_found_no_one_is_not_off() {
+    # A sample where no other process was busy left top_cpu_pct blank,
+    # exactly as --no-procs does, so --all said "per-process sampling is
+    # off" on a run that sampled every process and found nobody.
+    during_samples "$TEST_TMPDIR/s.csv" 30 top_cpu_pct=0.0
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --all)"
+    assert_not_contains "$out" "sampling is off"
+    assert_not_contains "$out" "no process was sampled"
+    during_samples "$TEST_TMPDIR/off.csv" 30
+    out="$(du_ --from-samples "$TEST_TMPDIR/off.csv" --all)"
+    assert_contains "$out" "no process was sampled"
+    # The sampler writes the zero itself.
+    cd "$TEST_TMPDIR"
+    du_ --interval 0.2 --samples live.csv --quiet -- sleep 1 >/dev/null
+    assert_eq "$("$PY" -c 'import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+print(len([r for r in rows if r["top_cpu_pct"] == ""]))' live.csv)" "0"
+}
+
+t_a_long_warmup_is_a_reason_not_to_trust_the_number() {
+    # WARMUP at WARN -- a third of the run or more -- was left out of the
+    # verdict's trust lead, which went straight to the bottleneck.
+    long_warmup "$TEST_TMPDIR/s.csv"
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --quiet)"
+    verdict="$(printf '%s' "$out" | grep -A2 VERDICT | head -3)"
+    assert_contains "$verdict" "Much of this run was warmup"
+    # Below a third it is INFO, and the bottleneck still leads.
+    during_samples "$TEST_TMPDIR/info.csv" 30 \
+        cpu_busy_pct=10,20,30,40,50,60,70,80,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90,90 \
+        cpu_max_core_pct=12,24,36,48,60,72,84,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95,95
+    out="$(du_ --from-samples "$TEST_TMPDIR/info.csv" --quiet)"
+    assert_not_contains "$out" "Much of this run was warmup"
+}
+
+t_min_severity_hides_findings_not_the_verdict() {
+    # --min-severity shapes the printout only.  With every finding hidden,
+    # the verdict still named the WARN and WHAT TO DO NEXT said "Nothing
+    # about this run looks untrustworthy".
+    long_warmup "$TEST_TMPDIR/s.csv"
+    set +e
+    out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --min-severity critical \
+             --exit-code)"; rc=$?
+    set -e
+    assert_status $rc 10
+    assert_contains "$out" "Much of this run was warmup"
+    assert_contains "$out" "2 findings below CRITICAL not shown"
+    assert_not_contains "$out" "looks untrustworthy"
+    assert_contains "$(du_ --from-samples "$TEST_TMPDIR/s.csv" \
+                         --min-severity critical --csv)" "WARMUP,WARN"
+}
+
 run_test "no ceiling means not the bottleneck" t_a_run_at_no_ceiling_says_the_box_was_not_the_bottleneck
 run_test "a pinned core is not an idle box"    t_a_pinned_core_is_not_an_idle_box
 run_test "a saturated box is cpu bound"        t_a_saturated_box_is_cpu_bound_not_serialised
@@ -750,4 +884,11 @@ run_test "a reset device leaves it blank"     t_a_device_whose_counters_reset_le
 run_test "a quiet sample is not a shift"      t_going_quiet_for_a_moment_is_not_the_limit_moving
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 run_test "a numa node of 0 does not crash" t_a_recorded_numa_node_of_zero_does_not_crash
+run_test "env values refused by name"         t_environment_values_are_refused_by_name
+run_test "the report prints beside a file"    t_the_report_prints_beside_a_file
+run_test "--settle applies to a saved series" t_settle_applies_to_a_saved_series
+run_test "the window is what samples span"    t_the_window_is_what_the_samples_span
+run_test "found no one is not sampling off"   t_process_sampling_that_found_no_one_is_not_off
+run_test "a long warmup leads the verdict"    t_a_long_warmup_is_a_reason_not_to_trust_the_number
+run_test "--min-severity keeps the verdict"   t_min_severity_hides_findings_not_the_verdict
 finish

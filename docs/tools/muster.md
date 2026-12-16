@@ -45,6 +45,21 @@ the only thing left behind is the pool file you named.
 muster take 10 --lease 4h -o mine.txt
 ```
 
+A `take` that finds nothing available still writes its ticket, empty, so a
+ticket left at that path by an earlier take is not mistaken for this one, and
+exits 1. That is what ends a loop:
+
+```bash
+while muster take 5 -o mine.txt; do
+    for h in $(grep -v '^#' mine.txt); do patch "$h"; done
+    muster done mine.txt
+done
+```
+
+`take --item` is all or nothing. Naming items asks for that set, so if any of
+them is held, done or not in the pool, none is taken: each refusal is named,
+the ticket is written empty and the exit status is 1.
+
 ## Finishing late
 
 If your lease lapsed while you were working, someone else may already hold
@@ -95,6 +110,9 @@ pool,total,done,held,available,done_pct,stuck
 muster.csv,40,12,3,25,30.00,1
 ```
 
+The row goes to stdout in place of the page, which is not printed beside it;
+the exit status is the one the page would have given.
+
 ## Sharing a pool between machines
 
 The pool is one file. Put it on a shared filesystem and workers on any
@@ -141,9 +159,14 @@ A hand-written list of names, or `--item`, works too. With no lease line there
 is nothing to check a completion against, so `done` accepts it quietly.
 `release` does not: without a ticket the holder recorded on the row decides,
 so releasing an item somebody else still holds is refused rather than done
-silently -- that is the one thing the lease exists to prevent. Name yourself
-with `--as` if that is who took it, or use `reset`, which puts an item back
-regardless of who holds it.
+silently -- that is the one thing the lease exists to prevent.
+
+Without `--as`, an item held by your user on this host counts as yours. The
+default holder is `user@host:pid`, and the pid is the one of the `take` that
+recorded it, which no later command can share, so it is the user and host
+that are compared. With `--as`, the holder must match it exactly; a holder
+that was named with `--as` at `take` needs the same `--as` to release. Or use
+`reset`, which puts an item back regardless of who holds it.
 
 ## Naming items, and writing a list of them
 
@@ -187,9 +210,28 @@ hostnames, paths and ticket numbers all work.
 | Code | Meaning |
 |---|---|
 | `0` | nothing wrong |
-| `1` | something worth seeing: a conflict, an unknown item, a stuck item |
+| `1` | something worth seeing: a conflict, an unknown item, a stuck item, a take that took nothing |
 | `2` | usage error, or the pool could not be locked |
 
 `muster status` exiting 1 on a stuck item makes it usable as a cron check.
 An expired lease going back in the pile is routine and is reported in the
 page rather than in the exit code.
+
+`--quiet` drops the one-line summaries on stderr (`took 10 item(s)...`) and
+nothing else: the ticket, the rows, a `CONFLICT` or `not taken` line and the
+exit status are the same with it or without it.
+
+## Environment
+
+Each variable stands in for its flag; the flag, when given, replaces it.
+
+| Variable | Flag | Default |
+|---|---|---|
+| `MUSTER_POOL` | `--pool` | `muster.csv` here |
+| `MUSTER_LEASE` | `--lease` | `1h` |
+| `MUSTER_AS` | `--as` | `user@host:pid` |
+| `MUSTER_LOCK_TIMEOUT` | `--lock-timeout` | `30` seconds |
+| `MUSTER_STALE_LOCK` | `--stale-lock` | `120` seconds |
+
+A value that is not a number (or, for `MUSTER_LEASE`, not a duration) is
+refused by name, with exit status 2, before anything else runs.

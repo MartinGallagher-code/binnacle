@@ -20,14 +20,22 @@ Options:
   --ssh-cmd CMD      the ssh to use for --ssh                (WHY_SLOW_SSH)
   --interval S       seconds between the two counter snapshots (default 2.0;
                      0 takes a single snapshot and skips every rate rule)
+                                                         (WHY_SLOW_INTERVAL)
   --top N            how many processes to name in the evidence block (3)
-  --min-severity L   info | warn | critical -- hide findings below L
+                                                              (WHY_SLOW_TOP)
+  --min-severity L   info | warn | critical -- print no finding below L.
+                     Printing only: the verdict, CSV, JSON and --exit-code
+                     still count every finding         (WHY_SLOW_MIN_SEVERITY)
   --all              also list the rules that were skipped, and why
-  --quiet            the verdict and the findings, nothing else
-  --boot-window S    how far back a kernel message still counts (3600)
+  --quiet            the verdict, the findings and what to do next, without
+                     the evidence; like --min-severity, printing only
+  --boot-window S    how far back a kernel message still counts, whether it
+                     came from dmesg, the journal or a log file (3600)
+                                                      (WHY_SLOW_BOOT_WINDOW)
   --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
-  --csv [PATH]       findings as CSV (stdout if PATH is - or left out)
-  --json [PATH]      meta + facts + findings + skipped (stdout likewise)
+  --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
+                     out; written to PATH, the report still prints
+  --json [PATH]      meta + facts + findings + skipped, the same way
   --facts            print the fact dictionary and exit
   --from-facts FILE  run the rules against a saved fact file, measuring
                      nothing -- this is how the rules are tested
@@ -40,6 +48,7 @@ Full manual: https://binnacle.readthedocs.io/en/latest/tools/why-slow.html
 """
 
 import argparse
+import calendar
 import csv
 import glob
 import io
@@ -53,11 +62,16 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.13.1"
-PROG = os.path.basename(sys.argv[0]) or "why-slow.py"
+VERSION = "0.14.0"
+# Over --ssh this file arrives on the stdin of `python3 -`, where argv[0]
+# is "-": the heading, the advice and the JSON's meta.tool all named the
+# tool "-".  Read from stdin it is why-slow, whatever it was called here.
+FROM_STDIN = os.path.basename(sys.argv[0]) in ("", "-")
+PROG = "why-slow" if FROM_STDIN else os.path.basename(sys.argv[0])
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
 SEVERITY_ORDER = {CRITICAL: 3, WARN: 2, INFO: 1}
+SEVERITIES = ("info", "warn", "critical")
 
 PROC = "/proc"
 SYS = "/sys"
@@ -98,21 +112,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -124,6 +174,33 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("WHY_SLOW_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default, cast=float):
+    """A number from WHY_SLOW_<name>, refused by name when it is not one.
+
+    argparse checks what is typed on the command line; a value from the
+    environment arrives as a default and is never checked, so
+    WHY_SLOW_TOP=abc was a ValueError traceback -- even for --help, which
+    builds the same parser.
+    """
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("WHY_SLOW_%s is not a number: %r" % (name, v))
+
+
+def _env_choice(name, default, choices):
+    """One of CHOICES from WHY_SLOW_<name>, refused naming them otherwise:
+    argparse's choices= is never applied to a default."""
+    v = _env(name, default)
+    if v not in choices:
+        die("WHY_SLOW_%s is not one of %s: %r"
+            % (name, ", ".join(choices), v))
+    return v
 
 
 # ---------------------------------------------------------------------------
@@ -500,12 +577,75 @@ KERNEL_PATTERNS = {
 }
 
 
-def read_kernel_log(boot_window):
+_MONTHS = dict((m, i + 1) for i, m in enumerate(
+    "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()))
+# The stamps the three sources write, each anchored at the start of the
+# line: a kern.log line also carries the dmesg [seconds] of whatever boot
+# wrote it, and that one must not be read as this boot's.
+_TS_RAW = re.compile(r"^\[\s*(\d+(?:\.\d+)?)\]")
+_TS_CTIME = re.compile(
+    r"^\[[A-Z][a-z]{2} ([A-Z][a-z]{2}) +(\d+) (\d+):(\d+):(\d+) (\d{4})\]")
+_TS_SYSLOG = re.compile(r"^([A-Z][a-z]{2}) +(\d+) (\d+):(\d+):(\d+) ")
+_TS_ISO = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)"
+                     r"(?:[.,]\d+)?(Z|[+-]\d\d:?\d\d)?")
+
+
+def kernel_line_age(line, now, uptime):
+    """Seconds since LINE was logged, or None when it carries no stamp
+    this can read -- such a line is kept, since dropping it could hide
+    the one OOM kill that explains the box.
+
+    `dmesg` prints seconds since boot, `dmesg -T` and syslog print local
+    time, and rsyslog's newer default prints ISO 8601 with an offset.
+    """
+    m = _TS_RAW.match(line)
+    if m:
+        return None if uptime is None else uptime - float(m.group(1))
+    try:
+        m = _TS_CTIME.match(line)
+        if m and m.group(1) in _MONTHS:
+            return now - time.mktime((
+                int(m.group(6)), _MONTHS[m.group(1)], int(m.group(2)),
+                int(m.group(3)), int(m.group(4)), int(m.group(5)),
+                0, 0, -1))
+        m = _TS_ISO.match(line)
+        if m:
+            parts = tuple(int(g) for g in m.groups()[:6])
+            tz = m.group(7)
+            if not tz:
+                return now - time.mktime(parts + (0, 0, -1))
+            off = 0
+            if tz != "Z":
+                hh, mm = int(tz[1:3]), int(tz[-2:])
+                off = (hh * 3600 + mm * 60) * (1 if tz[0] == "+" else -1)
+            return now - (calendar.timegm(parts + (0, 0, 0)) - off)
+        m = _TS_SYSLOG.match(line)
+        if m and m.group(1) in _MONTHS:
+            # No year in a syslog stamp: this year, unless that puts the
+            # line in the future, in which case it was written last year.
+            year = time.localtime(now).tm_year
+            for y in (year, year - 1):
+                t = time.mktime((y, _MONTHS[m.group(1)], int(m.group(2)),
+                                 int(m.group(3)), int(m.group(4)),
+                                 int(m.group(5)), 0, 0, -1))
+                if t <= now + 86400:
+                    return now - t
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def read_kernel_log(boot_window, uptime=None):
     """dmesg, then journalctl -k, then the on-disk kernel log.
 
     Losing this is the single biggest thing a non-root run gives up, so
     the failure is reported rather than silently treated as "nothing
     found" -- which would read as an all-clear.
+
+    BOOT_WINDOW applies to every source.  It used to reach only the
+    journalctl fallback, so dmesg counted every line since boot and the
+    log files their last 500 KB: an OOM kill from last month was reported
+    as today's.
     """
     text = None
     source = None
@@ -531,7 +671,11 @@ def read_kernel_log(boot_window):
         return None
     found = {"oom": [], "io_error": [], "throttle": [], "limit": [],
              "source": source}
+    now = time.time()
     for line in text.splitlines():
+        age = kernel_line_age(line, now, uptime)
+        if age is not None and age > boot_window:
+            continue
         for key in ("oom", "io_error", "throttle", "limit"):
             if KERNEL_PATTERNS[key].search(line):
                 found[key].append(line.strip()[:200])
@@ -898,7 +1042,7 @@ def collect_facts(interval, top_n, boot_window):
             f[pct] = lim[used] * 100.0 / lim[ceiling]
 
     # --- kernel log, units, thermal ---
-    klog = read_kernel_log(boot_window)
+    klog = read_kernel_log(boot_window, f["sys.uptime_s"])
     f["kern.available"] = klog is not None
     f["kern.source"] = klog["source"] if klog else None
     f["kern.oom"] = klog["oom"] if klog else None
@@ -931,7 +1075,7 @@ def collect_facts(interval, top_n, boot_window):
 # nothing wrong).  That split is what lets --from-facts reproduce any
 # diagnosis exactly.
 
-Rule = namedtuple("Rule", "id title needs level say fix why")
+Rule = namedtuple("Rule", "id title needs level say fix why fires")
 
 MISSING_REASONS = {
     "psi.cpu.some10": "no /proc/pressure -- kernel < 4.20 or CONFIG_PSI=n",
@@ -1009,10 +1153,13 @@ def _biggest_proc(f):
 RULES = []
 
 
-def rule(rid, title, needs, why):
+def rule(rid, title, needs, why, fires):
+    """Register a rule.  FIRES states its thresholds in words for --rules
+    and --explain: the help promised them, and a reader deciding whether
+    a WARN matters needs the line it crossed."""
     def deco(fn):
         level, say, fix = fn()
-        RULES.append(Rule(rid, title, needs, level, say, fix, why))
+        RULES.append(Rule(rid, title, needs, level, say, fix, why, fires))
         return fn
     return deco
 
@@ -1021,7 +1168,9 @@ def rule(rid, title, needs, why):
 @rule("CPU_SATURATED", "cpu saturated",
       ("cpu.load1", "cpu.count", "cpu.busy_pct"),
       "Load per core with the CPU actually busy and not waiting on disk: "
-      "real demand for compute rather than a queue behind something else.")
+      "real demand for compute rather than a queue behind something else.",
+      fires="while busy >= 85% and iowait < 15%: WARN at a load of 1.5 per "
+            "core, CRITICAL at 4")
 def _cpu_saturated():
     def level(f):
         per = f["cpu.load1"] / max(1, f["cpu.count"])
@@ -1051,7 +1200,8 @@ def _cpu_saturated():
 # 2 ------------------------------------------------------------------------
 @rule("CPU_STEAL", "hypervisor stealing cpu", ("cpu.steal_pct",),
       "Steal time is CPU the hypervisor gave to someone else. No amount of "
-      "tuning inside the guest can recover it.")
+      "tuning inside the guest can recover it.",
+      fires="time stolen by the hypervisor: WARN >= 5%, CRITICAL >= 15%")
 def _cpu_steal():
     def level(f):
         if f["cpu.steal_pct"] >= 15:
@@ -1074,7 +1224,8 @@ def _cpu_steal():
 # 3 ------------------------------------------------------------------------
 @rule("PSI_CPU", "tasks waiting for cpu", ("psi.cpu.some10",),
       "Pressure stall information counts real contention directly, unlike "
-      "load average which also counts uninterruptible sleepers.")
+      "load average which also counts uninterruptible sleepers.",
+      fires="CPU pressure (some, avg10): WARN >= 20%, CRITICAL >= 50%")
 def _psi_cpu():
     def level(f):
         if f["psi.cpu.some10"] >= 50:
@@ -1097,7 +1248,9 @@ def _psi_cpu():
 # 4 ------------------------------------------------------------------------
 @rule("IO_STALL", "stalled on disk", ("psi.io.full10",),
       "psi.io.full means every task was blocked on I/O at once -- the whole "
-      "box stopped, not just one process.")
+      "box stopped, not just one process.",
+      fires="I/O pressure: WARN at some avg10 >= 20%, CRITICAL at full "
+            "avg10 >= 10%")
 def _io_stall():
     def level(f):
         if f["psi.io.full10"] >= 10:
@@ -1134,7 +1287,9 @@ def _io_stall():
 @rule("DISK_SATURATED", "disk at its limit",
       ("disk.busiest_util_pct", "disk.busiest_await_ms"),
       "A device at high utilisation with a long service time is at its "
-      "physical limit; that is not a tuning problem.")
+      "physical limit; that is not a tuning problem.",
+      fires="busiest disk >= 90% utilised: WARN at await >= 20ms, CRITICAL "
+            "at >= 100ms")
 def _disk_saturated():
     def level(f):
         u, a = f["disk.busiest_util_pct"], f["disk.busiest_await_ms"]
@@ -1162,7 +1317,8 @@ def _disk_saturated():
 # 6 ------------------------------------------------------------------------
 @rule("MEM_EXHAUSTED", "memory exhausted", ("mem.available_pct",),
       "MemAvailable is the honest figure: it accounts for reclaimable cache, "
-      "unlike the 'free' column which always looks alarming and never is.")
+      "unlike the 'free' column which always looks alarming and never is.",
+      fires="MemAvailable: WARN <= 10% of RAM, CRITICAL <= 5%")
 def _mem_exhausted():
     def level(f):
         if f["mem.available_pct"] <= 5:
@@ -1193,7 +1349,9 @@ def _mem_exhausted():
 @rule("SWAP_THRASH", "swap thrashing",
       ("mem.pswpin_per_s", "mem.pswpout_per_s"),
       "Sustained paging makes everything slow, including processes that "
-      "never allocate -- so it must outrank the CPU number it causes.")
+      "never allocate -- so it must outrank the CPU number it causes.",
+      fires="pages swapped in+out: WARN >= 1000/s; CRITICAL >= 10000/s or "
+            "memory pressure (full, avg10) >= 10%")
 def _swap_thrash():
     def level(f):
         rate = f["mem.pswpin_per_s"] + f["mem.pswpout_per_s"]
@@ -1225,7 +1383,9 @@ def _swap_thrash():
 # 8 ------------------------------------------------------------------------
 @rule("OOM_KILLS", "kernel killed something", ("kern.oom",),
       "An OOM kill removes a process without the application knowing why; "
-      "the failures it causes look unrelated and are debugged for hours.")
+      "the failures it causes look unrelated and are debugged for hours.",
+      fires="CRITICAL on any OOM kill in the kernel log within "
+            "--boot-window")
 def _oom_kills():
     def level(f):
         return CRITICAL if f["kern.oom"] else None
@@ -1246,7 +1406,9 @@ def _oom_kills():
 # 9 ------------------------------------------------------------------------
 @rule("CGROUP_MEM", "at your cgroup memory limit", ("cg.mem_pct",),
       "A container at its own limit is out of memory even when the host has "
-      "hundreds of free gigabytes. The host's numbers are a distraction.")
+      "hundreds of free gigabytes. The host's numbers are a distraction.",
+      fires="the cgroup's memory: WARN >= 90% of its limit; CRITICAL >= 98% "
+            "or once memory.events counts a max")
 def _cgroup_mem():
     def level(f):
         if f["cg.mem_pct"] >= 98 or _g(f, "cg.mem_events_max", 0) > 0:
@@ -1274,7 +1436,8 @@ def _cgroup_mem():
 # 10 -----------------------------------------------------------------------
 @rule("CGROUP_THROTTLED", "cpu throttled by quota", ("cg.throttled_pct",),
       "CFS throttling stops the cgroup dead until the next period. It shows "
-      "up as latency spikes on a box that looks idle.")
+      "up as latency spikes on a box that looks idle.",
+      fires="CPU periods throttled: WARN >= 10%, CRITICAL >= 40%")
 def _cgroup_throttled():
     def level(f):
         if f["cg.throttled_pct"] >= 40:
@@ -1300,7 +1463,9 @@ def _cgroup_throttled():
 @rule("CPU_QUOTA_VS_NPROC", "thread pools sized from the wrong number",
       ("cg.cpu_quota_cores", "cpu.count"),
       "Runtimes size their pools from nproc, which reports the host's cores, "
-      "not the cgroup's quota. The mismatch causes constant throttling.")
+      "not the cgroup's quota. The mismatch causes constant throttling.",
+      fires="WARN when the CPUs visible are 4 or more times the cgroup's "
+            "quota")
 def _quota_vs_nproc():
     def level(f):
         q = f["cg.cpu_quota_cores"]
@@ -1325,7 +1490,8 @@ def _quota_vs_nproc():
 # 12 -----------------------------------------------------------------------
 @rule("FS_FULL", "filesystem full", ("fs.fullest_pct",),
       "A full filesystem makes everything that logs or caches fail at once, "
-      "which presents as a hundred unrelated bugs.")
+      "which presents as a hundred unrelated bugs.",
+      fires="fullest filesystem: WARN >= 95%, CRITICAL >= 99%")
 def _fs_full():
     def level(f):
         if f["fs.fullest_pct"] >= 99:
@@ -1349,7 +1515,8 @@ def _fs_full():
 # 13 -----------------------------------------------------------------------
 @rule("FS_INODES", "out of inodes", ("fs.worst_inode_pct",),
       "Inode exhaustion looks like a full disk to applications while df "
-      "shows plenty of free space, so it is missed for hours.")
+      "shows plenty of free space, so it is missed for hours.",
+      fires="worst inode use: WARN >= 90%, CRITICAL >= 95%")
 def _fs_inodes():
     def level(f):
         if f["fs.worst_inode_pct"] >= 95:
@@ -1377,7 +1544,9 @@ def _fs_inodes():
 # 14 -----------------------------------------------------------------------
 @rule("IO_ERRORS", "disk hardware errors", ("kern.io_errors",),
       "I/O errors in the kernel log mean failing hardware or a disappearing "
-      "remote filesystem. No tuning applies.")
+      "remote filesystem. No tuning applies.",
+      fires="CRITICAL on any I/O error line in the kernel log within "
+            "--boot-window")
 def _io_errors():
     def level(f):
         return CRITICAL if f["kern.io_errors"] else None
@@ -1398,7 +1567,9 @@ def _io_errors():
 @rule("DSTATE_PROCS", "processes stuck in uninterruptible sleep",
       ("proc.dstate", "cpu.count"),
       "D-state processes cannot be killed and do not consume CPU; they are "
-      "waiting on a device or a mount that stopped answering.")
+      "waiting on a device or a mount that stopped answering.",
+      fires="processes in D state: WARN at 3, CRITICAL at the CPU count (4 "
+            "at least)")
 def _dstate():
     def level(f):
         n = len(f["proc.dstate"])
@@ -1427,7 +1598,9 @@ def _dstate():
 @rule("THERMAL_THROTTLE", "cpu clocked down",
       ("therm.cur_ghz", "therm.max_ghz", "cpu.busy_pct"),
       "A busy CPU running far below its rated clock is throttling; you are "
-      "paying for silicon you are not getting.")
+      "paying for silicon you are not getting.",
+      fires="WARN while busy >= 70% and the clock is below 70% of its "
+            "maximum")
 def _thermal():
     def level(f):
         if f["cpu.busy_pct"] < 70:
@@ -1453,7 +1626,8 @@ def _thermal():
 @rule("NET_DROPS", "network interface dropping packets",
       ("net.worst_drop_pct",),
       "Drops at the interface mean the ring buffer or the CPU draining it "
-      "cannot keep up; TCP hides this as latency.")
+      "cannot keep up; TCP hides this as latency.",
+      fires="worst interface's drop rate: WARN >= 0.01%, CRITICAL >= 1%")
 def _net_drops():
     def level(f):
         if f["net.worst_drop_pct"] >= 1:
@@ -1481,7 +1655,8 @@ def _net_drops():
 @rule("LISTEN_OVERFLOW", "accept queue overflowing",
       ("net.listen_overflows_per_s",),
       "An overflowing accept queue drops new connections silently; the "
-      "client sees a timeout with nothing in any server log.")
+      "client sees a timeout with nothing in any server log.",
+      fires="WARN on any accept queue overflow during the sample")
 def _listen_overflow():
     def level(f):
         return WARN if f["net.listen_overflows_per_s"] > 0 else None
@@ -1502,7 +1677,8 @@ def _listen_overflow():
 # 19 -----------------------------------------------------------------------
 @rule("TCP_RETRANS", "tcp retransmitting", ("net.tcp_retrans_pct",),
       "Retransmits mean segments are being lost between here and the peer; "
-      "throughput collapses long before the loss rate looks alarming.")
+      "throughput collapses long before the loss rate looks alarming.",
+      fires="segments retransmitted: WARN >= 2%, CRITICAL >= 5%")
 def _tcp_retrans():
     def level(f):
         if f["net.tcp_retrans_pct"] >= 5:
@@ -1525,7 +1701,8 @@ def _tcp_retrans():
 # 20 -----------------------------------------------------------------------
 @rule("FORK_STORM", "fork storm", ("cpu.forks_per_s",),
       "A high process creation rate is almost always a retry loop or "
-      "overlapping cron jobs, and it starves everything else.")
+      "overlapping cron jobs, and it starves everything else.",
+      fires="processes created: WARN >= 200/s, CRITICAL >= 1000/s")
 def _fork_storm():
     def level(f):
         if f["cpu.forks_per_s"] >= 1000:
@@ -1548,7 +1725,8 @@ def _fork_storm():
 # 21 -----------------------------------------------------------------------
 @rule("SYSTEMD_FAILED", "failed units", ("sys.failed_units",),
       "A failed unit is a service that is not doing its job; a failed time "
-      "sync in particular makes every timestamp on the box a lie.")
+      "sync in particular makes every timestamp on the box a lie.",
+      fires="WARN on any failed systemd unit")
 def _failed_units():
     def level(f):
         return WARN if f["sys.failed_units"] else None
@@ -1573,7 +1751,9 @@ def _failed_units():
 @rule("GOVERNOR", "powersave governor on a busy box",
       ("therm.governor", "cpu.busy_pct"),
       "The powersave governor costs 20-30% on server workloads and is a "
-      "common default on machines that were never tuned.")
+      "common default on machines that were never tuned.",
+      fires="INFO when the governor is powersave or conservative while busy "
+            ">= 30%")
 def _governor():
     def level(f):
         if f["therm.governor"] in ("powersave", "conservative") and \
@@ -1595,7 +1775,8 @@ def _governor():
 # 23 -----------------------------------------------------------------------
 @rule("ENTROPY", "entropy pool low", ("sys.entropy",),
       "A drained entropy pool blocks getrandom(), which presents only as "
-      "'TLS handshakes are slow' and nothing else.")
+      "'TLS handshakes are slow' and nothing else.",
+      fires="WARN below 200 bits of entropy, on kernels older than 5.6 only")
 def _entropy():
     def level(f):
         kern = _g(f, "sys.kernel", "") or ""
@@ -1630,7 +1811,9 @@ def _entropy():
 @rule("LIMIT_HITS", "a kernel limit was actually hit", ("kern.limit_hits",),
       "A table that filled an hour ago is invisible to any ratio measured "
       "now: it drains, and the only evidence left is the line the kernel "
-      "wrote at the time.")
+      "wrote at the time.",
+      fires="CRITICAL on any table-full line in the kernel log within "
+            "--boot-window")
 def _limit_hits():
     def level(f):
         return CRITICAL if f["kern.limit_hits"] else None
@@ -1655,7 +1838,8 @@ def _limit_hits():
       ("lim.conntrack_pct",),
       "A full conntrack table makes the kernel drop new connections while "
       "every rate on the box still looks healthy, and the only symptom is "
-      "clients timing out.")
+      "clients timing out.",
+      fires="conntrack entries: WARN >= 75% of the maximum, CRITICAL >= 90%")
 def _conntrack_full():
     def level(f):
         if f["lim.conntrack_pct"] >= 90:
@@ -1686,7 +1870,8 @@ def _conntrack_full():
       ("lim.fd_pct",),
       "Out of descriptors, every accept() and open() fails at once, across "
       "every process on the box, and the errors name the victim rather than "
-      "the cause.")
+      "the cause.",
+      fires="open files: WARN >= 75% of file-max, CRITICAL >= 90%")
 def _fd_exhaustion():
     def level(f):
         if f["lim.fd_pct"] >= 90:
@@ -1715,7 +1900,8 @@ def _fd_exhaustion():
       ("lim.pid_pct",),
       "At pid_max, fork() fails for everything including the shell you "
       "would use to fix it, so this is worth seeing while it is still a "
-      "ratio.")
+      "ratio.",
+      fires="tasks: WARN >= 75% of pid_max, CRITICAL >= 90%")
 def _pid_exhaustion():
     def level(f):
         if f["lim.pid_pct"] >= 90:
@@ -1741,7 +1927,8 @@ def _pid_exhaustion():
 # 28 -----------------------------------------------------------------------
 @rule("CGROUP_PIDS", "at your cgroup task limit", ("cg.pids_pct",),
       "A container at its own TasksMax cannot fork while the host has "
-      "thousands of free slots -- the host's numbers say nothing about it.")
+      "thousands of free slots -- the host's numbers say nothing about it.",
+      fires="the cgroup's tasks: WARN >= 85% of pids.max, CRITICAL >= 95%")
 def _cgroup_pids():
     def level(f):
         if f["cg.pids_pct"] >= 95:
@@ -1769,7 +1956,9 @@ def _cgroup_pids():
       ("lim.ephemeral_pct",),
       "A client that has consumed its local port range cannot open an "
       "outbound connection at all, and the failure surfaces as 'cannot "
-      "assign requested address' rather than anything about ports.")
+      "assign requested address' rather than anything about ports.",
+      fires="TIME_WAIT sockets: WARN >= 70% of the local port range, "
+            "CRITICAL >= 90%")
 def _ephemeral_ports():
     def level(f):
         if f["lim.ephemeral_pct"] >= 90:
@@ -1798,7 +1987,8 @@ def _ephemeral_ports():
 @rule("ARP_TABLE_FULL", "neighbour table filling", ("lim.arp_pct",),
       "Past gc_thresh3 the kernel drops entries it still needs, so hosts on "
       "the local network become intermittently unreachable in a pattern "
-      "that looks exactly like a flapping switch.")
+      "that looks exactly like a flapping switch.",
+      fires="neighbour entries: WARN >= 75% of gc_thresh3, CRITICAL >= 90%")
 def _arp_table():
     def level(f):
         if f["lim.arp_pct"] >= 90:
@@ -1823,6 +2013,36 @@ def _arp_table():
     return level, say, fix
 
 
+# 31 -----------------------------------------------------------------------
+# The kernel's thermal lines were always collected and never judged.  They
+# matter because THERMAL_THROTTLE sees only the clock during the sample: a
+# CPU that overheated twenty minutes ago is back at full speed now, and the
+# line the kernel wrote is the only witness to the slow spell.
+@rule("THERMAL_EVENTS", "kernel logged thermal throttling",
+      ("kern.throttle",),
+      "A CPU over its temperature limit is clocked down until it cools; "
+      "by the time anyone looks it may be back at full speed, so the "
+      "kernel's own line is the evidence.",
+      fires="WARN on any thermal throttling line in the kernel log within "
+            "--boot-window")
+def _thermal_events():
+    def level(f):
+        return WARN if f["kern.throttle"] else None
+
+    def say(f):
+        n = len(f["kern.throttle"])
+        return ("%d thermal throttling line%s in the kernel log"
+                % (n, "" if n == 1 else "s"))
+
+    def fix(f):
+        return ("Most recent: %s.  While it lasted the CPU ran below its "
+                "rated clock, so everything on the box was slower than the "
+                "hardware allows.  Check fans, airflow and dust, and the "
+                "BIOS power profile; `sensors` shows the temperatures now."
+                % f["kern.throttle"][-1][:160])
+    return level, say, fix
+
+
 # ---------------------------------------------------------------------------
 # Running the rules
 # ---------------------------------------------------------------------------
@@ -1844,7 +2064,8 @@ VERDICT_PRECEDENCE = [
     "CPU_STEAL", "DISK_SATURATED", "IO_STALL",
     "DSTATE_PROCS", "CGROUP_THROTTLED", "NET_DROPS", "LISTEN_OVERFLOW",
     "TCP_RETRANS", "CPU_SATURATED", "PSI_CPU", "FORK_STORM",
-    "THERMAL_THROTTLE", "CPU_QUOTA_VS_NPROC", "SYSTEMD_FAILED",
+    "THERMAL_THROTTLE", "THERMAL_EVENTS", "CPU_QUOTA_VS_NPROC",
+    "SYSTEMD_FAILED",
     "GOVERNOR", "ENTROPY",
 ]
 
@@ -1855,7 +2076,8 @@ Finding = namedtuple("Finding", "rule severity say fix")
 NOTHING_CHECKED = Rule("NOTHING_CHECKED", "nothing could be checked", (),
                        None, None, None,
                        "Every rule was skipped for want of the facts it "
-                       "needs, so the run says nothing about the machine.")
+                       "needs, so the run says nothing about the machine.",
+                       "when every rule was skipped")
 
 
 def missing_reason(f, key):
@@ -1884,7 +2106,12 @@ def evaluate(facts):
             continue
         findings.append(Finding(r, sev, r.say(facts), r.fix(facts)))
 
-    findings.sort(key=lambda x: (-SEVERITY_ORDER[x.severity],
+    # Cause before symptom, whatever their severities: a box swapping at
+    # WARN is CPU-saturated at CRITICAL *because* it swaps, and sorting by
+    # severity first made the symptom the verdict -- the exact mistake the
+    # precedence table exists to prevent.  Only INFO stays behind, since
+    # an observation is never the reason a box is slow.
+    findings.sort(key=lambda x: (x.severity == INFO,
                                  VERDICT_PRECEDENCE.index(x.rule.id)
                                  if x.rule.id in VERDICT_PRECEDENCE else 99))
     return findings, skipped, passed
@@ -1945,7 +2172,23 @@ def verdict_line(findings, facts):
                           "looks exactly like a flapping switch.",
     }
     return consequences.get(top.rule.id,
-                            "%s: %s" % (top.rule.title.capitalize(), top.say))
+                            "%s: %s" % (_sentence_case(top.rule.title),
+                                        top.say))
+
+
+# Titles are written in lower case for the findings table; the verdict
+# starts a sentence, and str.capitalize() lowered everything after the
+# first letter -- "Cpu saturated", "Tcp retransmitting".
+_ACRONYMS = {"cpu": "CPU", "tcp": "TCP", "io": "I/O", "oom": "OOM",
+             "pid": "PID", "fd": "FD", "arp": "ARP"}
+
+
+def _sentence_case(title):
+    words = title.split(" ")
+    words = [_ACRONYMS.get(w, w) for w in words]
+    if words and words[0] and words[0][0].islower():
+        words[0] = words[0][0].upper() + words[0][1:]
+    return " ".join(words)
 
 
 # ---------------------------------------------------------------------------
@@ -2008,7 +2251,7 @@ def render_human(facts, findings, skipped, passed, args, C):
     for f in shown:
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
-        out.append("  %s  %-22s %s" % (tag, f.rule.title, f.say))
+        out.append(_finding_line(tag, f.rule.title, f.say))
     if passed and not args.quiet:
         titles = sorted(set(r.title for r in passed))
         names = ", ".join(titles[:6])
@@ -2017,8 +2260,8 @@ def render_human(facts, findings, skipped, passed, args, C):
         out.append("  %s        %s" % (C.dim("ok"), C.dim(_wrap(names, 12))))
     if skipped and (args.all or not facts.get("kern.available", True)):
         for r, why in skipped if args.all else []:
-            out.append("  %s   %-22s %s" % (C.dim("skipped"), r.title,
-                                            C.dim(why)))
+            out.append(_finding_line(C.dim("skipped") + " ", r.title, why,
+                                     C.dim))
         if not args.all:
             out.append("  %s   %s"
                        % (C.dim("skipped"),
@@ -2075,22 +2318,42 @@ def render_human(facts, findings, skipped, passed, args, C):
             "network between them."
             % (facts.get("cpu.load1", "?"), ncpu or 0), 4))
         out.append("")
-        out.append("    %s" % _wrap(
-            "resolve <the name it looks up>         (is it DNS?)", 4))
-        out.append("    %s" % _wrap(
-            "netmesh check <this host> <the peer>   (is it the network?)",
-            4))
-        out.append("    %s" % _wrap(
-            "logtriage /var/log/syslog              (what changed?)", 4))
+        # Laid out by hand and short enough not to wrap: _wrap would
+        # collapse the spaces that line the questions up.
+        out.append("    resolve <the name it looks up>         (is it DNS?)")
+        out.append("    netmesh check <this host> <the peer>   "
+                   "(is it the network?)")
+        out.append("    logtriage /var/log/syslog              "
+                   "(what changed?)")
     else:
         for f in shown[:4]:
             out.append("    * %s" % _wrap(f.fix, 6))
         if facts.get("sample.interval_s", 0) and \
                 facts["sample.interval_s"] < 5:
-            out.append("    * Confirm before acting: %s --interval 10"
-                       % PROG)
+            # Over --ssh there is no command line here to repeat: the run
+            # came in on stdin, and the one to rerun is on the other side.
+            out.append("    * Confirm before acting: %s"
+                       % ("rerun with --interval 10" if FROM_STDIN
+                          else "%s --interval 10" % PROG))
     out.append("")
     return "\n".join(out)
+
+
+def _finding_line(tag, title, detail, style=None, title_width=22):
+    """`  TAG  title  detail`, with the detail wrapped at its own column.
+
+    A title as long as its column ran into the detail with one space
+    between them, and a long detail ran on past the edge of the report.
+    Such a title now has its line to itself and the detail starts under
+    the others.
+    """
+    col = 2 + 8 + 2 + title_width + 1
+    body = _wrap(detail, col)
+    if style:
+        body = style(body)
+    if len(title) >= title_width:
+        return "  %s  %s\n%s%s" % (tag, title, " " * col, body)
+    return "  %s  %-*s %s" % (tag, title_width, title, body)
 
 
 def _wrap(text, indent, width=76):
@@ -2168,14 +2431,15 @@ def build_parser():
     p.add_argument("--ssh", metavar="HOST")
     p.add_argument("--ssh-cmd", default=_env("SSH", "ssh"), metavar="CMD")
     p.add_argument("--interval", type=float,
-                   default=float(_env("INTERVAL", 2.0)))
-    p.add_argument("--top", type=int, default=int(_env("TOP", 3)))
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
-                   choices=["info", "warn", "critical"])
+                   default=_env_num("INTERVAL", 2.0))
+    p.add_argument("--top", type=int, default=_env_num("TOP", 3, int))
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY", "info", SEVERITIES),
+                   choices=SEVERITIES)
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--boot-window", type=float,
-                   default=float(_env("BOOT_WINDOW", 3600)))
+                   default=_env_num("BOOT_WINDOW", 3600.0))
     p.add_argument("--exit-code", action="store_true")
     p.add_argument("--csv", nargs="?", const="", metavar="PATH")
     p.add_argument("--json", nargs="?", const="", metavar="PATH")
@@ -2195,6 +2459,7 @@ def cmd_rules():
     for r in RULES:
         log_out.append("%-22s %s" % (r.id, r.title))
         log_out.append("    needs: %s" % ", ".join(r.needs))
+        log_out.append("    fires: %s" % _wrap(r.fires, 11))
         log_out.append("    %s" % _wrap(r.why, 4))
         log_out.append("")
     sys.stdout.write("\n".join(log_out))
@@ -2204,9 +2469,9 @@ def cmd_rules():
 def cmd_explain(rid):
     for r in RULES:
         if r.id == rid.upper():
-            sys.stdout.write("%s -- %s\n\n%s\n\nneeds: %s\n"
+            sys.stdout.write("%s -- %s\n\n%s\n\nneeds: %s\nfires: %s\n"
                              % (r.id, r.title, _wrap(r.why, 0),
-                                ", ".join(r.needs)))
+                                ", ".join(r.needs), _wrap(r.fires, 7)))
             return 0
     die("no such rule: %s  (try --rules)" % rid)
 
@@ -2256,7 +2521,7 @@ def run_remote(host, argv, ssh_cmd):
     return proc.returncode
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     global PROC, SYS, NO_EXEC
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2333,12 +2598,16 @@ def main(argv=None):
                             "rule and the fact it wanted." % PROG)]
 
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(facts, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(facts, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_json(facts, findings, skipped, args.json or None)
-    if args.csv is None and args.json is None:
+        with _WriteGuard(args.json or None) as wg:
+            render_json(facts, findings, skipped, wg.target)
+    # A document on stdout has stdout to itself, so it can be piped; one
+    # written to a file leaves stdout free, and the report goes there as
+    # it would without the flag.  Writing a file used to silence the
+    # report entirely, which the help never said.
+    if args.csv != "" and args.json != "":
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())
         sys.stdout.write(render_human(facts, findings, skipped, passed, args,
@@ -2352,12 +2621,19 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

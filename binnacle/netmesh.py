@@ -25,11 +25,18 @@ Common options (each also has an environment variable):
   --ssh CMD/--scp CMD  transports               (NETMESH_SSH, NETMESH_SCP)
   --reports DIR        where reports land       (NETMESH_REPORTS, default reports)
   --for SECONDS        how long to probe        (check/run, default 30)
-  --pps N              probes per second/pair   (default 10)
-  --size N             probe payload bytes      (default 64)
-  --port N             agent UDP port           (default 5310)
+  --pps N              probes per second/pair   (NETMESH_PPS, default 10)
+  --size N             probe payload bytes      (NETMESH_SIZE, default 64)
+  --port N             agent UDP port           (NETMESH_PORT, default 5310)
+  --mtu-ceiling N      largest path MTU tried   (NETMESH_MTU_CEILING, 9000)
+  --pmtu-every S       re-probe path MTU every  (NETMESH_PMTU_EVERY, 300)
+  --flows N            source ports per pair    (NETMESH_FLOWS, default 1)
+  --hops N             time the first N hops    (NETMESH_HOPS, default off)
+  --overlay FILE       floor-plan results file  (NETMESH_OVERLAY)
+  --json               the summary as JSON on stdout; the report and
+                       progress go to stderr
   --include-self       run an agent here too, with no ssh
-  --dry-run            print the ssh/scp commands instead of running them
+  --dry-run            print each ssh/scp command instead of running it
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/netmesh.html
 """
@@ -53,7 +60,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -235,21 +242,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -258,9 +301,22 @@ class _WriteGuard(object):
         return False
 
 
+# Where log() writes: stdout, unless something else owns stdout.  With
+# --json the summary document is the whole of stdout -- a report printed
+# ahead of it made the output unparseable as JSON -- so the report and the
+# progress lines go to stderr instead (set in _main).
+_LOG_STREAM = [None]
+
+
 def log(msg):
-    sys.stdout.write("%s\n" % msg)
-    sys.stdout.flush()
+    stream = _LOG_STREAM[0] or sys.stdout
+    stream.write("%s\n" % msg)
+    stream.flush()
+
+
+def plural(n, word, many=None):
+    """'1 host', '2 hosts'."""
+    return "%d %s" % (n, word if n == 1 else (many or word + "s"))
 
 
 def fmt_us(us):
@@ -1644,6 +1700,17 @@ class Agent(object):
         new = not os.path.exists(report_path)
         started = time.monotonic()
         end = started + self.duration if self.duration else None
+        # One line in the log, which is what `status` shows beside the pid:
+        # without it a healthy agent's log was empty, and `status` said only
+        # that some process was alive.
+        npeers = len(self.peers) + len(self.ping_peers)
+        log("[%s] %s: probing %s%s, a report every %gs, %s"
+            % (PROG, self.me, plural(npeers, "peer"),
+               " (%d ping-only)" % len(self.ping_peers)
+               if self.ping_peers else "",
+               self.interval,
+               "for %gs" % self.duration if self.duration
+               else "until stopped"))
 
         with _WriteGuard(report_path, appending=True), \
                 io.open(report_path, "a", newline="", encoding="utf-8") as fh:
@@ -1788,6 +1855,8 @@ class Agent(object):
                 self._ping_collect(st)
             self.write_interval(writer, int(time.time()))
             fh.flush()
+        log("[%s] %s: stopped after %gs" % (PROG, self.me,
+                                           round(time.monotonic() - started)))
         return 0
 
 
@@ -1932,7 +2001,10 @@ class Fleet(object):
         for host, (rc, text) in zip(hosts, results):
             if rc != 0:
                 failed.append(host)
-            if quiet and rc == 0:
+            # A dry run's output is the commands, which is the one thing it
+            # is for: quiet, which hides a verb's routine "deployed" and
+            # "12 rows", must not hide them.
+            if quiet and rc == 0 and not self.dry_run:
                 continue
             for line in (text or "").splitlines() or [""]:
                 log("  %-*s  %s" % (width, host, line))
@@ -2104,6 +2176,7 @@ def cmd_gen(args):
            "pmtu_every": "%g" % args.pmtu_every,
            "flows": args.flows, "hops": getattr(args, "hops", 0)}
     hosts, addrs, ports, pingonly, rate = build_mesh(tokens, args.pps, cfg)
+    # write_mesh replaces the file itself, keeping mode, owner and symlink.
     with _WriteGuard(args.mesh):
         write_mesh(args.mesh, hosts, addrs, ports, pingonly, rate, cfg)
     npairs = sum(len(v) for v in rate.values())
@@ -2193,18 +2266,23 @@ def _start(args, fleet, src, flags, staged):
     deployed = set()
 
     def deploy(host):
+        said = []
         rc, out = fleet.sh(host, claim_script(fleet.dir_for(host),
                                               fleet.run_id))
         if rc != 0:
             return rc, out or "could not make %s" % fleet.dir_for(host)
+        said.append(out)
         rc, out = fleet.push(host, [src], os.path.basename(src))
         if rc != 0:
             return rc, "copy agent failed: %s" % out
+        said.append(out)
         rc, out = fleet.push(host, [staged], MESH_NAME)
         if rc != 0:
             return rc, "copy mesh failed: %s" % out
+        said.append(out)
         deployed.add(host)
-        return 0, "deployed"
+        # A dry run's "output" is the three commands it did not run.
+        return 0, "\n".join(said) if fleet.dry_run else "deployed"
 
     failed = fleet.each(deploy, label="deploy", quiet=True,
                         hosts=fleet.agent_hosts())
@@ -2246,6 +2324,11 @@ echo started
     # or a report cleared, in that directory all the same.
     ready = fleet.ours()
     failed = fleet.each(start, label="start", quiet=True, hosts=ready)
+    if fleet.dry_run:
+        # Nothing ran, so nothing is running: "2/2 agents running" after a
+        # dry run told the reader the opposite of what had happened.
+        log("[%s] dry run: no agent was started" % PROG)
+        return 0
     running = len(ready) - failed
     log("[%s] %d/%d agents running" % (PROG, running, len(fleet.agent_hosts())))
     return 1 if failed or len(ready) < len(fleet.agent_hosts()) else 0
@@ -2311,13 +2394,16 @@ def cmd_collect(args, mesh=None, fleet=None, quiet=False):
     mesh = mesh or load_mesh(args.mesh)
     fleet = fleet or Fleet(mesh, args)
     outdir = args.reports
-    os.makedirs(outdir, exist_ok=True)
+    if not fleet.dry_run:
+        os.makedirs(outdir, exist_ok=True)
 
     def fetch(host):
         dest = os.path.join(outdir, "%s.csv" % host)
         rc, out = fleet.pull(host, REPORT_NAME, dest)
         if rc != 0:
             return rc, "no report: %s" % out
+        if fleet.dry_run:
+            return 0, out
         try:
             n = sum(1 for _ in io.open(dest, encoding="utf-8-sig", errors="replace")) - 1
         except OSError:
@@ -2410,6 +2496,9 @@ class PairStat(object):
         self.path_mtu = None
         self.mtu_state = ""
         self.notes = set()
+        # True when the split was withheld because the two ends' row stamps
+        # cannot be lined up -- see build_pairs.
+        self.clock_split = False
 
     # Clamped at zero, as the legs below are.  A window cut out of a run
     # can open on a reply to a probe sent just before it, so a lossless
@@ -2434,9 +2523,15 @@ class PairStat(object):
         return loss_of(self.rx_recv, self.split_recv)
 
     def rank(self):
-        """Worst-first ordering: p99 if we have it, else mean, else loss."""
+        """Worst-first ordering, as WORST PAIRS says it: loss first, as the
+        report prints it (to 0.01%), then p99 -- or the mean, for a ping-
+        only pair, which has no p99.  It used to be p99 + loss x 1e6 under
+        a header that said "ranked by p99", so a pair losing 1% with a
+        400us p99 sat above one at 40ms with no loss and nothing on the
+        page said why.  A pair whose replies all vanished has no p99, and
+        ranking by p99 alone would put the worst pair on the page last."""
         v = self.p99.mean if self.p99.n else (self.avg.mean or 0.0)
-        return (v or 0.0) + (self.loss_pct or 0.0) * 1e6
+        return (round(self.loss_pct or 0.0, 2), v or 0.0)
 
 
 def read_reports(reports_dir):
@@ -2706,11 +2801,28 @@ def build_pairs(rows, spans=None):
         up_from, up_to = spans[dst]
         up_from -= step                        # its first row is one in
         done = set(a for a, _ in matched)
+        counted = len(matched)
         for a in sender:
             if a not in done and (a < up_from or a - step > up_to):
                 ps.split_sent += tx[a][0]
                 ps.split_recv += tx[a][1]
                 ps.rx_recv = ps.rx_recv or 0
+                counted += 1
+        # The stamps are each agent's own wall clock.  A receiver whose
+        # clock runs a minute ahead has rows that line up with none of the
+        # sender's, and the sender's first minute then looks like time the
+        # receiver was not running: 32% forward loss, measured, on a run
+        # that lost nothing.  The sender's own count gives it away -- the
+        # far end cannot have seen fewer probes than came back from it --
+        # so a split that says it did is withheld rather than printed.
+        # One interval's probes of slack is the phase two honest clocks
+        # can leave between matched rows.
+        if ps.rx_recv is not None and counted:
+            slack = ps.split_sent / float(counted) + 1
+            if ps.split_recv - ps.rx_recv > slack:
+                ps.rx_recv = None
+                ps.split_sent = ps.split_recv = 0
+                ps.clock_split = True
     return pairs, sorted(hosts), cpu
 
 
@@ -3375,9 +3487,12 @@ def render_path_spread(recs, factor, top=5, loss_gap=1.0):
     return lines, findings
 
 
-def diagnose(pairs, bad, hosts):
+def diagnose(pairs, bad, addrs=None):
     """Three cheap rules.  Nothing cleverer than this in v1 -- a wrong
-    confident diagnosis is worse than none."""
+    confident diagnosis is worse than none.
+
+    ADDRS is the mesh's name -> address, which is what the third rule
+    groups hosts by; with no mesh it cannot fire."""
     if not bad:
         return []
     out = []
@@ -3398,13 +3513,12 @@ def diagnose(pairs, bad, hosts):
         out.append("Every slow pair ends at %s, so this is %s's ingress -- "
                    "check its NIC, its receive queues and its CPU." % (d, d))
     else:
-        subnets = set()
-        for p in bad:
-            subnets.add((_subnet(p.src, hosts), _subnet(p.dst, hosts)))
-        if len(subnets) == 1 and len(set(subnets.pop())) == 2:
-            out.append("The slow pairs all cross between two groups of hosts, "
-                       "so the path between them is the suspect, not any one "
-                       "machine.")
+        between = _groups_between(bad, healthy, addrs or {})
+        if between:
+            out.append("The slow pairs all cross between %s and %s, while "
+                       "the pairs inside each are fine, so the path between "
+                       "them is the suspect, not any one machine."
+                       % between)
         else:
             out.append("The slow pairs do not share a single source or "
                        "destination, so this looks like the fabric rather "
@@ -3412,8 +3526,52 @@ def diagnose(pairs, bad, hosts):
     return out
 
 
-def _subnet(host, hosts):
-    return host
+def _subnet(host, addrs):
+    """The /24 a host's mesh address is in, as '10.0.1.x', or None.
+
+    This used to return the host's own name, so no two hosts were ever in
+    one group and the rule below could never fire.  The mesh carries the
+    addresses and not the netmask, so a /24 is the guess: the usual size
+    of a rack's or a VLAN's block, and said in the finding, so a reader
+    whose groups are cut differently can see what was grouped."""
+    addr = addrs.get(host, "")
+    if not _is_ipv4(addr):
+        return None
+    return "%s.x" % addr.rsplit(".", 1)[0]
+
+
+def _groups_between(bad, healthy, addrs):
+    """(group, group) when every slow pair runs between the same two
+    groups of hosts -- either way -- and a healthy pair inside one of them
+    shows the hosts themselves are fine; else None.  A host with no
+    numeric address in the mesh puts it out of reach."""
+    crossings = set()
+    for p in bad:
+        a, b = _subnet(p.src, addrs), _subnet(p.dst, addrs)
+        if a is None or b is None or a == b:
+            return None
+        crossings.add(frozenset((a, b)))
+    if len(crossings) != 1:
+        return None
+    groups = sorted(crossings.pop())
+    inside = [p for p in healthy if p.sent
+              and _subnet(p.src, addrs) == _subnet(p.dst, addrs)
+              and _subnet(p.src, addrs) in groups]
+    return tuple(groups) if inside else None
+
+
+def _next_steps(args):
+    """The two places to look once the idle network is cleared."""
+    out = ["      why-slow                       (on the slow host: is it "
+           "the box?)",
+           "      %s run --baseline 20 -- CMD  (latency while CMD loads "
+           "the path)" % PROG]
+    if getattr(args, "reports_temp", None) is not None and \
+            not getattr(args, "keep_mesh", None):
+        # check's mesh is deleted with its temp directory; run needs one.
+        out.append("      (check --keep-mesh mesh.csv keeps this mesh for "
+                   "run)")
+    return out
 
 
 def cmd_summarize(args, mesh=None, fleet=None):
@@ -3425,10 +3583,18 @@ def cmd_summarize(args, mesh=None, fleet=None):
         # is still worth printing, but it is a summary of a partial fleet
         # and must not go out under a clean exit status.
         uncollected = cmd_collect(args, mesh, fleet, quiet=True)
+        if fleet.dry_run:
+            log("[%s] dry run: nothing was collected, so there is nothing "
+                "to summarize" % PROG)
+            return 0
 
     rows = read_reports(args.reports)
     if not rows:
-        die("no rows in %s -- did the agents run?" % args.reports, 1)
+        # check's reports are in a directory of its own that is gone by
+        # the time anyone reads this, so it is not named.
+        die("no rows in %s -- did the agents run?"
+            % ("the reports collected" if getattr(args, "reports_temp", False)
+               else args.reports), 1)
     # Only the span every agent was running: the seconds while the fleet
     # came up and went down are not the network.  `ts` below still spans
     # every row, so the header says how long the reports run, and the
@@ -3460,7 +3626,7 @@ def cmd_summarize(args, mesh=None, fleet=None):
     fwd_seen = sum(p.rx_recv for p in fwd_known)
     fwd_back = sum(p.split_recv for p in fwd_known)
 
-    worst = sorted(measured, key=lambda p: -p.rank())
+    worst = sorted(measured, key=lambda p: p.rank(), reverse=True)
     dur = ""
     if ts:
         dur = fmt_secs(max(max(ts) - min(ts), 1))
@@ -3482,6 +3648,14 @@ def cmd_summarize(args, mesh=None, fleet=None):
                loss_of(fwd_seen, fwd_back)))
     else:
         log("  LOSS       %.2f%% overall" % loss_of(sent, recv))
+    unsplit = [p for p in udp if p.clock_split]
+    if unsplit:
+        log("             %s" % _wrap_text(
+            "No forward/return split for %s: the far end counted fewer "
+            "probes arriving than came back, which only clocks that "
+            "disagree can produce -- the split lines the two ends' rows up "
+            "by their stamps.  `skew` checks the clocks."
+            % plural(len(unsplit), "pair"), 13))
     mtus = [p for p in udp if p.path_mtu]
     if mtus:
         black = [p for p in udp if p.mtu_state == "blackhole"]
@@ -3499,7 +3673,7 @@ def cmd_summarize(args, mesh=None, fleet=None):
 
     # Worst pairs.
     log("")
-    log("  WORST PAIRS (of %d, ranked by p99)" % len(measured))
+    log("  WORST PAIRS (of %d, by loss, then p99)" % len(measured))
     for p in worst[:args.top]:
         loss = p.loss_pct or 0.0
         extra = ""
@@ -3554,7 +3728,8 @@ def cmd_summarize(args, mesh=None, fleet=None):
     if pings:
         log("")
         log("  ONE-SIDED (ping only -- no receiver-side truth)")
-        for p in sorted(pings, key=lambda x: -x.rank())[:args.top]:
+        for p in sorted(pings, key=lambda x: x.rank(),
+                        reverse=True)[:args.top]:
             log("    %-12s -> %-12s avg %-8s max %-8s loss %.2f%%"
                 % (p.src, p.dst, fmt_us(p.avg.mean), fmt_us(p.mx.max),
                    p.loss_pct or 0.0))
@@ -3568,11 +3743,15 @@ def cmd_summarize(args, mesh=None, fleet=None):
     if not bad and not black:
         log("    Every pair is under %s with no meaningful loss: the network "
             "is not your problem." % fmt_us(threshold))
-        log("    If something is still slow, measure load rather than latency:")
-        log("      mx run --for 60           (packets per second)")
-        log("      iperf_orchestrator.sh all (TCP bandwidth)")
+        # Only commands this package or the box itself has: a step naming a
+        # tool that is not installed is a dead end at the moment it is read.
+        log("    If something is still slow, look at the host, then at what "
+            "load does:")
+        for line in _next_steps(args):
+            log(line)
     else:
-        for line in diagnose(pairs, bad, hosts):
+        for line in diagnose(pairs, bad,
+                             mesh.addrs if mesh is not None else None):
             log("    %s" % line)
         if bad:
             w = bad[0] if len(bad) == 1 else max(bad, key=lambda p: p.rank())
@@ -3583,10 +3762,10 @@ def cmd_summarize(args, mesh=None, fleet=None):
                     % (PROG, w.src, w.dst, other.src, other.dst))
             else:
                 log("      %s paths --worst 3" % PROG)
-        log("    If the paths come back clean, the network is not the "
-            "bottleneck -- measure load:")
-        log("      mx run --for 60           (packets per second)")
-        log("      iperf_orchestrator.sh all (TCP bandwidth)")
+        log("    If the paths come back clean, the idle network is not the "
+            "bottleneck:")
+        for line in _next_steps(args):
+            log(line)
     log("")
 
     for note in coalescing_notes(rows, measured):
@@ -3651,8 +3830,8 @@ def cmd_summarize(args, mesh=None, fleet=None):
         _write_grids(args.grid, pairs, hosts)
         log("[%s] grids written to %s/" % (PROG, args.grid))
     if getattr(args, "overlay", None):
-        with _WriteGuard(args.overlay):
-            n = write_overlay(args.overlay, measured, hosts,
+        with _WriteGuard(args.overlay) as wg:
+            n = write_overlay(wg.target, measured, hosts,
                               getattr(args, "overlay_run", None))
         log("[%s] overlay written to %s: %d sample(s) on %d host(s)"
             % (PROG, args.overlay, n, len(hosts)))
@@ -3849,6 +4028,22 @@ def cmd_run(args, mesh=None, fleet=None):
     if rc and not args.keep_going:
         return rc
 
+    if fleet.dry_run:
+        # Nothing is probing: no window to hold open, and no load to run
+        # against it.  Say what would happen, then print the commands the
+        # collect and the stop would send.
+        if baseline:
+            log("[%s] dry run: would probe idle for %s"
+                % (PROG, fmt_secs(baseline)))
+        if load_cmd:
+            log("[%s] dry run: would run, probing all the while: %s"
+                % (PROG, " ".join(shlex.quote(c) for c in load_cmd)))
+        else:
+            log("[%s] dry run: would probe for %s"
+                % (PROG, fmt_secs(args.for_secs)))
+        cmd_summarize(args, mesh, fleet)
+        return cmd_stop(args, mesh, fleet)
+
     split = None
     try:
         if baseline:
@@ -3861,7 +4056,12 @@ def cmd_run(args, mesh=None, fleet=None):
         if load_cmd:
             log("[%s] probing while: %s" % (PROG, " ".join(load_cmd)))
             try:
-                child = subprocess.Popen(load_cmd)
+                # With --json, stdout is the summary document's alone, so
+                # what the load prints goes where the report does.
+                child = subprocess.Popen(
+                    load_cmd,
+                    stdout=(sys.stderr.fileno()
+                            if _LOG_STREAM[0] is sys.stderr else None))
             except OSError as exc:
                 cmd_stop(args, mesh, fleet)
                 die("cannot run %s: %s" % (load_cmd[0], exc))
@@ -3895,14 +4095,18 @@ def cmd_check(args):
         die("check needs at least two hosts (or one plus --include-self)")
     workdir = tempfile.mkdtemp(prefix="netmesh-")
     args.mesh = os.path.join(workdir, MESH_NAME)
+    args.reports_temp = not args.reports_given
     args.reports = args.reports if args.reports_given else \
         os.path.join(workdir, "reports")
+    # The same run config gen writes.  hops was left out of this one, so
+    # `check --hops 8` and NETMESH_HOPS were accepted and did nothing.
     cfg = {"size": args.size, "port": args.port, "pps": "%g" % args.pps,
            "pmtu": "0" if args.no_pmtu else "1",
            "mtu_ceiling": args.mtu_ceiling,
            "pmtu_every": "%g" % args.pmtu_every,
-           "flows": args.flows}
+           "flows": args.flows, "hops": args.hops}
     hosts, addrs, ports, pingonly, rate = build_mesh(tokens, args.pps, cfg)
+    # write_mesh replaces the file itself, keeping mode, owner and symlink.
     with _WriteGuard(args.mesh):
         write_mesh(args.mesh, hosts, addrs, ports, pingonly, rate, cfg)
     mesh = load_mesh(args.mesh)
@@ -3917,8 +4121,14 @@ def cmd_check(args):
             # is nothing of this run's to summarize
             log("[%s] deployed to no host, so nothing to probe" % PROG)
             return rc or 1
-        log("[%s] probing for %s" % (PROG, fmt_secs(args.for_secs)))
-        time.sleep(args.for_secs + 1.0)
+        if fleet.dry_run:
+            # Nothing is probing, so there is nothing to wait for: say what
+            # would be waited for, then print the collect and the clean.
+            log("[%s] dry run: would probe for %s"
+                % (PROG, fmt_secs(args.for_secs)))
+        else:
+            log("[%s] probing for %s" % (PROG, fmt_secs(args.for_secs)))
+            time.sleep(args.for_secs + 1.0)
         rc = cmd_summarize(args, mesh, fleet) or rc
     except KeyboardInterrupt:
         log("[%s] interrupted" % PROG)
@@ -3952,8 +4162,14 @@ def _trace_script(peer):
 
 
 def parse_hops(text):
-    """Parse tracepath/traceroute output into (hop, addr, rtt_us, mtu)."""
+    """Parse tracepath/traceroute output into (hop, addr, rtt_us, mtu).
+
+    One entry per hop.  tracepath probes the first hop twice, once while it
+    settles the MTU, and prints both lines: read as two, they made a 4-hop
+    route "5 hops" and pushed every later hop one place down the side-by-
+    side comparison.  The first answer with an address is kept."""
     hops = []
+    at = {}
     for line in text.splitlines():
         line = line.rstrip()
         if not line or line.startswith("tracepath") or "no-trace-tool" in line:
@@ -3976,15 +4192,46 @@ def parse_hops(text):
         mm = re.search(r"pmtu\s+(\d+)", rest)
         if mm:
             mtu = mm.group(1)
+        if n in at:
+            i = at[n]
+            if hops[i][1] in ("", "*") and addr not in ("", "*"):
+                hops[i] = (n, addr, rtt, mtu)
+            continue
+        at[n] = len(hops)
         hops.append((n, addr, rtt, mtu))
     return hops
+
+
+def _reached(text):
+    """The address on the line tracepath marks `reached`, or ''."""
+    for line in text.splitlines():
+        if "reached" in line:
+            am = re.search(r"(\d+\.\d+\.\d+\.\d+)", line)
+            if am:
+                return am.group(1)
+    return ""
+
+
+def _dest_addrs(addr, text):
+    """Every address the far end of a trace may show up as: the mesh's own
+    address for it, what that name resolves to here, and the hop tracepath
+    says it reached."""
+    out = set()
+    if _is_ipv4(addr):
+        out.add(addr)
+    else:
+        ip, _ = resolve_addr(addr)
+        if ip:
+            out.add(ip)
+    if _reached(text):
+        out.add(_reached(text))
+    return out
 
 
 def cmd_paths(args, mesh=None, fleet=None):
     mesh = mesh or load_mesh(args.mesh)
     fleet = fleet or Fleet(mesh, args)
     outdir = args.output
-    os.makedirs(outdir, exist_ok=True)
 
     wanted = []
     if args.compare:
@@ -4000,6 +4247,14 @@ def cmd_paths(args, mesh=None, fleet=None):
             die("--compare takes two pairs -- the sick one and a healthy "
                 "one from the same source -- got %d: %s"
                 % (len(wanted), " ".join("%s:%s" % p for p in wanted)))
+        # Two routes that share neither end have nothing in common to line
+        # up: their first hops differ because their sources do, and their
+        # last because their destinations do.
+        (s1, d1), (s2, d2) = wanted
+        if s1 != s2 and d1 != d2:
+            die("--compare's two pairs must share a source (the sick pair "
+                "and a healthy one from the same host) or a destination; "
+                "%s:%s and %s:%s share neither" % (s1, d1, s2, d2))
     elif args.pairs:
         for part in args.pairs.split(","):
             if ":" not in part:
@@ -4012,7 +4267,8 @@ def cmd_paths(args, mesh=None, fleet=None):
         measured = [p for p in pairs.values() if p.sent]
         if not measured:
             die("no measured pairs in %s; run summarize first" % args.reports, 1)
-        for p in sorted(measured, key=lambda x: -x.rank())[:args.worst]:
+        for p in sorted(measured, key=lambda x: x.rank(),
+                        reverse=True)[:args.worst]:
             wanted.append((p.src, p.dst))
 
     for s, d in wanted:
@@ -4021,7 +4277,19 @@ def cmd_paths(args, mesh=None, fleet=None):
         if d not in mesh.addrs:
             die("unknown destination host %r" % d)
 
+    if fleet.dry_run:
+        # The commands, and nothing written: a dry run that left a hops.csv
+        # of "unparsed" routes behind would read later as a real trace.
+        for s, d in wanted:
+            _, out = fleet.sh(s, _trace_script(mesh.addrs[d]), timeout=120)
+            log("  %s -> %s" % (s, d))
+            for line in out.splitlines():
+                log("    %s" % line)
+        return 0
+    os.makedirs(outdir, exist_ok=True)
+
     results = {}
+    dests = {}
     failed = []
 
     def trace(pair):
@@ -4033,8 +4301,8 @@ def cmd_paths(args, mesh=None, fleet=None):
         outs = list(pool.map(trace, wanted))
 
     hops_path = os.path.join(outdir, "hops.csv")
-    with _WriteGuard(hops_path), \
-            io.open(hops_path, "w", newline="", encoding="utf-8") as f:
+    with _WriteGuard(hops_path) as wg, \
+            io.open(wg.target, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["src", "dst", "hop", "addr", "rtt_us", "mtu", "note"])
         for (s, d), (rc, out) in zip(wanted, outs):
@@ -4043,6 +4311,8 @@ def cmd_paths(args, mesh=None, fleet=None):
                 rf.write(out + "\n")
             hops = parse_hops(out) if rc == 0 else []
             results[(s, d)] = hops
+            dests[(s, d)] = _dest_addrs(mesh.addrs[d], out) if rc == 0 \
+                else set()
             if rc != 0:
                 # The trace never ran. "0 hops, unparsed" reads as a route
                 # that answered nothing, which is a fact about the network
@@ -4060,12 +4330,12 @@ def cmd_paths(args, mesh=None, fleet=None):
             for n, addr, rtt, mtu in hops:
                 w.writerow([s, d, n, addr, rtt, mtu, ""])
             log("  %s -> %s: %s  (%s)"
-                % (s, d, note if note else "%d hops" % len(hops), raw))
+                % (s, d, note if note else plural(len(hops), "hop"), raw))
 
     log("[%s] wrote %s" % (PROG, hops_path))
 
     if args.compare:
-        _compare_paths(wanted, results)
+        _compare_paths(wanted, results, dests)
     if failed:
         log("[%s] FAILED to trace from %d of %d: %s"
             % (PROG, len(failed), len(wanted),
@@ -4073,9 +4343,23 @@ def cmd_paths(args, mesh=None, fleet=None):
     return 1 if failed else 0
 
 
-def _compare_paths(wanted, results):
-    """Where do two routes diverge?  That is the whole point of comparing a
-    sick pair against a healthy one from the same source."""
+def _known(addr):
+    """A hop that answered.  `*` is a hop that did not, which is not a
+    different router from whatever the other route shows there."""
+    return addr not in ("", "*")
+
+
+def _compare_paths(wanted, results, dests=None):
+    """Where do two routes part?  That is the whole point of comparing a
+    sick pair against a healthy one.
+
+    Two pairs from one source are lined up from the source, and each
+    route's last hop -- its own destination -- is left out when the
+    destinations differ: they differ by construction, and calling that a
+    divergence sent everyone to look at the far end.  Two pairs into one
+    destination are lined up from the destination instead, and the
+    finding is where they join."""
+    dests = dests or {}
     (s1, d1), (s2, d2) = wanted[0], wanted[1]
     a, b = results.get((s1, d1), []), results.get((s2, d2), [])
     log("")
@@ -4093,58 +4377,153 @@ def _compare_paths(wanted, results):
         log("    host with no tracepath/traceroute is not a route with no "
             "hops in it.")
         return
-    log("    %-28s %-28s" % ("%s -> %s" % (s1, d1), "%s -> %s" % (s2, d2)))
+    from_end = s1 != s2
+    if d1 != d2:
+        a = [h for i, h in enumerate(a)
+             if not (i == len(a) - 1 and h[1] in dests.get((s1, d1), ()))]
+        b = [h for i, h in enumerate(b)
+             if not (i == len(b) - 1 and h[1] in dests.get((s2, d2), ()))]
+    if from_end:
+        # Lined up from the destination: trailing unanswered hops are a
+        # route that did not reach it, and would shift every row.
+        while a and not _known(a[-1][1]):
+            a = a[:-1]
+        while b and not _known(b[-1][1]):
+            b = b[:-1]
     n = max(len(a), len(b))
-    first_diff = None
+    pad_a = n - len(a) if from_end else 0
+    pad_b = n - len(b) if from_end else 0
+    rows = []
     for i in range(n):
-        x = a[i][1] if i < len(a) else ""
-        y = b[i][1] if i < len(b) else ""
-        mark = " "
-        if x != y and first_diff is None and x and y:
-            first_diff = i + 1
-            mark = "*"
-        log("    %2d %-25s %2s %-25s %s"
-            % (i + 1, x or "-", "", y or "-", mark))
-    if first_diff:
-        log("")
-        log("    The routes are identical up to hop %d and diverge there."
-            % (first_diff - 1))
-        log("    That hop is where to look first.")
+        x = a[i - pad_a] if 0 <= i - pad_a < len(a) else None
+        y = b[i - pad_b] if 0 <= i - pad_b < len(b) else None
+        rows.append((x, y))
+    order = range(n - 1, -1, -1) if from_end else range(n)
+    first_diff = None
+    for i in order:
+        x, y = rows[i]
+        if x and y and _known(x[1]) and _known(y[1]) and x[1] != y[1]:
+            first_diff = i
+            break
+    log("    %-28s %-28s" % ("%s -> %s" % (s1, d1), "%s -> %s" % (s2, d2)))
+    for i, (x, y) in enumerate(rows):
+        log("    %2s %-25s %2s %-25s %s"
+            % (x[0] if x else "", (x[1] or "-") if x else "",
+               y[0] if y else "", (y[1] or "-") if y else "",
+               "*" if i == first_diff else ""))
+    log("")
+    if not from_end:
+        if first_diff is not None:
+            x, y = rows[first_diff]
+            if first_diff == 0:
+                log("    %s" % _wrap_text(
+                    "The routes part at the very first hop: %s on one, %s "
+                    "on the other.  That hop is where to look first."
+                    % (x[1], y[1]), 4))
+            else:
+                log("    %s" % _wrap_text(
+                    "The routes are the same up to hop %d (%s) and part "
+                    "after it: %s on one, %s on the other.  That hop is "
+                    "where to look first."
+                    % (first_diff, rows[first_diff - 1][0][1], x[1], y[1]),
+                    4))
+        elif len(a) != len(b):
+            longer = 1 if len(a) > len(b) else 2
+            log("    %s" % _wrap_text(
+                "Every hop they share is the same, but route %d runs %s "
+                "further before it reaches its destination.  They do not "
+                "diverge so much as one of them carries on."
+                % (longer, plural(abs(len(a) - len(b)), "hop")), 4))
+        elif d1 != d2:
+            log("    %s" % _wrap_text(
+                "The two routes do not diverge before their destinations, "
+                "so the difference is not topological -- look at load or "
+                "queueing on the shared path, or at %s itself." % d1, 4))
+        else:
+            log("    %s" % _wrap_text(
+                "The two routes do not diverge, so the difference is not "
+                "topological -- look at load or queueing on the shared "
+                "path.", 4))
+        return
+    # Lined up from the destination.
+    if first_diff is not None:
+        if first_diff == n - 1:
+            log("    %s" % _wrap_text(
+                "The routes share no hop before %s: from %s and from %s "
+                "they arrive by different last hops." % (d1, s1, s2), 4))
+        else:
+            join = rows[first_diff + 1][0]
+            log("    %s" % _wrap_text(
+                "The routes join at %s and are the same from there to %s; "
+                "before it each runs from its own source.  The part of "
+                "%s -> %s before %s is the part the other route does not "
+                "share, so it is where to look first."
+                % (join[1], d1, s1, d1, join[1]), 4))
     elif len(a) != len(b):
-        longer, shorter = (1, 2) if len(a) > len(b) else (2, 1)
-        log("")
-        log("    Every hop they share is the same, but route %d runs %d hop"
-            "%s further." % (longer, abs(len(a) - len(b)),
-                             "" if abs(len(a) - len(b)) == 1 else "s"))
-        log("    They do not diverge so much as one of them carries on.")
+        joined, own = (s2, s1) if len(a) > len(b) else (s1, s2)
+        log("    %s" % _wrap_text(
+            "Every hop of the route from %s is on the route from %s too, "
+            "which runs %s further back towards its source: those hops are "
+            "%s's alone." % (joined, own,
+                             plural(abs(len(a) - len(b)), "hop"), own), 4))
     else:
-        log("")
-        log("    The two routes do not diverge, so the difference is not "
-            "topological -- look at load or queueing on the shared path.")
+        log("    %s" % _wrap_text(
+            "The two routes cross the same hops into %s, so the difference "
+            "is not topological -- look at load or queueing on the shared "
+            "path, or at the two sources." % d1, 4))
 
 
 # ---------------------------------------------------------------------------
 # Verbs: doctor / selftest
 # ---------------------------------------------------------------------------
 
-DOCTOR_SCRIPT = """
+def doctor_script(rdir, python):
+    """What a host needs to run an agent, asked of the host itself.
+
+    The directory is the one --remote-dir names, not /var/tmp: doctor
+    once checked /var/tmp whatever the flag said, and answered "writable"
+    for a directory the run would never use.  The interpreter is --python,
+    by its version -- netmesh needs 3.6 -- rather than whichever python3 is
+    first on the path, printed as an absolute path that said nothing about
+    whether it would do."""
+    return """
+py=%(py)s
 printf 'python='
-(command -v python3 || command -v python || echo MISSING) 2>/dev/null | tail -1
+if command -v "$py" >/dev/null 2>&1; then
+    "$py" -c 'import sys; print("%%d.%%d%%s" %% (sys.version_info[0], sys.version_info[1], "" if sys.version_info[:2] >= (3, 6) else " -- TOO OLD, netmesh needs 3.6"))' 2>/dev/null || echo "BROKEN ($py would not run)"
+else
+    echo "MISSING ($py)"
+fi
 printf 'ping='; command -v ping >/dev/null 2>&1 && echo yes || echo MISSING
 printf 'trace='
 if command -v tracepath >/dev/null 2>&1; then echo tracepath
 elif command -v traceroute >/dev/null 2>&1; then echo traceroute
 else echo MISSING; fi
-printf 'writable='; [ -w /var/tmp ] && echo yes || echo NO
+d=%(d)s
+printf 'remote-dir=%%s ' "$d"
+if [ -e "$d" ] || [ -L "$d" ]; then
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d"/%(mark)s ]; then
+        [ -w "$d" ] && echo "netmesh's, writable" || echo "netmesh's, NOT writable"
+    else
+        echo "already there and NOT netmesh's: start will refuse it"
+    fi
+else
+    p=$(dirname -- "$d")
+    while [ ! -e "$p" ]; do p=$(dirname -- "$p"); done
+    [ -w "$p" ] && echo "can be made" || echo "CANNOT be made: $p is not writable"
+fi
 printf 'nofile='; ulimit -n
-"""
+""" % {"py": shlex.quote(python), "d": shlex.quote(rdir),
+       "mark": shlex.quote(SENTINEL)}
 
 
 def cmd_doctor(args, mesh=None, fleet=None):
     mesh = mesh or load_mesh(args.mesh)
     fleet = fleet or Fleet(mesh, args)
+    # What runs here is summarize, and it is already running: the local
+    # Python's version and this file's path are facts about this machine
+    # that no answer below depends on, so neither is printed.
     log("[%s] local checks" % PROG)
-    log("  python           %s" % sys.version.split()[0])
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         _set_df(s)
@@ -4154,12 +4533,12 @@ def cmd_doctor(args, mesh=None, fleet=None):
             "measures RTT, jitter and loss" % exc.strerror)
     finally:
         s.close()
-    log("  agent file       %s" % _agent_source())
     if mesh.pingonly:
         log("  ping-only        %s" % " ".join(sorted(mesh.pingonly)))
 
     def check(host):
-        return fleet.sh(host, DOCTOR_SCRIPT, timeout=60)
+        return fleet.sh(host, doctor_script(fleet.dir_for(host),
+                                            fleet.python), timeout=60)
 
     log("")
     # doctor exists to answer "can this fleet be reached?". Answering
@@ -4522,7 +4901,7 @@ def _check_numbers(args):
         die("--duration cannot be negative, got %g" % dur)
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     argv = list(sys.argv[1:] if argv is None else argv)
     parser, sub = build_parser()
@@ -4542,15 +4921,24 @@ def main(argv=None):
                              for a in argv)
     if not hasattr(args, "quiet"):
         args.quiet = False
+    if getattr(args, "json", False):
+        _LOG_STREAM[0] = sys.stderr
     return args.func(args)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

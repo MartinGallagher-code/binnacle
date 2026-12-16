@@ -6,31 +6,40 @@
 Usage: skew.py                          check the configured time sources
        skew.py --server 10.0.0.1        ask one source instead
        skew.py --csv                    one row per finding, for fleet use
-       skew.py --rules                  every rule and its thresholds
+       skew.py --rules                  every rule and what it needs
        skew.py --explain RULE_ID        why one rule exists
 
 Options:
   -S, --server ADDR[:PORT]  ask this time source instead of the configured
-                     list (repeatable)
-  --timeout S        per-query timeout, seconds          (default 2.0)
-  --attempts N       tries per query before giving up    (default 2)
-  --samples N        queries per source, best delay wins (default 2)
+                     list (repeatable; replaces SKEW_SERVERS, a comma-
+                     separated list, rather than adding to it)
+  --timeout S        per-query timeout, seconds (2.0)     (SKEW_TIMEOUT)
+  --attempts N       tries per query before giving up (2) (SKEW_ATTEMPTS)
+  --samples N        queries per source, best delay wins (2)
+                                                          (SKEW_SAMPLES)
   --max-offset S     offset at or above which the clock is CRITICAL
-                                                         (default 300.0)
+                     (default 300.0)                   (SKEW_MAX_OFFSET)
   --warn-offset S    offset at or above which it is a WARN
-                                                         (default 1.0)
-  --min-severity L   info | warn | critical -- hide findings below L
+                     (default 1.0)                    (SKEW_WARN_OFFSET)
+  --min-severity L   info | warn | critical -- print no finding below L.
+                     Printing only: the verdict, CSV, JSON and --exit-code
+                     still count every finding        (SKEW_MIN_SEVERITY)
   --all              also list the rules that were skipped, and why
-  --quiet            the verdict and the findings, nothing else
+  --quiet            the verdict, the findings and what to do next, without
+                     the sources and clock; like --min-severity, printing
+                     only
   --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
-  --csv [PATH]       findings as CSV (stdout if PATH is - or left out)
-  --json [PATH]      meta + facts + findings + skipped (stdout likewise)
+  --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
+                     out; written to PATH, the report still prints
+  --json [PATH]      meta + facts + findings + skipped, the same way
   --facts            print the fact dictionary and exit
   --from-facts FILE  run the rules against a saved fact file, measuring
                      nothing -- this is how the rules are tested
-  --chrony-conf F    read sources from here              (SKEW_CHRONY_CONF)
+  --chrony-conf F    read sources from here, and from what it includes
+                                                      (SKEW_CHRONY_CONF)
   --ntp-conf F       read sources from here              (SKEW_NTP_CONF)
-  --timesyncd-conf F read sources from here              (SKEW_TIMESYNCD_CONF)
+  --timesyncd-conf F read sources from here, and from F.d/*.conf
+                                                   (SKEW_TIMESYNCD_CONF)
   --proc-root DIR    read the process table from here    (SKEW_PROC)
   --rtc-path F       read the hardware clock from here   (SKEW_RTC)
   --no-exec          never run a subprocess
@@ -41,6 +50,7 @@ Full manual: https://binnacle.readthedocs.io/en/latest/tools/skew.html
 
 import argparse
 import csv
+import glob
 import io
 import json
 import os
@@ -51,11 +61,12 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "skew.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
 SEVERITY_ORDER = {CRITICAL: 3, WARN: 2, INFO: 1}
+SEVERITIES = ("info", "warn", "critical")
 
 # Two locations because the distributions never agreed: Debian and Ubuntu
 # ship /etc/chrony/chrony.conf, RHEL and SUSE /etc/chrony.conf.  Looking in
@@ -126,21 +137,57 @@ class _WriteGuard(object):
     so stdout keeps its ordinary pipe semantics.  A traceback here would
     bury the one fact that matters: which file could not be written.
 
-    The partial file is removed too -- a half-written CSV that parses is
-    worse than none -- except when appending, where what was already
-    there predates this failure and is still good.
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
     """
 
     def __init__(self, path, appending=False):
         self.path = path
         self.appending = appending
+        self.target = path
+        self._real = None
 
     def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
         if self.path and exc_type is not None and issubclass(exc_type, OSError):
-            if not self.appending:
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
                 try:
                     os.unlink(self.path)
                 except OSError:
@@ -152,6 +199,28 @@ class _WriteGuard(object):
 def _env(name, default=None):
     v = os.environ.get("SKEW_" + name)
     return v if v not in (None, "") else default
+
+
+def _env_num(name, default, cast=float):
+    """A number from SKEW_<name>, refused by name when it is not one:
+    argparse never checks a default, so SKEW_TIMEOUT=abc was a ValueError
+    traceback -- even for --help, which builds the same parser."""
+    v = _env(name)
+    if v is None:
+        return default
+    try:
+        return cast(v)
+    except ValueError:
+        die("SKEW_%s is not a number: %r" % (name, v))
+
+
+def _env_choice(name, default, choices):
+    """One of CHOICES from SKEW_<name>, refused naming them otherwise:
+    argparse's choices= is never applied to a default."""
+    v = _env(name, default)
+    if v not in choices:
+        die("SKEW_%s is not one of %s: %r" % (name, ", ".join(choices), v))
+    return v
 
 
 def _read(path, default=None):
@@ -356,56 +425,172 @@ def _conf_sources(text):
     return out
 
 
-def _timesyncd_sources(text):
-    """NTP= and FallbackNTP= out of a timesyncd config."""
-    out = []
+def _ntp_sources(path):
+    """Sources from an ntp config, or None when it cannot be read."""
+    text = _read(path)
+    return None if text is None else _conf_sources(text)
+
+
+def _chrony_sources(path, depth=0, seen=None):
+    """Sources from a chrony config and everything it pulls in, or None
+    when the file itself cannot be read.
+
+    Debian and Ubuntu ship a chrony.conf whose sources live elsewhere:
+    `sourcedir /etc/chrony/sources.d` (and /run/chrony-dhcp for the ones
+    DHCP hands out), `confdir /etc/chrony/conf.d`.  Reading the main file
+    alone reported "no time source configured" on a box that had them.
+    Each is read as plain files, a few levels deep at most.
+    """
+    text = _read(path)
+    if text is None:
+        return None
+    seen = set() if seen is None else seen
+    seen.add(os.path.realpath(path))
+    out = _conf_sources(text)
+    if depth >= 4:
+        return out
+    for line in text.splitlines():
+        parts = line.split("#", 1)[0].split()
+        if len(parts) < 2:
+            continue
+        key, args = parts[0].lower(), parts[1:]
+        files = []
+        if key == "include":
+            files = sorted(glob.glob(args[0]))
+        elif key == "confdir":
+            # The first directory to hold a name wins, as chronyd has it.
+            names = {}
+            for d in args:
+                for f in sorted(glob.glob(os.path.join(d, "*.conf"))):
+                    names.setdefault(os.path.basename(f), f)
+            files = [names[n] for n in sorted(names)]
+        elif key == "sourcedir":
+            for d in args:
+                for f in sorted(glob.glob(os.path.join(d, "*.sources"))):
+                    out.extend(_conf_sources(_read(f)))
+            continue
+        for f in files:
+            if os.path.realpath(f) in seen or not os.path.isfile(f):
+                continue
+            more = _chrony_sources(f, depth + 1, seen)
+            if more:
+                out.extend(more)
+    return out
+
+
+# Where systemd looks for timesyncd.conf drop-ins, highest priority first:
+# a file in an earlier directory masks one of the same name in a later one.
+TIMESYNCD_DROPIN_DIRS = ("/etc/systemd/timesyncd.conf.d",
+                         "/run/systemd/timesyncd.conf.d",
+                         "/usr/local/lib/systemd/timesyncd.conf.d",
+                         "/usr/lib/systemd/timesyncd.conf.d")
+
+
+def _timesyncd_sources(text, found=None):
+    """NTP= and FallbackNTP= out of a timesyncd config, applied over FOUND
+    as systemd applies a drop-in: an empty assignment empties the list."""
+    found = {"ntp": [], "fallbackntp": []} if found is None else found
     for line in (text or "").splitlines():
         line = line.split("#", 1)[0].strip()
         if "=" not in line:
             continue
         key, value = line.split("=", 1)
-        if key.strip().lower() in ("ntp", "fallbackntp"):
-            out.extend(value.split())
+        key = key.strip().lower()
+        if key in found:
+            found[key] = found[key] + value.split() if value.strip() else []
+    return found
+
+
+def _timesyncd_files(path, dirs):
+    """PATH, then each drop-in in name order, the first directory to hold
+    a name masking the rest -- the order systemd reads them in."""
+    names = {}
+    for d in dirs:
+        for f in glob.glob(os.path.join(d, "*.conf")):
+            names.setdefault(os.path.basename(f), f)
+    return [path] + [names[n] for n in sorted(names)]
+
+
+def read_configured_sources(args, daemon=None):
+    """(path, source-kind, servers, builtin) for the first config that
+    names any.
+
+    BUILTIN is True when timesyncd's configuration was found and names no
+    server: Ubuntu's stock timesyncd.conf is every line commented out, and
+    timesyncd then uses the servers compiled into it.  That is a working
+    configuration, not an absent one -- unless another daemon is the one
+    running, whose own empty configuration is the real finding.
+    """
+    candidates = []
+    if args.chrony_conf:
+        candidates.append((args.chrony_conf, "chrony", _chrony_sources))
+    else:
+        for p in CHRONY_CONFS:
+            candidates.append((p, "chrony", _chrony_sources))
+    if args.ntp_conf:
+        candidates.append((args.ntp_conf, "ntp", _ntp_sources))
+    else:
+        for p in NTP_CONFS:
+            candidates.append((p, "ntp", _ntp_sources))
+    if args.timesyncd_conf:
+        ts_path = args.timesyncd_conf
+        ts_dirs = (ts_path + ".d",)
+    else:
+        ts_path = TIMESYNCD_CONFS[0]
+        ts_dirs = TIMESYNCD_DROPIN_DIRS
+
+    seen_any_file = False
+    for path, kind, read in candidates:
+        servers = read(path)
+        if servers is None:
+            continue
+        seen_any_file = True
+        if servers:
+            return path, kind, _dedupe(servers), False
+
+    found, read_one = None, False
+    for f in _timesyncd_files(ts_path, ts_dirs):
+        text = _read(f)
+        if text is None:
+            continue
+        read_one = True
+        found = _timesyncd_sources(text, found)
+    if read_one:
+        servers = found["ntp"] + found["fallbackntp"]
+        if servers:
+            return ts_path, "timesyncd", _dedupe(servers), False
+        if daemon in (None, "systemd-timesyncd"):
+            return ts_path, "timesyncd", [], True
+        seen_any_file = True
+    return (None, None, [] if seen_any_file else None, False)
+
+
+def _dedupe(servers):
+    # Keeping order: a pool line repeated across an include is one
+    # source, not four.
+    uniq, out = set(), []
+    for s in servers:
+        if s not in uniq:
+            uniq.add(s)
+            out.append(s)
     return out
 
 
-def read_configured_sources(args):
-    """(path, source-kind, servers) for the first config that names any."""
-    candidates = []
-    if args.chrony_conf:
-        candidates.append((args.chrony_conf, "chrony", _conf_sources))
-    else:
-        for p in CHRONY_CONFS:
-            candidates.append((p, "chrony", _conf_sources))
-    if args.ntp_conf:
-        candidates.append((args.ntp_conf, "ntp", _conf_sources))
-    else:
-        for p in NTP_CONFS:
-            candidates.append((p, "ntp", _conf_sources))
-    if args.timesyncd_conf:
-        candidates.append((args.timesyncd_conf, "timesyncd",
-                           _timesyncd_sources))
-    else:
-        for p in TIMESYNCD_CONFS:
-            candidates.append((p, "timesyncd", _timesyncd_sources))
-
-    seen_any_file = False
-    for path, kind, parse in candidates:
-        text = _read(path)
-        if text is None:
-            continue
-        seen_any_file = True
-        servers = parse(text)
-        if servers:
-            # Dedupe, keeping order: a pool line repeated across an
-            # include is one source, not four.
-            uniq, out = set(), []
-            for s in servers:
-                if s not in uniq:
-                    uniq.add(s)
-                    out.append(s)
-            return path, kind, out
-    return (None, None, [] if seen_any_file else None)
+def read_timesync_servers():
+    """The servers timesyncd itself says it uses, from `timedatectl
+    show-timesync`: the configured and per-link ones, or else the
+    fallback list compiled into it."""
+    out = _run(["timedatectl", "show-timesync"])
+    if out is None:
+        return []
+    found = {}
+    for line in out.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            found[key.strip()] = value.split()
+    return _dedupe((found.get("SystemNTPServers") or [])
+                   + (found.get("LinkNTPServers") or [])
+                   or (found.get("FallbackNTPServers") or []))
 
 
 def read_daemon(proc_root):
@@ -413,11 +598,16 @@ def read_daemon(proc_root):
 
     Read rather than exec'd: /proc/<pid>/comm is world readable, so this
     works under --no-exec and on a box with no systemd at all.
+
+    Returns (daemon, pid, complete).  COMPLETE says whether the table
+    could be read whole -- listed, with pid 1 in it and its comm readable
+    -- so that not finding a daemon can mean there is none.  Under
+    hidepid, or with /proc unreadable, it cannot.
     """
     try:
         entries = os.listdir(proc_root)
     except OSError:
-        return None, None
+        return None, None, False
     for pid in entries:
         if not pid.isdigit():
             continue
@@ -426,8 +616,10 @@ def read_daemon(proc_root):
             continue
         comm = comm.strip()
         if comm in DAEMON_COMMS:
-            return DAEMON_COMMS[comm], int(pid)
-    return None, None
+            return DAEMON_COMMS[comm], int(pid), True
+    complete = ("1" in entries
+                and _read(os.path.join(proc_root, "1", "comm")) is not None)
+    return None, None, complete
 
 
 _TD_KEYS = {"NTP": "ntp_enabled", "NTPSynchronized": "synchronized"}
@@ -525,10 +717,14 @@ def collect_facts(args):
         facts["tz.utc_offset_s"] = None
         facts["tz.name"] = None
 
-    daemon, pid = read_daemon(args.proc_root)
+    daemon, pid, complete = read_daemon(args.proc_root)
     facts["sync.daemon"] = daemon
     facts["sync.daemon_pid"] = pid
-    facts["sync.daemon_running"] = daemon is not None
+    # Not found in a process table this could not see whole is unknown,
+    # not absent: an unreadable /proc, or one mounted hidepid, said
+    # "no daemon running" and NO_SYNC_DAEMON fired on a box running one.
+    facts["sync.daemon_running"] = (True if daemon is not None
+                                    else False if complete else None)
 
     td = read_timedatectl()
     facts["sync.ntp_enabled"] = td.get("ntp_enabled")
@@ -540,10 +736,13 @@ def collect_facts(args):
         facts["cfg.kind"] = "--server"
         facts["cfg.servers"] = [p[0] for p in pairs]
     else:
-        path, kind, servers = read_configured_sources(args)
+        path, kind, servers, builtin = read_configured_sources(args, daemon)
+        if builtin:
+            servers = read_timesync_servers()
         facts["cfg.path"] = path
         facts["cfg.kind"] = kind
         facts["cfg.servers"] = servers
+        facts["cfg.builtin"] = builtin
         pairs = [(s, NTP_PORT) for s in (servers or [])]
 
     facts["probe.timeout_s"] = args.timeout
@@ -579,17 +778,24 @@ def collect_facts(args):
         facts["srv.unusable"] = [k for k in alive
                                  if results[k]["stratum"] in (0, 16)
                                  or results[k]["leap"] == 3]
-        offsets = [results[k]["offset_s"] for k in alive]
+        # The clock is judged against the sources that can tell the time.
+        # Counting an unsynchronised one put its offset into the median and
+        # the spread, and its stratum 16 into the maximum -- where
+        # STRATUM_HIGH, which ignores 16, could then never fire.
+        usable = [k for k in alive if k not in facts["srv.unusable"]]
+        facts["srv.usable"] = usable
+        offsets = [results[k]["offset_s"] for k in usable]
         facts["clock.offset_s"] = _median(offsets) if offsets else None
         facts["clock.spread_s"] = (max(offsets) - min(offsets)
                                    if len(offsets) >= 2 else None)
-        strata = [results[k]["stratum"] for k in alive
+        strata = [results[k]["stratum"] for k in usable
                   if results[k]["stratum"] is not None]
         facts["srv.max_stratum"] = max(strata) if strata else None
     else:
         facts["srv.alive"] = None
         facts["srv.dead"] = None
         facts["srv.unusable"] = None
+        facts["srv.usable"] = None
         facts["clock.offset_s"] = None
         facts["clock.spread_s"] = None
         facts["srv.max_stratum"] = None
@@ -616,16 +822,19 @@ MISSING_REASONS = {
     "srv.dead": "no sources to probe",
     "srv.alive": "no sources to probe",
     "srv.unusable": "no sources to probe",
-    "srv.max_stratum": "no source answered, so no stratum was reported",
-    "clock.offset_s": "no source answered, so there is no offset to compare "
-                      "against",
-    "clock.spread_s": "fewer than two sources answered, so they cannot be "
-                      "compared against each other",
+    "srv.max_stratum": "no synchronised source answered, so no stratum was "
+                       "reported",
+    "clock.offset_s": "no synchronised source answered, so there is no "
+                      "offset to compare against",
+    "clock.spread_s": "fewer than two synchronised sources answered, so "
+                      "they cannot be compared against each other",
     "sync.ntp_enabled": "timedatectl not available (--no-exec, or no "
                         "systemd)",
     "sync.synchronized": "timedatectl not available (--no-exec, or no "
                          "systemd)",
-    "sync.daemon_running": "the process table could not be read",
+    "sync.daemon_running": "the process table could not be read whole "
+                           "(unreadable, or mounted hidepid), so a daemon "
+                           "not found in it may still be running",
     "rtc.delta_s": "no readable hardware clock (a container or a VM "
                    "without one)",
     "tz.utc_offset_s": "the timezone could not be determined",
@@ -668,11 +877,14 @@ def human_seconds(s):
         return "%s%.0fms" % (sign, a * 1000.0)
     if a < 60:
         return "%s%.1fs" % (sign, a)
+    # Whole seconds from here, rounded rather than cut: a source 600s out
+    # measured as 599.99s read "9m 59s".
+    a = int(round(a))
     if a < 3600:
-        return "%s%dm %02ds" % (sign, int(a // 60), int(a % 60))
+        return "%s%dm %02ds" % (sign, a // 60, a % 60)
     if a < 86400:
-        return "%s%dh %02dm" % (sign, int(a // 3600), int((a % 3600) // 60))
-    return "%s%dd %02dh" % (sign, int(a // 86400), int((a % 86400) // 3600))
+        return "%s%dh %02dm" % (sign, a // 3600, (a % 3600) // 60)
+    return "%s%dd %02dh" % (sign, a // 86400, (a % 86400) // 3600)
 
 
 def fast_or_slow(offset):
@@ -685,6 +897,12 @@ def fast_or_slow(offset):
     return "behind" if offset > 0 else "fast"
 
 
+def ahead_or_behind(offset):
+    """The same direction, for a sentence that names what it is compared
+    with: "4.2s fast the sources" was a word short."""
+    return "behind" if offset > 0 else "ahead of"
+
+
 # 1 ------------------------------------------------------------------------
 @rule("NO_SYNC_CONFIGURED", "no time source configured", ("cfg.servers",),
       "A box with no configured source never corrects its clock at all. "
@@ -692,6 +910,10 @@ def fast_or_slow(offset):
       "nothing on the box will ever say so.")
 def _no_sync_configured():
     def level(f):
+        # timesyncd with nothing configured uses the servers compiled into
+        # it: configured by the distribution, not missing.
+        if f.get("cfg.builtin"):
+            return None
         return CRITICAL if not f["cfg.servers"] else None
 
     def say(f):
@@ -714,15 +936,17 @@ def _no_sync_configured():
       "config file looks right.")
 def _no_sync_daemon():
     def level(f):
-        if not f.get("cfg.servers"):
+        if not f.get("cfg.servers") and not f.get("cfg.builtin"):
             return None          # already covered, and better, by rule 1
         return CRITICAL if not f["sync.daemon_running"] else None
 
     def say(f):
+        n = len(f.get("cfg.servers") or [])
+        if not n:
+            return ("timesyncd's built-in servers configured and no "
+                    "chronyd, ntpd or systemd-timesyncd running")
         return ("%d source%s configured and no chronyd, ntpd or "
-                "systemd-timesyncd running"
-                % (len(f.get("cfg.servers") or []),
-                   "" if len(f.get("cfg.servers") or []) == 1 else "s"))
+                "systemd-timesyncd running" % (n, "" if n == 1 else "s"))
 
     def fix(f):
         return ("Nothing is acting on the configuration.  Start and enable "
@@ -823,10 +1047,17 @@ def _clock_offset():
 
     def say(f):
         o = f["clock.offset_s"]
-        return ("%s %s the %d source%s that answered"
-                % (human_seconds(abs(o)), fast_or_slow(o),
-                   len(f.get("srv.alive") or []),
-                   "" if len(f.get("srv.alive") or []) == 1 else "s"))
+        # The offset is the median of the synchronised sources only, so
+        # that is the count; a source reporting itself unsynchronised is
+        # SOURCE_UNUSABLE's to name.
+        alive = f.get("srv.alive") or []
+        usable = f.get("srv.usable")
+        n = len(alive if usable is None else usable)
+        return ("%s %s the %d %ssource%s that answered"
+                % (human_seconds(abs(o)), ahead_or_behind(o), n,
+                   "synchronised " if usable is not None
+                   and len(usable) < len(alive) else "",
+                   "" if n == 1 else "s"))
 
     def fix(f):
         o = f["clock.offset_s"]
@@ -834,11 +1065,26 @@ def _clock_offset():
         s = ("Every timestamp this box writes is %s %s, including the ones "
              "you are about to compare against another machine's."
              % (human_seconds(a), fast_or_slow(o)))
-        if a >= 128:
-            s += ("  Past 128 seconds chronyd will not step the clock "
-                  "without makestep, so it may never close this gap on its "
-                  "own -- `chronyc makestep` once, then find out how it got "
-                  "this far out.")
+        # chronyd slews any offset, but at no more than its maxslewrate
+        # of 83ms a second; it steps only where `makestep` allows, which
+        # stock configs limit to the first few updates after start.  So a
+        # big offset closes on its own, slowly -- "may never close" was
+        # wrong.  ntpd steps by itself, and refuses past 1000s.
+        # Only for a chronyd that is running, or may be: with no daemon
+        # running nothing slews at all, and a chronyd started now steps
+        # under the stock `makestep`.
+        daemon = f.get("sync.daemon")
+        if a >= 60 and (daemon == "chronyd" or (
+                daemon is None and f.get("sync.daemon_running") is None)):
+            s += ("  chronyd slews at no more than 83ms a second unless "
+                  "makestep allows a step, so left alone it takes at least "
+                  "%s to close this gap -- `chronyc makestep` steps it "
+                  "now; then find out how it got this far out."
+                  % human_seconds(a / 0.083))
+        elif a >= 1000 and daemon == "ntpd":
+            s += ("  ntpd will not correct an offset over 1000 seconds: it "
+                  "exits instead, unless started with -g -- `ntpd -gq` "
+                  "once, then find out how it got this far out.")
         if a >= 300:
             s += ("  Kerberos and AD reject a ticket this far out, so "
                   "authentication failures on this box are a symptom of "
@@ -1110,9 +1356,12 @@ def verdict_line(findings, facts):
         return ("This box's clock is %s %s the sources it follows.  "
                 "Everything it timestamps is wrong by that much, including "
                 "the logs you would correlate against another machine."
-                % (human_seconds(abs(off)), fast_or_slow(off)))
+                % (human_seconds(abs(off)), ahead_or_behind(off)))
+    # Only the first letter: str.capitalize() lowered the rest, and "UTC"
+    # came out as "utc".
+    title = top.rule.title
     return consequences.get(top.rule.id) or (
-        "%s: %s" % (top.rule.title.capitalize(), top.say))
+        "%s: %s" % (title[:1].upper() + title[1:], top.say))
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1391,19 @@ class Colors(object):
         return self._c("1", s)
 
 
+def _finding_line(tag, title, detail, style=None, title_width=26):
+    """`  TAG  title  detail`, with the detail wrapped at its own column.
+    A title as long as its column ran into the detail with one space
+    between them; such a title now has its line to itself."""
+    col = 2 + 8 + 2 + title_width + 1
+    body = _wrap(detail, col)
+    if style:
+        body = style(body)
+    if len(title) >= title_width:
+        return "  %s  %s\n%s%s" % (tag, title, " " * col, body)
+    return "  %s  %-*s %s" % (tag, title_width, title, body)
+
+
 def _wrap(text, indent, width=76):
     words, lines, cur = text.split(), [], ""
     for w in words:
@@ -1164,7 +1426,9 @@ def render_human(facts, findings, skipped, passed, args, C):
     if facts.get("sync.daemon"):
         bits.append(facts["sync.daemon"])
     if facts.get("cfg.path"):
-        bits.append("from %s" % facts["cfg.path"])
+        bits.append("from %s%s" % (facts["cfg.path"],
+                                   " (built-in servers)"
+                                   if facts.get("cfg.builtin") else ""))
     head = "%s -- %s" % (PROG, facts.get("sys.hostname") or "?")
     out.append("%s, %s" % (head, ", ".join(bits)) if bits else head)
     out.append("")
@@ -1178,7 +1442,7 @@ def render_human(facts, findings, skipped, passed, args, C):
     for f in shown:
         tag = {CRITICAL: C.crit("CRITICAL"), WARN: C.warn("WARN    "),
                INFO: C.info("INFO    ")}[f.severity]
-        out.append("  %s  %-26s %s" % (tag, f.rule.title, f.say))
+        out.append(_finding_line(tag, f.rule.title, f.say))
     if passed and not args.quiet:
         titles = sorted(set(r.title for r in passed))
         names = ", ".join(titles[:5])
@@ -1187,8 +1451,8 @@ def render_human(facts, findings, skipped, passed, args, C):
         out.append("  %s        %s" % (C.dim("ok"), C.dim(_wrap(names, 12))))
     if args.all:
         for r, why in skipped:
-            out.append("  %s   %-26s %s" % (C.dim("skipped"), r.title,
-                                            C.dim(why)))
+            out.append(_finding_line(C.dim("skipped") + " ", r.title, why,
+                                     C.dim))
     out.append("")
 
     if not args.quiet and facts.get("srv.list"):
@@ -1239,9 +1503,10 @@ def render_human(facts, findings, skipped, passed, args, C):
                 "still will not line up, the other end is the one to "
                 "check.", 4))
             out.append("")
-            out.append("    %s" % _wrap(
-                "agree script ./skew.py --servers prod.txt --fleet-csv "
-                "-- --csv    (the whole fleet)", 4))
+            # Named as this run was called, and not wrapped: _wrap would
+            # collapse the spaces before the note.
+            out.append("    agree script %s --servers prod.txt --fleet-csv "
+                       "-- --csv    (the whole fleet)" % PROG)
     else:
         for f in shown[:4]:
             out.append("    * %s" % _wrap(f.fix, 6))
@@ -1306,24 +1571,25 @@ def build_parser():
                        "This is free software: you are free to change and redistribute it.\n"
                        "There is no warranty, to the extent permitted by law."
                    ) % (PROG, VERSION))
+    # No default here: an append action adds to its default list, so
+    # `-S` added to SKEW_SERVERS instead of replacing it.  The environment
+    # is read after parsing, only when no -S was given.
     p.add_argument("-S", "--server", action="append", dest="servers",
-                   metavar="ADDR[:PORT]",
-                   default=(_env("SERVERS").split(",") if _env("SERVERS")
-                            else None))
-    p.add_argument("--timeout", type=float, default=float(_env("TIMEOUT", 2.0)))
-    p.add_argument("--attempts", type=int, default=int(_env("ATTEMPTS", 2)))
-    p.add_argument("--samples", type=int, default=int(_env("SAMPLES", 2)))
+                   metavar="ADDR[:PORT]")
+    p.add_argument("--timeout", type=float, default=_env_num("TIMEOUT", 2.0))
+    p.add_argument("--attempts", type=int,
+                   default=_env_num("ATTEMPTS", 2, int))
+    p.add_argument("--samples", type=int, default=_env_num("SAMPLES", 2, int))
     # Default None rather than the number, so main() can tell "not given"
     # from "given the same value the default happens to be" -- which is
     # what lets a saved fact file supply it under --from-facts.
     p.add_argument("--max-offset", type=float,
-                   default=(float(_env("MAX_OFFSET"))
-                            if _env("MAX_OFFSET") else None))
+                   default=_env_num("MAX_OFFSET", None))
     p.add_argument("--warn-offset", type=float,
-                   default=(float(_env("WARN_OFFSET"))
-                            if _env("WARN_OFFSET") else None))
-    p.add_argument("--min-severity", default=_env("MIN_SEVERITY", "info"),
-                   choices=["info", "warn", "critical"])
+                   default=_env_num("WARN_OFFSET", None))
+    p.add_argument("--min-severity",
+                   default=_env_choice("MIN_SEVERITY", "info", SEVERITIES),
+                   choices=SEVERITIES)
     p.add_argument("--all", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--exit-code", action="store_true")
@@ -1364,7 +1630,7 @@ def cmd_explain(rid):
     die("no such rule: %s  (try --rules)" % rid)
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     global NO_EXEC
     args = build_parser().parse_args(argv)
@@ -1374,6 +1640,10 @@ def main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+
+    if args.servers is None and _env("SERVERS"):
+        args.servers = [s.strip() for s in _env("SERVERS").split(",")
+                        if s.strip()]
 
     if args.rules:
         return cmd_rules()
@@ -1442,12 +1712,16 @@ def main(argv=None):
                             "file written by --facts." % PROG)]
 
     if args.csv is not None:
-        with _WriteGuard(args.csv or None):
-            render_csv(facts, findings, args.csv or None)
+        with _WriteGuard(args.csv or None) as wg:
+            render_csv(facts, findings, wg.target)
     if args.json is not None:
-        with _WriteGuard(args.json or None):
-            render_json(facts, findings, skipped, args.json or None)
-    if args.csv is None and args.json is None:
+        with _WriteGuard(args.json or None) as wg:
+            render_json(facts, findings, skipped, wg.target)
+    # A document on stdout has stdout to itself, so it can be piped; one
+    # written to a file leaves stdout free, and the report goes there as
+    # it would without the flag.  Writing a file used to silence the
+    # report entirely, which the help never said.
+    if args.csv != "" and args.json != "":
         use_color = (not args.no_color and not os.environ.get("NO_COLOR")
                      and sys.stdout.isatty())
         sys.stdout.write(render_human(facts, findings, skipped, passed, args,
@@ -1461,12 +1735,19 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings

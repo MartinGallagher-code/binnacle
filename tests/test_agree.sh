@@ -887,6 +887,265 @@ t_the_commands_own_output_is_never_cut() {
     assert_eq "$(cat "$TEST_TMPDIR/got")" '{"outcome": "ok", "rc": 0, "out": "Linux\n", "err": "", "cut": 14}'
 }
 
+# -- BN-016: the rough edges the book found ---------------------------------
+
+answer_hosts() {
+    # answer_hosts TEXT HOST... -- each HOST answers `cat answer` with TEXT
+    local text="$1"; shift
+    for h in "$@"; do
+        fake_host "$h"; echo "$text" > "$FAKE_ROOT/$h/answer"
+    done
+}
+
+t_a_host_out_of_reach_is_unreachable_even_with_a_push() {
+    # `agree script` pushes first, and the push's first step is an ssh
+    # like any other -- so a host that could not be reached at all was
+    # reported as a failed copy ("Could not copy files to node09"), a
+    # problem on a host that answered, rather than one that never did.
+    seed
+    printf '#!/bin/sh\necho hi\n' > "$TEST_TMPDIR/s.sh"
+    set +e
+    out="$(ag_verb script "$TEST_TMPDIR/s.sh" -S node01,node09 --quiet \
+           --remote-dir rd -- )"
+    rc=$?
+    set -e
+    assert_status $rc 3
+    assert_contains "$out" "unreachable"
+    assert_contains "$out" "node09 never answered"
+    assert_not_contains "$out" "push-failed"
+    assert_not_contains "$out" "Could not copy"
+}
+
+t_the_advice_names_every_group_and_every_host() {
+    # WHAT TO DO NEXT went into two differing groups and named the first
+    # three hosts of each, in the very line meant to be pasted: a fix
+    # pasted from it missed the rest of the group, and a third group was
+    # not in the advice at all.
+    install_fake_ssh
+    answer_hosts same a1 a2 a3 a4 a5 a6
+    answer_hosts other b1 b2 b3 b4
+    answer_hosts third c1
+    answer_hosts fourth d1
+    answer_hosts fifth cache01
+    set +e
+    out="$(ag -S 'a[1-6],b[1-4],c1,d1,cache01' --quiet -- cat answer)"
+    set -e
+    hints="${out#*WHAT TO DO NEXT}"
+    assert_contains "$hints" "b1, b2, b3 and 1 more differ from the other 6"
+    assert_contains "$hints" "-S b1,b2,b3,b4 -- <the fix>"
+    assert_contains "$hints" "c1 differs"
+    assert_contains "$hints" "that is the one to fix"
+    assert_contains "$hints" "cache01 (GROUP 5)"
+}
+
+t_stderr_separate_is_not_the_same_as_ignore() {
+    # Three modes, two behaviours: separate and ignore both compared
+    # stdout and both threw stderr away, so a host that answered and
+    # warned on the way looked like one that only answered.
+    install_fake_ssh
+    fake_host a; fake_host b
+    printf 'echo same; echo "disk 97%% full" >&2\n' > "$FAKE_ROOT/a/run.sh"
+    printf 'echo same\n' > "$FAKE_ROOT/b/run.sh"
+    out="$(ag -S a,b --quiet -- sh run.sh)"
+    assert_contains "$out" "1 group"
+    assert_contains "$out" "stderr (1 of 2 hosts): disk 97% full"
+    out="$(ag -S a,b --quiet --stderr ignore -- sh run.sh)"
+    assert_contains "$out" "1 group"
+    assert_not_contains "$out" "disk 97%"
+    # merge still compares the two together
+    set +e
+    out="$(ag -S a,b --quiet --stderr merge -- sh run.sh)"
+    set -e
+    assert_contains "$out" "2 groups"
+}
+
+t_scrub_alone_is_not_called_masking_numbers() {
+    # A unanimous run with only --scrub said "you masked numbers to get
+    # there", which it had not.
+    seed
+    out="$(ag -S 'node[01-03]' --quiet --scrub 'openssl' -- cat answer)"
+    assert_contains "$out" "scrubbed text with --scrub"
+    assert_contains "$out" "what --scrub replaced"
+    assert_not_contains "$out" "masked numbers"
+    # --loose masks numbers and says that, as before
+    out="$(ag -S 'node[01-03]' --quiet --loose -- cat answer)"
+    assert_contains "$out" "you masked numbers"
+}
+
+t_one_of_anything_is_singular() {
+    # "1 hosts", "1 jobs", "(+1 more lines)".
+    install_fake_ssh
+    fake_host a
+    out="$(ag -S a --quiet --jobs 1 --max-diff-lines 1 -- printf 'x\\ny\\n')"
+    assert_contains "$out" "1 host, 1 group, 1 agrees"
+    assert_contains "$out" "1 job"
+    assert_contains "$out" "(1 more line, --full)"
+    assert_not_contains "$out" "1 hosts"
+    assert_not_contains "$out" "1 jobs"
+}
+
+t_doctor_compares_its_own_lines_byte_for_byte() {
+    # doctor set --strict after the presets had been applied, so it did
+    # nothing and the heading said strip-ansi, trim.
+    install_fake_ssh
+    fake_host a
+    out="$(ag_verb doctor -S a --quiet)"
+    assert_contains "$out" "[normalized: none (byte-exact)]"
+}
+
+t_doctor_does_not_split_a_fleet_by_the_clock() {
+    # doctor's uptime line held the time, the uptime and the load, which
+    # differ on every host: every doctor came back one group per host.
+    # Here each host's uptime says which host it is, so any line of it in
+    # the comparison splits them.
+    install_fake_ssh
+    for h in a b c; do fake_host "$h"; done
+    mkdir -p "$TEST_TMPDIR/pathbin"
+    # shellcheck disable=SC2016  # expanded by the fake uptime, not here
+    printf '#!/bin/sh\necho " 10:00:01 up %s"\n' '$(basename "$PWD")' \
+        > "$TEST_TMPDIR/pathbin/uptime"
+    chmod +x "$TEST_TMPDIR/pathbin/uptime"
+    rc=0
+    out="$(PATH="$TEST_TMPDIR/pathbin:$PATH" ag_verb doctor -S a,b,c --quiet)" \
+        || rc=$?
+    assert_contains "$out" "3 hosts, 1 group, 3 agree"
+    assert_contains "$out" "python3="
+    assert_status $rc 0
+}
+
+t_every_variable_it_reads_is_in_help() {
+    out="$("$PY" "$AG" --help)"
+    for v in AGREE_SERVERS AGREE_JOBS AGREE_TIMEOUT AGREE_MAX_OUTPUT \
+             AGREE_USER SSH_USER AGREE_SSH AGREE_SCP AGREE_KEEP_PREAMBLE \
+             AGREE_REMOTE_DIR AGREE_LIMIT; do
+        assert_contains "$out" "$v"
+    done
+}
+
+t_a_dash_is_stdout_and_stdout_carries_only_that() {
+    # `--csv -` wrote a file called `-`, against the convention every
+    # other tool here keeps; and stdout carries only the document then,
+    # while to a file the report still prints.
+    seed
+    cd "$TEST_TMPDIR"
+    out="$(ag -S node01,node02 --quiet --csv - -- cat answer)"
+    assert_eq "$(printf '%s\n' "$out" | head -1)" \
+        "host,group_id,outcome,exit_code,duration_s,digest,stdout_bytes,stderr_bytes,is_baseline"
+    assert_not_contains "$out" "GROUP"
+    out="$(ag -S node01,node02 --quiet --json - -- cat answer)"
+    printf '%s' "$out" | "$PY" -c 'import json,sys; json.load(sys.stdin)'
+    # shellcheck disable=SC2016  # for the far side
+    printf 'echo "host,v"; echo "$(basename "$PWD"),1"\n' \
+        > "$FAKE_ROOT/node01/c.sh"
+    cp "$FAKE_ROOT/node01/c.sh" "$FAKE_ROOT/node02/c.sh"
+    # each host's row names it, so they differ: exit 1, which is not
+    # what is under test
+    out="$(ag -S node01,node02 --quiet --merge-csv - -- sh c.sh 2>/dev/null)" \
+        || true
+    assert_eq "$out" "$(printf 'ssh_host,host,v\nnode01,node01,1\nnode02,node02,1')"
+    assert_no_file "$TEST_TMPDIR/-"
+    # to a file, the report is printed as usual
+    out="$(ag -S node01,node02 --quiet --csv r.csv -- cat answer)"
+    assert_contains "$out" "GROUP 1"
+    assert_file_exists "$TEST_TMPDIR/r.csv"
+    # and watch's baseline and findings: `-b -` out, then back in
+    "$PY" "$AG" watch record --ssh "$FAKE_BIN/ssh" --quiet -b - \
+        -S node01,node02 --no-defaults --probe 'k = cat answer' > base.json
+    assert_contains "$(cat base.json)" "agree-watch-baseline/1"
+    out="$("$PY" "$AG" watch check --ssh "$FAKE_BIN/ssh" --quiet -b - \
+           --json - < base.json)"
+    assert_contains "$out" '"not_checked"'
+    assert_not_contains "$out" "no drift"
+    assert_no_file "$TEST_TMPDIR/-"
+}
+
+t_trim_is_accepted_as_its_help_says() {
+    install_fake_ssh
+    fake_host a
+    out="$(ag -S a --quiet --trim -- echo x)"
+    assert_contains "$out" "trim"
+    # the later flag wins, as with every on/off pair
+    out="$(ag -S a --quiet --trim --no-trim -- echo x)"
+    assert_not_contains "$out" "trim"
+}
+
+t_a_command_that_exits_124_itself_answered() {
+    # 124 is what timeout(1) exits with, and agree's own timeout says the
+    # same number -- so a command that exited 124 by itself, in a second,
+    # was reported as "timeout" and "never answered".
+    install_fake_ssh
+    fake_host a
+    set +e
+    out="$(ag -S a --quiet -- 'echo partial; exit 124')"
+    rc=$?
+    set -e
+    assert_status $rc 3
+    assert_contains "$out" "exit:124"
+    assert_not_contains "$out" "never answered"
+    assert_not_contains "$out" "timeout"
+}
+
+t_a_flag_replaces_agree_servers() {
+    # AGREE_SERVERS was the default of an `append`, so --servers and -S
+    # added to it: the profile's fleet and the one typed both ran.  And
+    # `watch check` took the profile's list over the baseline's own.
+    install_fake_ssh
+    mkdir -p "$TEST_TMPDIR/w" && cd "$TEST_TMPDIR/w"
+    printf 'node02\nnode01\n' > "$TEST_TMPDIR/fleet.txt"
+    printf 'node07\n' > "$TEST_TMPDIR/other.txt"
+    export AGREE_SERVERS="$TEST_TMPDIR/fleet.txt"
+    assert_eq "$("$PY" "$AG" hosts)" "$(printf 'node02\nnode01')"
+    assert_eq "$("$PY" "$AG" hosts -S node03)" "node03"
+    assert_eq "$("$PY" "$AG" hosts --servers "$TEST_TMPDIR/other.txt")" \
+        "node07"
+    answer_hosts x a b node07
+    unset AGREE_SERVERS
+    "$PY" "$AG" watch record --ssh "$FAKE_BIN/ssh" --quiet -b base.json \
+        -S a,b --no-defaults --probe 'k = cat answer' > /dev/null
+    : > "$FAKE_SSH_LOG"
+    out="$(AGREE_SERVERS="$TEST_TMPDIR/other.txt" "$PY" "$AG" watch check \
+           --ssh "$FAKE_BIN/ssh" --quiet -b base.json)"
+    assert_contains "$out" "2 hosts, 1 probe"
+    assert_not_contains "$(cat "$FAKE_SSH_LOG")" "node07"
+}
+
+t_a_tie_names_no_side_to_fix() {
+    # Four against four is not a majority and a minority.  The group that
+    # answered first became the baseline, and the advice told you to fix
+    # the other half -- which may be the half that is right.
+    install_fake_ssh
+    answer_hosts openssl-3.0.13 a1 a2 a3 a4
+    answer_hosts openssl-3.0.2 b1 b2 b3 b4
+    set +e
+    out="$(ag -S 'a[1-4],b[1-4]' --quiet --csv "$TEST_TMPDIR/t.csv" \
+           -- cat answer)"
+    rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "No majority"
+    assert_contains "$out" "tied, no majority"
+    assert_not_contains "$out" "<- baseline"
+    assert_not_contains "$out" "ones to fix"
+    # the other half is still diffed, against the first, named as such
+    assert_contains "$out" "--- group 1"
+    assert_not_contains "$(tail -n +2 "$TEST_TMPDIR/t.csv" | cut -d, -f9)" "1"
+}
+
+t_a_variable_that_is_not_a_number_is_refused_by_name() {
+    # Read while the parser is built, so a word where a number belongs
+    # was a traceback before anything else could happen -- --help too.
+    for v in AGREE_JOBS AGREE_TIMEOUT AGREE_MAX_OUTPUT AGREE_LIMIT; do
+        rc=0; out="$(env "$v=lots" "$PY" "$AG" --help 2>&1)" || rc=$?
+        assert_status $rc 2
+        assert_contains "$out" "$v"
+        assert_contains "$out" "'lots'"
+        assert_not_contains "$out" "Traceback"
+    done
+    rc=0; out="$(AGREE_TIMEOUT=soon "$PY" "$AG" hosts -S a 2>&1)" || rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "AGREE_TIMEOUT is not a number: 'soon'"
+}
+
 echo "agree"
 run_test "top-level flags survive defaulting"  t_top_level_flags_survive_verb_defaulting
 run_test "ranges expand"                       t_ranges_expand
@@ -933,4 +1192,18 @@ run_test "a shell warning is not the error"   t_a_login_shell_warning_is_not_the
 run_test "--keep-preamble keeps it raw"       t_keep_preamble_keeps_the_raw_stream
 run_test "no line, no cut"                    t_without_the_line_nothing_is_cut
 run_test "the command's output is never cut"  t_the_commands_own_output_is_never_cut
+run_test "unreachable, even behind a push"     t_a_host_out_of_reach_is_unreachable_even_with_a_push
+run_test "the advice names every group"       t_the_advice_names_every_group_and_every_host
+run_test "--stderr separate is not ignore"    t_stderr_separate_is_not_the_same_as_ignore
+run_test "--scrub is not masking numbers"     t_scrub_alone_is_not_called_masking_numbers
+run_test "one of anything is singular"        t_one_of_anything_is_singular
+run_test "doctor compares byte for byte"      t_doctor_compares_its_own_lines_byte_for_byte
+run_test "doctor does not split on the clock" t_doctor_does_not_split_a_fleet_by_the_clock
+run_test "every variable is in --help"        t_every_variable_it_reads_is_in_help
+run_test "- is stdout, and only that"         t_a_dash_is_stdout_and_stdout_carries_only_that
+run_test "--trim is accepted"                 t_trim_is_accepted_as_its_help_says
+run_test "exit 124 is not a timeout"          t_a_command_that_exits_124_itself_answered
+run_test "a flag replaces AGREE_SERVERS"      t_a_flag_replaces_agree_servers
+run_test "a tie names no side to fix"         t_a_tie_names_no_side_to_fix
+run_test "a non-numeric variable is refused"  t_a_variable_that_is_not_a_number_is_refused_by_name
 finish

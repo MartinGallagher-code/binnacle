@@ -103,7 +103,9 @@ t_missing_facts_are_skipped_with_a_reason() {
         search.wasted=null
     out="$(rs --from-facts "$TEST_TMPDIR/f.json" --all)"
     assert_contains "$out" "skipped"
-    assert_contains "$out" "pass a name your application"
+    # The reason wraps at its own column now; assert a piece of it that
+    # no line break can fall inside.
+    assert_contains "$out" "pass a name your"
 }
 
 t_csv_header_matches_why_slow() {
@@ -478,4 +480,109 @@ run_test "the budget arithmetic adds up"      t_the_budget_arithmetic_adds_up
 run_test "a zero query budget is refused"     t_a_query_budget_of_zero_is_refused_not_answered
 run_test "ndots:0 is a setting, not absent"   t_ndots_zero_is_a_setting_not_an_absent_one
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
+
+# -- BN-016 ------------------------------------------------------------------
+
+# fact KEY -- one fact from a --facts run on stdin, as Python prints it.
+fact() { "$PY" -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
+
+t_a_server_flag_replaces_the_environment_list() {
+    # -S was an append action defaulting to RESOLVE_SERVERS, so the flag
+    # added to the list instead of replacing it.
+    port="$(free_port)"
+    dead="$(free_port)"
+    start_fake_dns "$port" '{}'
+    out="$(RESOLVE_SERVERS="127.0.0.1:$dead" rs --server "127.0.0.1:$port" \
+        --no-stub --timeout 0.3 --facts)"
+    assert_eq "$(printf '%s' "$out" | fact srv.count)" "1"
+    assert_eq "$(printf '%s' "$out" | fact srv.list)" "['127.0.0.1:$port']"
+    # Without the flag the environment's list is the one asked.
+    out="$(RESOLVE_SERVERS="127.0.0.1:$port,127.0.0.1:$dead" rs --no-stub \
+        --timeout 0.3 --facts)"
+    assert_eq "$(printf '%s' "$out" | fact srv.count)" "2"
+}
+
+t_a_bad_environment_value_is_refused_by_name() {
+    set +e
+    out="$(RESOLVE_TIMEOUT=abc rs --help 2>&1)"
+    rc=$?
+    assert_status $rc 2
+    assert_contains "$out" "RESOLVE_TIMEOUT is not a number: 'abc'"
+    assert_not_contains "$out" "Traceback"
+    resolve_facts_json "$TEST_TMPDIR/f.json"
+    out="$(RESOLVE_MIN_SEVERITY=bad rs --from-facts "$TEST_TMPDIR/f.json" 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "info, warn, critical"
+    assert_not_contains "$out" "Traceback"
+}
+
+t_a_report_file_leaves_the_report_on_stdout() {
+    resolve_facts_json "$TEST_TMPDIR/f.json" srv.slowest_ms=800
+    out="$(rs --from-facts "$TEST_TMPDIR/f.json" --csv "$TEST_TMPDIR/o.csv")"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(cat "$TEST_TMPDIR/o.csv")" "NS_SLOW,CRITICAL"
+    out="$(rs --from-facts "$TEST_TMPDIR/f.json" --json "$TEST_TMPDIR/o.json")"
+    assert_contains "$out" "VERDICT"
+    out="$(rs --from-facts "$TEST_TMPDIR/f.json" --json)"
+    assert_not_contains "$out" "VERDICT"
+}
+
+t_a_short_name_is_tried_with_the_search_list() {
+    # `resolve app01` asked every resolver for "app01" alone and reported
+    # a CRITICAL "resolved on no server at all" while getaddrinfo, walking
+    # the search list, found it.
+    port="$(free_port)"
+    start_fake_dns "$port" \
+        '{"records": {"app01.corp.example": {"A": ["10.0.0.7"]}}, "nxdomain": ["app01.lab.example"]}'
+    printf 'nameserver 127.0.0.1\nsearch lab.example corp.example\n' \
+        > "$TEST_TMPDIR/rc"
+    out="$(rs --resolv-conf "$TEST_TMPDIR/rc" --server "127.0.0.1:$port" \
+        --no-stub --timeout 1 app01)"
+    assert_not_contains "$out" "resolved on no server"
+    assert_contains "$out" "10.0.0.7  (as app01.corp.example)"
+    # One search domain came back empty before the one that answered:
+    # one name, asked for A and AAAA.
+    assert_contains "$out" "2 wasted queries"
+    # --no-search asks for the name as typed and nothing else.
+    out="$(rs --resolv-conf "$TEST_TMPDIR/rc" --server "127.0.0.1:$port" \
+        --no-stub --timeout 1 --no-search app01 --csv)"
+    assert_contains "$out" "NAME_FAILS,CRITICAL"
+}
+
+t_the_search_walk_asks_every_type() {
+    # The search-cost walk asked only for A, so a domain holding only an
+    # AAAA record counted as a miss and the walk ran on past the answer.
+    port="$(free_port)"
+    start_fake_dns "$port" \
+        '{"records": {"db01.b.example.com": {"AAAA": ["fd00::7"]}}, "nxdomain": ["db01.a.example.com"]}'
+    printf 'nameserver 127.0.0.1\nsearch a.example.com b.example.com c.example.com\n' \
+        > "$TEST_TMPDIR/rc"
+    out="$(rs --resolv-conf "$TEST_TMPDIR/rc" --server "127.0.0.1:$port" \
+        --no-stub --timeout 1 db01 --facts)"
+    assert_eq "$(printf '%s' "$out" | fact search.wasted)" "1"
+    assert_eq "$(printf '%s' "$out" | fact search.wasted_queries)" "2"
+}
+
+t_small_times_and_long_titles_read_cleanly() {
+    # A 0.3ms resolver printed as "0ms", and a 28-character title ran into
+    # its detail with one space.
+    resolve_facts_json "$TEST_TMPDIR/f.json" stub.slowest_ms=400 \
+        srv.fastest_ms=0.31
+    out="$(rs --from-facts "$TEST_TMPDIR/f.json")"
+    assert_contains "$out" "answered in 0.31ms"
+    assert_not_contains "$out" "slow part getaddrinfo"
+    # On a healthy run the next steps keep the spaces that line them up.
+    resolve_facts_json "$TEST_TMPDIR/ok.json"
+    out="$(rs --from-facts "$TEST_TMPDIR/ok.json")"
+    assert_contains "$out" "why-slow                               (is it the box?)"
+}
+
+run_test "--server replaces RESOLVE_SERVERS"  t_a_server_flag_replaces_the_environment_list
+run_test "a bad env value is refused by name" t_a_bad_environment_value_is_refused_by_name
+run_test "a report file leaves the report"    t_a_report_file_leaves_the_report_on_stdout
+run_test "a short name walks the search list" t_a_short_name_is_tried_with_the_search_list
+run_test "the search walk asks every type"    t_the_search_walk_asks_every_type
+run_test "small times, long titles read well" t_small_times_and_long_titles_read_cleanly
 finish

@@ -582,12 +582,18 @@ t_an_item_with_a_control_character_is_refused() {
 }
 
 t_taking_from_an_empty_pile_says_so() {
+    # ...and exits 1. It exited 0, so `while muster take -o t; do ...;
+    # done` never stopped. The empty ticket is still written, so one
+    # left from an earlier take is not mistaken for this one.
     cd "$TEST_TMPDIR"
     mu add 'web[01-02]' >/dev/null 2>&1
     mu take 2 -o all.txt >/dev/null 2>&1
-    out="$(mu take 5 -o more.txt 2>&1 >/dev/null)"
+    echo web01 > more.txt
+    rc=0
+    out="$(mu take 5 -o more.txt 2>&1 >/dev/null)" || rc=$?
     assert_contains "$out" "no available items"
     assert_eq "$(items more.txt | wc -l | tr -d ' ')" "0"
+    assert_status "$rc" 1
 }
 
 t_no_verb_is_the_question_people_have() {
@@ -661,6 +667,88 @@ t_a_refused_release_does_not_blame_the_lease_length() {
     assert_not_contains "$out" "longer --lease"
 }
 
+t_every_variable_it_reads_is_in_help() {
+    # MUSTER_LOCK_TIMEOUT and MUSTER_STALE_LOCK were read but never
+    # mentioned, so a lock that timed out at 5s did not say why.
+    local out
+    out="$(mu --help)"
+    assert_contains "$out" "MUSTER_POOL"
+    assert_contains "$out" "MUSTER_LEASE"
+    assert_contains "$out" "MUSTER_AS"
+    assert_contains "$out" "MUSTER_LOCK_TIMEOUT"
+    assert_contains "$out" "MUSTER_STALE_LOCK"
+}
+
+t_a_variable_that_is_not_a_number_is_refused_by_name() {
+    # It was a traceback before anything else ran, --help included.
+    cd "$TEST_TMPDIR"
+    local out rc
+    rc=0
+    out="$(MUSTER_LOCK_TIMEOUT=soon mu --help 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "MUSTER_LOCK_TIMEOUT is not a number: 'soon'"
+    assert_not_contains "$out" "Traceback"
+    rc=0
+    out="$(MUSTER_STALE_LOCK=2m mu status 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "MUSTER_STALE_LOCK is not a number: '2m'"
+    # A lease is a duration, not a bare number, and is refused by name
+    # too -- "bad duration: forever" did not say where it came from.
+    mu add 'web[01-02]' >/dev/null 2>&1
+    rc=0
+    out="$(MUSTER_LEASE=forever mu take 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "MUSTER_LEASE is not a duration: 'forever'"
+    # --lease replaces it, so a bad one there is not read at all.
+    MUSTER_LEASE=forever mu take --lease 5m -o t.txt >/dev/null 2>&1
+    assert_eq "$(items t.txt | wc -l | tr -d ' ')" "1"
+}
+
+t_release_by_name_without_as_is_your_own() {
+    # The default holder is user@host:pid, and the pid was this
+    # process's, which no take ever recorded: every item was refused.
+    # Without --as, this user on this host is what "mine" means.
+    cd "$TEST_TMPDIR"
+    mu add 'web[01-04]' >/dev/null 2>&1
+    USER=tester mu take 2 -o mine.txt >/dev/null 2>&1
+    rc=0
+    out="$(USER=tester mu release --item web01 2>&1)" || rc=$?
+    assert_status "$rc" 0
+    assert_contains "$out" "released 1 item(s)"
+    assert_eq "$(mu list --state held | tail -n +2 | wc -l | tr -d ' ')" "1"
+    # Another user's take, or a holder named with --as, is still not.
+    USER=other mu take --item web03 -o other.txt >/dev/null 2>&1
+    mu take --item web04 --as alice -o alice.txt >/dev/null 2>&1
+    rc=0
+    out="$(USER=tester mu release --item web03,web04 2>&1)" || rc=$?
+    assert_status "$rc" 1
+    assert_contains "$out" "held by other@"
+    assert_contains "$out" "held by alice"
+    assert_eq "$(mu list --state held | tail -n +2 | wc -l | tr -d ' ')" "3"
+}
+
+t_take_by_name_is_all_or_nothing() {
+    # Naming items asks for that set. The rest used to be taken anyway,
+    # so the worker held part of a set it could not act on.
+    cd "$TEST_TMPDIR"
+    mu add 'web[01-03]' >/dev/null 2>&1
+    mu take --item web02 --as first -o a.txt >/dev/null 2>&1
+    rc=0
+    out="$(mu take --item 'web01,web02,web03' --as second -o b.txt 2>&1)" \
+        || rc=$?
+    assert_status "$rc" 1
+    assert_contains "$out" "not taken: web02 -- held by first"
+    assert_contains "$out" "took nothing"
+    assert_eq "$(items b.txt | wc -l | tr -d ' ')" "0"
+    assert_eq "$(mu list --state held | tail -n +2 | wc -l | tr -d ' ')" "1"
+    # An item that is not in the pool stops the take the same way.
+    rc=0
+    out="$(mu take --item 'web01,web99' --as second -o c.txt 2>&1)" || rc=$?
+    assert_status "$rc" 1
+    assert_eq "$(mu list --state held | tail -n +2 | wc -l | tr -d ' ')" "1"
+}
+
+
 echo "muster"
 run_test "no path argument may be the pool"  t_no_path_argument_may_be_the_pool
 run_test "a normal ticket path still works"  t_a_normal_ticket_path_still_works
@@ -707,10 +795,14 @@ run_test "the lock is not left behind"        t_the_lock_is_not_left_behind
 run_test "a stale lock is broken"             t_a_stale_lock_is_broken_not_waited_on_forever
 run_test "a fresh lock is waited for"         t_a_fresh_lock_is_waited_for_then_refused
 run_test "a control character is refused"     t_an_item_with_a_control_character_is_refused
-run_test "taking from an empty pile says so"  t_taking_from_an_empty_pile_says_so
+run_test "an empty pile says so, exits 1"    t_taking_from_an_empty_pile_says_so
 run_test "no verb is the question people ask" t_no_verb_is_the_question_people_have
 run_test "an empty pool says what to do"      t_an_empty_pool_says_what_to_do
 run_test "a pool that is not one is refused"  t_a_pool_that_is_not_one_is_refused
 run_test "--version matches the house format" t_version_matches_the_house_format
 run_test "help prints every verb's flags"     t_help_prints_every_verbs_flags
+run_test "every variable is in --help"       t_every_variable_it_reads_is_in_help
+run_test "a non-numeric variable is refused" t_a_variable_that_is_not_a_number_is_refused_by_name
+run_test "release --item without --as works" t_release_by_name_without_as_is_your_own
+run_test "take --item is all or nothing"     t_take_by_name_is_all_or_nothing
 finish

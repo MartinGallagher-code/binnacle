@@ -111,7 +111,7 @@ with the same problem emit byte-identical rows and land in the same group.
 ### why-slow
 
 Samples `/proc` twice, adds the kernel log, cgroup limits and filesystem
-fullness, and runs 30 rules. Container-aware: inside a cgroup your own limit
+fullness, and runs 31 rules. Container-aware: inside a cgroup your own limit
 is checked first, because a 4 GB container on a 256 GB host is out of memory
 while the host looks fine. Seven of the rules measure **ceilings rather than
 rates** — conntrack, file descriptors, task slots, ephemeral ports, the

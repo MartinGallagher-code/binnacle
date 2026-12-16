@@ -24,6 +24,8 @@ value to take it just as it is: pattern="a|b", note="".
 
 In the command, {name} puts that setting's value there instead of
 adding a flag, and {...} marks where the flags go (default: the end).
+Braces the command needs itself are written doubled when they hold a
+word on its own or before a space, as a {name} does: awk '{{print $1}}'.
 
 Options:
   -n, --dry-run       print the command line and stop
@@ -36,7 +38,8 @@ Options:
 The questions are one screen, with the command line they make written
 underneath.  Tab and the arrows move, Left and Right pick, Enter runs
 it, Esc runs nothing.  A name marked * is used in the command, so it
-has to have an answer.
+has to have an answer.  RIG_TEST_KEYS, for tests, presses keys instead
+of asking: RIG_TEST_KEYS='web01<tab><enter>'.
 
 Exit status
   the command's own, once it runs
@@ -60,7 +63,7 @@ import shutil
 import subprocess
 import sys
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 PROG = os.path.basename(sys.argv[0]) or "rig.py"
 
 # What a name may be: the dashes are optional and say how the flag is
@@ -70,10 +73,15 @@ PROG = os.path.basename(sys.argv[0]) or "rig.py"
 NAME_RE = re.compile(r"^(-{1,2})?([A-Za-z0-9][A-Za-z0-9_.\-]*)$")
 
 # `{name}` in the command, and the doubled braces that mean a brace.  A
-# name has to start with a letter, so `{}` for find, `{1..5}` and `{a,b}`
-# are not mistaken for one; awk's `{print}` is, and the refusal says how
-# to write it instead.
-PLACEHOLDER_RE = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_.\-]*)\}")
+# group whose first word stands alone or before a space is rig's: `{host}`,
+# and so also awk's `{print}`, `{print $1}` and `{ print }`, which are
+# refused alike with how to write them instead -- one rule, rather than
+# awk code that passes or not by whether it happens to have a space in it.
+# A group that opens any other way is not mistaken for one: `{}` for find,
+# `{1..5}`, `{a,b}`, `${HOME:-/tmp}`.
+PLACEHOLDER_RE = re.compile(
+    r"\{\{|\}\}|\{(\s*[A-Za-z_][A-Za-z0-9_.\-]*(?:\s[^{}]*)?)\}")
+NAME_ONLY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
 
 # The one argument that says where the flags go, when the end is wrong:
 # `ssh {...} host cmd`, where anything after the host is the remote
@@ -256,15 +264,22 @@ def read_config(path):
 # The command line
 # ---------------------------------------------------------------------------
 
-def placeholders(command):
-    """The names the command asks for by {name}, in order, once each."""
-    names = []
+def _groups(command):
+    """Every brace group in the command that is rig's, in order."""
     for arg in command:
         if arg == FLAGS_HERE:
             continue
         for m in PLACEHOLDER_RE.finditer(arg):
-            if m.group(1) and m.group(1) not in names:
-                names.append(m.group(1))
+            if m.group(1):
+                yield m.group(1)
+
+
+def placeholders(command):
+    """The names the command asks for by {name}, in order, once each."""
+    names = []
+    for text in _groups(command):
+        if NAME_ONLY_RE.match(text) and text not in names:
+            names.append(text)
     return names
 
 
@@ -273,6 +288,12 @@ def check_placeholders(command, settings, source):
     if sum(1 for a in command if a == FLAGS_HERE) > 1:
         raise ConfigError("%s appears twice in the command; the flags go "
                           "in one place" % FLAGS_HERE)
+    for text in _groups(command):
+        if not NAME_ONLY_RE.match(text):
+            raise ConfigError(
+                "{%s} in the command starts as a {name} does, but is not "
+                "one -- write {{%s}} to mean the braces themselves"
+                % (text, text))
     for name in placeholders(command):
         mine = [s for s in settings if s.name == name]
         if not mine:
@@ -341,6 +362,8 @@ def build_argv(command, settings, answers):
             return "{"
         if m.group(0) == "}}":
             return "}"
+        if not NAME_ONLY_RE.match(m.group(1)):
+            return m.group(0)
         return by_name.get(m.group(1)) or ""
 
     flags = []
@@ -721,13 +744,19 @@ OPTION_LINE_RE = re.compile(r"^( {0,30})(-{1,2}[A-Za-z0-9].*)$")
 OPTION_TOKEN_RE = re.compile(
     r"^(-{1,2}[A-Za-z0-9][A-Za-z0-9_.\-]*)(\[?=([^\]]*)\]?)?$")
 # What an option's argument looks like, as opposed to the first word of
-# its description: FILE, <file>, {a,b}, [=WHEN], a|b.
-ARG_RE = re.compile(r"^\[?(<[^>]+>|\{[^}]+\}|[A-Z][A-Z0-9_.\-]*|"
+# its description: FILE, FILE|SPEC, <file>, {a,b}, [=WHEN], a|b.
+ARG_RE = re.compile(r"^\[?(<[^>]+>|\{[^}]+\}|"
+                    r"[A-Z][A-Z0-9_.\-]*(\|[A-Z][A-Z0-9_.\-]*)*|"
                     r"[a-z0-9]+(\|[a-z0-9]+)+)\]?(\.\.\.)?$")
 DEFAULT_RE = re.compile(
     r"[(\[]\s*default[:=]?\s*['\"]?([^)\]'\"\s,;]+)['\"]?\s*[)\]]"
     r"|\bdefaults? (?:is|to)\s+['\"]?([^\s'\",;)]+)", re.I)
 SKIP_NAMES = frozenset(("--help", "--version", "--usage"))
+# A default that says what happens when the flag is left off, rather
+# than being a value to give it: `-o FILE (default: stdout)` uncommented
+# as `output=stdout` writes a file called stdout.
+NOT_A_VALUE = frozenset(("stdout", "stderr", "stdin", "here", "cwd",
+                         "none", "unset", "nothing"))
 
 
 class HelpOption(object):
@@ -749,7 +778,10 @@ class HelpOption(object):
         if a.startswith("{") and a.endswith("}"):
             return [c.strip() for c in a[1:-1].split(",") if c.strip()]
         if "|" in a:
-            return [c for c in a.split("|") if c]
+            alts = [c for c in a.split("|") if c]
+            # FILE|SPEC is two names for what goes there, not two values
+            # to pick between.
+            return None if all(c.isupper() for c in alts) else alts
         return None
 
     def default(self):
@@ -759,7 +791,9 @@ class HelpOption(object):
         value = (m.group(1) or m.group(2)).rstrip(".")
         # `(default: dredge-<stamp>)` describes a default rather than
         # being one, and a file that set it would pass the description.
-        return None if re.search(r"[<>{}]", value) else value
+        if re.search(r"[<>{}]", value) or value.lower() in NOT_A_VALUE:
+            return None
+        return value
 
     def setting(self):
         """The line this flag becomes, by the file's own rules."""
@@ -788,8 +822,9 @@ def _clean_help(text):
     return text.expandtabs(8)
 
 
-def _parse_spec(spec):
-    """`-j N, --jobs N` -> the names, the argument, whether it is optional."""
+def _parse_one(spec):
+    """`-j N, --jobs N` -> the names, the argument, whether it is
+    optional, and whether that was all of SPEC."""
     names, arg, optional = [], None, False
     parts = [p for p in re.split(r",?\s+|,(?=-)|\|(?=-)", spec.strip()) if p]
     for n, tok in enumerate(parts):
@@ -798,7 +833,7 @@ def _parse_spec(spec):
             # say --no-quiet itself if it wants the other one.
             m = OPTION_TOKEN_RE.match(re.sub(r"^--\[no-?\]", "--", tok))
             if not m:
-                break
+                return (names, arg, optional, False) if names else None
             names.append(m.group(1))
             if m.group(2):
                 arg = arg or m.group(3) or "VALUE"
@@ -808,14 +843,39 @@ def _parse_spec(spec):
             arg = tok
             optional = tok.startswith("[")
         else:
+            return (names, arg, optional, False) if names else None
+    return (names, arg, optional, True) if names else None
+
+
+def _parse_spec(spec):
+    """Each flag SPEC describes, as (names, argument, optional).
+
+    A slash between flags is two flags described on one line -- agree's
+    `--ssh CMD/--scp CMD`, `--head N/--tail N` -- each with its own
+    argument, where reading them as one would lose the second and the
+    argument both.  A short flag and a long one alone, `-v/--verbose`,
+    are one flag spelled two ways, as `-v, --verbose` would be.
+    """
+    found = []
+    for piece in re.split(r"\s*/\s*(?=-)", spec.strip()):
+        one = _parse_one(piece)
+        if one is None:
             break
-    return (names, arg, optional) if names else None
+        found.append(one[:3])
+        if not one[3]:
+            # Description words: anything after them is prose.
+            break
+    if len(found) == 2 and all(len(n) == 2 for n in found[0][0]) \
+            and all(n.startswith("--") for n in found[1][0]):
+        (n1, a1, o1), (n2, a2, o2) = found
+        return [(n1 + n2, a1 or a2, o1 or o2)]
+    return found
 
 
 def parse_help(text):
     """Every flag a help page or man page describes, once each, in order."""
     lines = _clean_help(text).splitlines()
-    out, seen = [], set()
+    out, seen = [], {}
     i = 0
     while i < len(lines):
         m = OPTION_LINE_RE.match(lines[i].rstrip())
@@ -828,9 +888,8 @@ def parse_help(text):
         spec, desc = (body[:gap.start()], body[gap.end():]) if gap \
             else (body, "")
         parsed = _parse_spec(spec)
-        if parsed is None:
+        if not parsed:
             continue
-        opt = HelpOption(parsed[0], parsed[1], parsed[2], spec.strip())
         more = [desc.strip()] if desc.strip() else []
         # The description carries on underneath, indented further: a
         # man page puts all of it there.
@@ -841,17 +900,30 @@ def parse_help(text):
                 break
             more.append(nxt.strip())
             i += 1
-        opt.desc = " ".join(more)
-        low = opt.desc.lower()
-        if SKIP_NAMES.intersection(opt.names) \
-                or (opt.names in (["-h"], ["-?"]) and "help" in low) \
-                or (opt.names == ["-V"] and "version" in low):
-            continue
-        key = opt.names[-1]
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(opt)
+        for names, arg, optional in parsed:
+            opt = HelpOption(names, arg, optional, spec.strip())
+            opt.desc = " ".join(more)
+            low = opt.desc.lower()
+            if SKIP_NAMES.intersection(opt.names) \
+                    or (opt.names in (["-h"], ["-?"]) and "help" in low) \
+                    or (opt.names == ["-V"] and "version" in low):
+                continue
+            prior = next((seen[n] for n in opt.names if n in seen), None)
+            if prior is None:
+                for n in opt.names:
+                    seen[n] = opt
+                out.append(opt)
+                continue
+            # Described twice: a tool's own summary, and argparse's list
+            # under it.  The first is kept, but what it left out the
+            # second may have -- reachable's `--require WHAT` is
+            # `{ssh,ping,both,any}` in the list, and a choice is what the
+            # file should ask, not a blank.
+            if (prior.arg is None and opt.arg) \
+                    or (opt.choices() and not prior.choices()):
+                prior.arg, prior.optional = opt.arg, opt.optional
+            if not prior.desc:
+                prior.desc = opt.desc
     return out
 
 
@@ -1026,7 +1098,7 @@ def build_parser():
     return p
 
 
-def main(argv=None):
+def _main(argv=None):
     _stdio_safe()
     argv = sys.argv[1:] if argv is None else list(argv)
     ours, command = split_argv(argv)
@@ -1086,12 +1158,19 @@ def main(argv=None):
     return 126
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """The entry point for the installed command as well as for ``python3
+    FILE``: the console script calls this directly, never the ``__main__``
+    block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        sys.exit(CANCELLED)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 # ---------------------------------------------------------------------------
 # Why this file has no imports from its siblings
