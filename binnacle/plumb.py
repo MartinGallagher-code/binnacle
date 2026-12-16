@@ -65,7 +65,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 PROG = os.path.basename(sys.argv[0]) or "plumb.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

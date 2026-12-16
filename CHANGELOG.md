@@ -4,6 +4,111 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-16
+
+shared_tools BN-017, BN-018 and BN-020: the two items 0.14.0 left, and
+two places where 0.14.0 did not do what its notes said. Found while the
+binnacle book was brought up to date (BN-019).
+
+### Added
+
+- **`reckon --baseline` compares loss and queueing, beside efficiency.**
+  A fault that drops a few per cent of round trips, or fills a buffer,
+  while every flow still reaches its rate, moved nothing the comparison
+  looked at. Each host's figures are now compared as the median over the
+  flows it is an end of:
+  - its loss, on the flows the hardware has room for (the ones
+    `LOSS_BELOW_CAPACITY` reads; an unpaced flow's loss is the link it
+    fills);
+  - its RTT added under load, on every flow (with `--idle`).
+
+  Six new rules, `HOST_LOSS_ROSE`, `GROUP_LOSS_ROSE`, `FLEET_LOSS_ROSE`,
+  `HOST_RTT_ROSE`, `GROUP_RTT_ROSE` and `FLEET_RTT_ROSE`, name a host whose
+  figure rose while its rack held, a rack while the other racks held, or
+  the fleet. A rack's finding says whether the flows crossing its boundary
+  or those inside it carry the rise. A host the efficiency rules already
+  name is not named twice: their finding says what its loss and RTT did.
+- `reckon --loss-rise PTS` (`RECKON_LOSS_RISE`, default 1, mx summarize's
+  loss line), `--rtt-rise US` (`RECKON_RTT_RISE`, default 50) and
+  `--rtt-factor F` (`RECKON_RTT_FACTOR`, default 2) set what counts as a
+  rise. An RTT rise has to clear both the microseconds and the factor, so
+  a full link's standing queue is not named for jitter.
+- `reckon --json` carries each host's `median_loss_pct` and
+  `median_added_rtt_us`. With `--baseline` it also carries their figures
+  then and the change, and `loss` and `added_rtt` in its `baseline` block.
+  `--overlay` carries `reckon_loss` and `reckon_median_added_rtt`. Either
+  file is the next run's baseline. No field was renamed or removed.
+- **netmesh reports carry probe sequence numbers.** Every `tx` and `rx` row
+  ends with `seq_min` and `seq_max`: the lowest and highest probe sequence
+  number the interval sent the peer or received from it, blank when there
+  were none. Both ends of a pair see the same probes, so these line two
+  hosts' reports up with no clock involved.
+- `netmesh summarize --json` gains:
+  - `window.placed_by`: `sequence`, or `clock` for reports from an older
+    agent;
+  - `window.hosts`: each host's first and last counted stamps and what it
+    left out, on its own clock (`null` for a host with nothing counted);
+  - `window.hosts_left_out`;
+  - `window_notes`: the summary's sentences about where the window could
+    not be placed.
+
+### Changed
+
+- `reckon`: a figure one of the two runs lacks is "not compared", never a
+  change, and the BASELINE block says which and why. The cases are:
+  - a baseline from reckon 0.14.0 or earlier, which still loads and still
+    compares efficiency;
+  - a run without `--idle`;
+  - an unpaced run;
+  - an iperf run.
+- `netmesh summarize`:
+  - `left out:` under the header, and `--json`'s
+    `left_out_start_s`/`left_out_stop_s`, are now the most any one host
+    left out, on its own clock.
+  - `reports span` is the longest single host's report, on its own clock;
+    it used to add the hosts' clock offset.
+  - An agent's own first interval is never counted, and its last is
+    counted when every other agent was still up, so a correct-clock run's
+    figures can shift slightly from 0.14.0's.
+- **Two documents on one stdout are refused in every tool.** why-slow,
+  plumb, resolve, skew, during, reckon, agree and reachable now refuse,
+  before anything runs (status 2), to put two of their documents (CSV,
+  JSON, samples, overlay, flows, merged CSV) on stdout at once, as dredge
+  and logtriage did. A CSV followed by a JSON is neither. 0.14.0's notes
+  said every tool refused it.
+
+### Fixed
+
+- **`netmesh` cut its run window by comparing one host's clock with
+  another's.** A host whose clock was out had probes cut or kept at the
+  wrong place, and that read as loss:
+  - one host a minute ahead put 1.74% on a pair that lost nothing;
+  - a host a day out put 9.09% on every pair into it;
+  - a clock stepped 90 s back mid-run put up to 3.48%;
+  - two real agents on loopback, with one clock a minute ahead, read 18%.
+
+  `summarize` (and so `check` and `run`) now places every agent's start and
+  stop by the probes' sequence numbers. A probe sent in one host's interval
+  and counted in another's ties the two together, whatever the clocks say.
+  So the same run gives the same loss figures whatever the clocks' offset,
+  of any size, or a step mid-run. Reports from an older agent are still cut
+  by the clocks, and the summary says so and points at `skew`.
+- `netmesh summarize` says so when the window cannot be placed, rather than
+  counting it as loss:
+  - a host none of whose intervals had every agent running is left out
+    (`Nothing from HOST is counted`), and its pairs get no forward/return
+    split;
+  - a run too short for any interval to have every agent up still counts
+    every row, and says so (`Every row is counted`).
+- A bad `LOGTRIAGE_WEIGHTS` is refused by name under `--help` too, as the
+  numeric `LOGTRIAGE_*` variables are and as logtriage's manual said.
+
+### Left
+
+- `netmesh`: the forward/return split and `--load-split` still line rows
+  up by their stamps. The split withholds what only disagreeing clocks
+  produce (BN-016), and the sequence ties could replace its stamp matching.
+
 ## [0.14.0] - 2026-12-15
 
 shared_tools BN-016: the 116 rough edges the binnacle book (BN-014) found in
@@ -3034,6 +3139,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.15.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.12.1...v0.13.0
