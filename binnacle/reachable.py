@@ -49,7 +49,7 @@ import sys
 import time
 from datetime import date
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 PROG = os.path.basename(sys.argv[0]) or "reachable.py"
 
 # Lines this tool has commented out carry this marker, so a later run can
@@ -873,6 +873,10 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    if args.csv == "" and args.json == "":
+        die("--csv and --json both want standard output, where only one "
+            "document can go: give one of them a path")
     if args.in_place and args.path == "-":
         die("cannot rewrite stdin in place")
     if args.in_place and args.output:

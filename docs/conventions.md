@@ -96,7 +96,9 @@ For a file that really is called `-`, write `./-`.
 When the CSV or JSON goes to stdout, stdout carries that document and
 nothing else, so it can be piped straight into the next program. When it is
 written to a file, the human report still prints, as it would without the
-flag.
+flag. Only one document can go to stdout: asking for two there at once
+(`--csv - --json -`) is refused before anything runs, with status 2, and
+the refusal names them.
 
 An output is written beside the file it replaces and renamed over it when
 it is complete. A run that fails part way (a full disk, a quota, Ctrl-C)

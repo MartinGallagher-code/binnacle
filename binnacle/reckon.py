@@ -34,7 +34,8 @@ Inputs:
       --group-kind KIND  the container whose uplinks its servers share
                                          (RECKON_GROUP_KIND, default rack)
       --baseline FILE    an earlier reckoning's --json or --overlay: say
-                         which hosts fell since         (RECKON_BASELINE)
+                         which hosts fell since, and whose loss or RTT
+                         under load rose                (RECKON_BASELINE)
       --ramp PATH...     mx reports of a ramp -- one history whose rate
                          steps up, or a directory per step: fit a model
 
@@ -48,6 +49,13 @@ Judgement:
                                                         (RECKON_MTU, 1500)
       --drop PTS         a fall of this many points since --baseline is a
                          regression                       (RECKON_DROP, 5)
+      --loss-rise PTS    loss this many points above --baseline's is new
+                         loss                         (RECKON_LOSS_RISE, 1)
+      --rtt-rise US      RTT added under load this many us above
+                         --baseline's is a queue that grew
+                                                       (RECKON_RTT_RISE, 50)
+      --rtt-factor F     ... when it is also this many times what it was
+                                                     (RECKON_RTT_FACTOR, 2)
       --keep-up PCT      a ramp step keeps up when it delivers this much of
                          what it asked                (RECKON_KEEP_UP, 98)
 
@@ -92,7 +100,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 PROG = os.path.basename(sys.argv[0]) or "reckon.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -142,6 +150,27 @@ LOSS_PCT = 1.0
 # RTT growth smaller than this is not a queue worth naming, whatever the
 # ratio: 20 us idle against 90 us loaded is 4.5x and is still nothing.
 MIN_ADDED_RTT_US = 50.0
+
+# What --baseline calls a rise in loss or in queueing, beside --drop's fall
+# in efficiency -- so a fault that costs packets or adds a queue, at an
+# efficiency that held, is a change too.
+#
+# Loss: LOSS_PCT points, mx summarize's own line.  Below it, loss is noise
+# on a busy fabric, so a rise smaller than that is noise as well; a host's
+# median moving by that much is a host whose paths now drop.
+#
+# Queueing: the RTT added under load MIN_ADDED_RTT_US more than then, for
+# the reason that is the floor above, and twice what it was.  Both figures
+# are already the queue, not a ratio against an idle floor of a few tens
+# of microseconds, so --bloat's 4 would let a queue grow from 1 ms to 3.9
+# ms unremarked.  Doubling is the line netmesh draws when it looks for the
+# hop a queue formed at (half its --bloat-factor).  The factor keeps a full
+# link's standing queue -- hundreds of microseconds in both runs -- from
+# being named for jitter; the floor keeps a 5 us queue that became 12 from
+# being named at all.
+DEFAULT_LOSS_RISE = LOSS_PCT
+DEFAULT_RTT_RISE = MIN_ADDED_RTT_US
+DEFAULT_RTT_FACTOR = 2.0
 
 # How iperf-orchestrator ran its tests, which decides what ran at once.
 IPERF_MODES = ("parallel", "sequential-host", "sequential-pair")
@@ -1320,6 +1349,13 @@ def load_names(path):
 # against its own expectation.  So the --json or --overlay kept from an
 # earlier run is all a comparison needs, and reckon keeps no state of its
 # own: the file you kept is the history.
+#
+# Beside it, each host's loss and queueing, which a fault can move while
+# efficiency holds.  Loss only on flows the hardware has room for: there it
+# should be nothing at any target, where an unpaced flow's loss is the link
+# it fills and moves with how hard the agents push.  Queueing is the RTT a
+# flow adds under load over its idle RTT, on every flow: a full link's
+# standing queue is bounded by its buffer, so the baseline holds it too.
 
 class Baseline(object):
     def __init__(self, path):
@@ -1329,6 +1365,8 @@ class Baseline(object):
         self.unit = None
         self.describe = None
         self.hosts = {}         # host -> efficiency %, None if not compared
+        self.loss = {}          # host -> median loss % of flows with room
+        self.rtt = {}           # host -> median RTT added under load, us
         self.nic = {}           # host -> NIC Gb/s its model used
         self.flows = {}         # (src, dst, layer) -> efficiency %
         self.bad = 0            # values that were not numbers, left out
@@ -1347,12 +1385,17 @@ def _finite_number(v):
             and math.isfinite(v))
 
 
-def _base_value(b, v):
+def _base_value(b, v, signed=False):
     """A number the baseline holds, or None.  Blank is "not compared" and
     stays None quietly; anything else that is not a number -- a string, a
     bool, NaN, a negative efficiency -- is counted, so a hand-edited or
     truncated file says it was, instead of reading as a host that fell to
-    nothing."""
+    nothing.
+
+    `signed` is for the figures that can honestly be below zero: mx's loss
+    is 100 - replies/requests, and a reply landing an interval late reads
+    a hair under nothing; an RTT under load a few microseconds below the
+    idle one is the same noise the other way."""
     if v is None or v == "":
         return None
     if isinstance(v, str):
@@ -1361,7 +1404,7 @@ def _base_value(b, v):
         except ValueError:
             b.bad += 1
             return None
-    if not _finite_number(v) or v < 0:
+    if not _finite_number(v) or (v < 0 and not signed):
         b.bad += 1
         return None
     return float(v)
@@ -1395,6 +1438,10 @@ def _baseline_json(b, text):
             b.bad += 1
             continue
         b.hosts[h["host"]] = _base_value(b, h.get("efficiency_pct"))
+        # Absent from a reckoning older than these figures, and from one
+        # that could not measure them: not compared, never a change.
+        b.loss[h["host"]] = _base_value(b, h.get("median_loss_pct"), True)
+        b.rtt[h["host"]] = _base_value(b, h.get("median_added_rtt_us"), True)
     hw = doc.get("hardware")
     hw_hosts = hw.get("hosts") if isinstance(hw, dict) else None
     for name, h in (hw_hosts.items() if isinstance(hw_hosts, dict) else ()):
@@ -1449,6 +1496,10 @@ def _baseline_overlay(b, text):
             runs.add(_label(meta["run"]))
         if test == prefix + "efficiency":
             b.hosts[target] = _base_value(b, value)
+        elif test == prefix + "loss":
+            b.loss[target] = _base_value(b, value, True)
+        elif test == prefix + "median_added_rtt":
+            b.rtt[target] = _base_value(b, value, True)
         elif test == prefix + "nic_gbps":
             nic = _base_value(b, value)
             if nic:
@@ -1670,9 +1721,14 @@ def _flow_mtu(f, hw, idle, default):
 # ---------------------------------------------------------------------------
 
 class HostStat(object):
+    # added_rtt is the worst of its own flows, as mx reports RTT; rtt is the
+    # median over every flow it is an end of, the reading efficiency and
+    # loss make, and the one --baseline compares (see analyse).
     __slots__ = ("name", "expected", "achieved", "efficiency", "compared",
                  "short", "limit", "limit_on", "verdict", "reported",
-                 "added_rtt", "group", "then", "change")
+                 "added_rtt", "group", "then", "change",
+                 "loss", "loss_flows", "loss_then", "loss_change",
+                 "rtt", "rtt_flows", "rtt_then", "rtt_change")
 
     def __init__(self, name):
         for key in self.__slots__:
@@ -1697,6 +1753,9 @@ class Analysis(object):
         self.baseline = None
         self.base_missing = []      # compared then, not in this run at all
         self.base_nic = []          # modelled at another NIC speed then
+        # Hosts the loss and RTT rules have named, each chain its own: one
+        # host can lose more and queue longer, and both are findings.
+        self.rose = {"loss": set(), "rtt": set()}
 
 
 def analyse(run, hw, idle, idle_dropped, args):
@@ -1760,6 +1819,19 @@ def analyse(run, hw, idle, idle_dropped, args):
         grown = [f.added_rtt for f in touching
                  if f.src == name and f.added_rtt is not None]
         hs.added_rtt = max(grown) if grown else None
+        # What --baseline compares beside efficiency, read the way
+        # efficiency is: the median over every flow it is an end of, so a
+        # host whose own link drops or queues has all its flows moved, and
+        # its peers have one each.  (The worst of its flows would put one
+        # host's queue on every host that sends to it.)  Loss only where the
+        # hardware had room for the target, the flows LOSS_BELOW_CAPACITY
+        # reads: elsewhere it is the full link, and moves with how hard the
+        # agents push.
+        lost = [f.loss for f in touching
+                if f.loss is not None and f.limit == TARGET]
+        hs.loss, hs.loss_flows = _median(lost), len(lost)
+        waits = [f.added_rtt for f in touching if f.added_rtt is not None]
+        hs.rtt, hs.rtt_flows = _median(waits), len(waits)
         hs.limit, hs.limit_on = _host_limit(out)
         if not hs.reported:
             hs.verdict = "NO-DATA"
@@ -1777,7 +1849,8 @@ def analyse(run, hw, idle, idle_dropped, args):
 
 
 def compare_baseline(c, b):
-    """Each host's and flow's efficiency then, and the change since.
+    """Each host's and flow's efficiency then, and the change since; and
+    each host's loss and queueing then, and theirs.
 
     Only where both runs compared it: a host the baseline could not model,
     or one this run cannot, has no change rather than a fall to nothing.
@@ -1787,6 +1860,15 @@ def compare_baseline(c, b):
         hs.then = b.hosts.get(name)
         if hs.then is not None and hs.efficiency is not None:
             hs.change = hs.efficiency - hs.then
+        # Loss and queueing the same way, each on its own: a baseline
+        # older than these figures, or a run with no --idle, leaves them
+        # not compared rather than changed.
+        hs.loss_then = b.loss.get(name)
+        if hs.loss_then is not None and hs.loss is not None:
+            hs.loss_change = hs.loss - hs.loss_then
+        hs.rtt_then = b.rtt.get(name)
+        if hs.rtt_then is not None and hs.rtt is not None:
+            hs.rtt_change = hs.rtt - hs.rtt_then
     for f in c.compared:
         f.then = b.flows.get((f.src, f.dst, f.layer or ""))
         if f.then is not None:
@@ -2416,6 +2498,49 @@ RULES = [
          "above --short -- below it, FLEET_SHORT says so, with the "
          "baseline's figure beside it.  Every host at once is something "
          "they all share: the test's settings, a roll-out, the switches."),
+    Rule("HOST_LOSS_ROSE", "host loss rose",
+         "A host whose loss rose --loss-rise points or more (default %g, "
+         "mx summarize's loss line) since --baseline while the rest of its "
+         "rack -- or, with no rack, the fleet -- held.  Its loss is the "
+         "median of the flows it is an end of that the hardware has room "
+         "for, the ones LOSS_BELOW_CAPACITY reads; elsewhere loss is the "
+         "full link, and moves with how hard the test pushes.  A few per "
+         "cent of round trips lost is inside --drop, so this names a host "
+         "going wrong that the efficiency rules cannot see.  One they have "
+         "named already is not named again: their finding says its loss "
+         "rose." % DEFAULT_LOSS_RISE),
+    Rule("GROUP_LOSS_ROSE", "rack loss rose",
+         "Half or more of a rack's hosts' loss rose --loss-rise points since "
+         "--baseline while the other racks held.  The flows crossing its "
+         "boundary losing more than the flows inside it puts the new loss "
+         "on its uplinks; both alike, on its switch or what its hosts "
+         "share."),
+    Rule("FLEET_LOSS_ROSE", "fleet loss rose",
+         "The median host's loss rose --loss-rise points since --baseline.  "
+         "Every host at once is something they all share: the test's "
+         "settings, a roll-out, the switches."),
+    Rule("HOST_RTT_ROSE", "host RTT rose",
+         "A host whose RTT under load -- loaded RTT over idle, the queue its "
+         "flows wait in; the median of the flows it is an end of -- rose "
+         "--rtt-rise us (default %g) and to --rtt-factor times (default %g) "
+         "what it was since --baseline, while the rest of its rack -- or, "
+         "with no rack, the fleet -- held.  Needs --idle in both runs.  A "
+         "queue costs no throughput until it overflows, so this names a "
+         "buffer filling that the efficiency rules cannot see; the factor "
+         "keeps a full link's standing queue from being named for jitter."
+         % (DEFAULT_RTT_RISE, DEFAULT_RTT_FACTOR)),
+    Rule("GROUP_RTT_ROSE", "rack RTT rose",
+         "Half or more of a rack's hosts' RTT under load rose by --rtt-rise "
+         "and --rtt-factor since --baseline while the other racks held.  "
+         "The flows crossing its boundary queueing longer than the flows "
+         "inside it puts the queue on its uplinks; both alike, on its "
+         "switch."),
+    Rule("FLEET_RTT_ROSE", "fleet RTT rose",
+         "The median host's RTT under load rose by --rtt-rise and "
+         "--rtt-factor since --baseline.  A heavier load fills every queue "
+         "further, so it says when the two runs were described "
+         "differently; otherwise it is the switches' buffers or a "
+         "roll-out."),
     Rule("FLOW_SHORT", "path short",
          "Flows short between hosts that are otherwise fine: a path, not a "
          "host -- an ECMP member, a cable, one spine."),
@@ -2758,7 +2883,8 @@ def r_host_short(c):
                            "(median of its flows; limit %s) while %s is at "
                            "%.0f%%%s" % (name, eff,
                                          limit_text(hs.limit, hs.limit_on, c),
-                                         where, ref, _was(c, [hs.then])),
+                                         where, ref, _was(c, [hs.then])
+                                         + _rose_too(c, [name])),
                            "The fault is on %s or its link, not the fabric: "
                            "`why-slow --ssh %s` for the box, `during` around "
                            "a rerun for what limited it, and `ethtool -S` on "
@@ -2856,6 +2982,7 @@ def r_group_short(c):
                    "(`agree` across them finds the one that differs from "
                    "the healthy racks)." % g.label)
         say += _was(c, [c.hosts[h].then for h in short])
+        say += _rose_too(c, short)
         out.append(Finding(RULE_BY_ID["GROUP_SHORT"], sev, "*", say, fix))
     return out, None
 
@@ -2983,6 +3110,7 @@ def r_host_regressed(c):
                "since %s, while %s"
                % (name, hs.then, hs.efficiency, c.baseline.since(),
                   _moved(where, ref)))
+        say += _rose_too(c, [name])
         if name in c.base_nic:
             say += (" -- and its NIC is modelled at another speed than "
                     "then, so part of the fall is the declaration")
@@ -3059,6 +3187,7 @@ def r_group_regressed(c):
                    "configuration or firmware), or a change rolled out to "
                    "these hosts and not the others; `agree` across one of "
                    "them and a host in a rack that held finds it." % g.label)
+        say += _rose_too(c, fell)
         sev = CRITICAL if now < c.args.fail else WARN
         out.append(Finding(RULE_BY_ID["GROUP_REGRESSED"], sev, "*", say, fix))
     return out, None
@@ -3093,6 +3222,371 @@ def r_fleet_regressed(c):
                     "does.  Look for what changed for all of them between the "
                     "runs: the test's own settings, a driver, firmware or "
                     "kernel roll-out, or the switches' configuration.")], None
+
+
+# Loss and queueing since --baseline: a fault can cost packets or build a
+# queue while every flow still reaches its rate, and then nothing above
+# moves.  Each figure is its own chain in the efficiency rules' shape -- a
+# host against its rack-mates, a rack against the other racks, the fleet
+# last -- and judges only the hosts those rules left: a host already named
+# as short or fallen is not named again, and the finding that named it
+# says what its loss and RTT did instead (_rose_too).
+
+def _loss_text(v):
+    # Two places, as the FLOWS table prints loss, and never "-0.00%": a
+    # reply that landed an interval late is not a gain.
+    return _fixed(v, 2) + "%"
+
+
+class _Rise(object):
+    """One figure --baseline compares beside efficiency."""
+
+    key = noun = over = of_flows = verb = None
+    ids = ()
+
+    def pair(self, hs):
+        then, now = getattr(hs, self.key + "_then"), getattr(hs, self.key)
+        return None if then is None or now is None else (then, now)
+
+    def moved(self, who, then, now):
+        if self.text(then) == self.text(now):
+            return "%s held" % who
+        return "%s went from %s to %s" % (who, self.text(then),
+                                          self.text(now))
+
+
+class _LossRise(_Rise):
+    key, noun, over, verb = "loss", "loss", "", "lose"
+    of_flows = "median of its flows with room for their target"
+    ids = ("HOST_LOSS_ROSE", "GROUP_LOSS_ROSE", "FLEET_LOSS_ROSE")
+
+    def text(self, v):
+        return _loss_text(v)
+
+    def rose(self, args, then, now):
+        return now - then >= args.loss_rise
+
+    def threshold(self, args):
+        return "%g point%s or more" % (args.loss_rise,
+                                       "" if args.loss_rise == 1 else "s")
+
+    def flow_value(self, f):
+        return f.loss if f.limit == TARGET else None
+
+    def not_compared(self, c):
+        if c.baseline is None:
+            return "no --baseline: nothing earlier to compare with"
+        if c.run.source != "mx":
+            return "iperf reports no loss"
+        if not any(v is not None for v in c.baseline.loss.values()):
+            return ("the baseline holds no loss figures: it was reckoned "
+                    "by an earlier reckon, or of a run with no flow that "
+                    "had room for its target")
+        if not any(h.loss is not None for h in c.hosts.values()):
+            return ("no flow in this run had room for its target, and loss "
+                    "is compared only on those: an unpaced flow's loss is "
+                    "the link it fills")
+        if not any(h.loss_change is not None for h in c.hosts.values()):
+            return "no host's loss was measured in both runs"
+        return None
+
+
+class _RttRise(_Rise):
+    key, noun, over, verb = "rtt", "RTT under load", " over idle", "add"
+    of_flows = "median of its flows"
+    ids = ("HOST_RTT_ROSE", "GROUP_RTT_ROSE", "FLEET_RTT_ROSE")
+
+    def text(self, v):
+        return fmt_us(0.0 if round(v) == 0 else v)     # never "-0 us"
+
+    def rose(self, args, then, now):
+        return now - then >= args.rtt_rise and now >= args.rtt_factor * then
+
+    def threshold(self, args):
+        return "%g us and %gx or more" % (args.rtt_rise, args.rtt_factor)
+
+    def flow_value(self, f):
+        return f.added_rtt
+
+    def not_compared(self, c):
+        if c.baseline is None:
+            return "no --baseline: nothing earlier to compare with"
+        if c.run.source != "mx":
+            return "iperf reports no RTT"
+        if c.idle is None:
+            return ("no --idle: the RTT added under load needs this run's "
+                    "idle RTT")
+        if not any(v is not None for v in c.baseline.rtt.values()):
+            return ("the baseline holds no RTT added under load: it was "
+                    "reckoned without --idle, or by an earlier reckon")
+        if not any(h.rtt is not None for h in c.hosts.values()):
+            return "no flow in this run has an idle RTT to measure against"
+        if not any(h.rtt_change is not None for h in c.hosts.values()):
+            return "no host's RTT under load was measured in both runs"
+        return None
+
+
+LOSS_RISE, RTT_RISE = _LossRise(), _RttRise()
+
+
+def _rises(c, fig):
+    """host -> (then, now) for every host this chain may still judge."""
+    out = {}
+    for name, hs in c.hosts.items():
+        if name in c.explained or name in c.rose[fig.key]:
+            continue
+        p = fig.pair(hs)
+        if p is not None:
+            out[name] = p
+    return out
+
+
+def _held(c, fig, pairs, names):
+    """Whether NAMES, taken together, did not rise: medians then and now,
+    as a host's own figure is a median."""
+    then = _median([pairs[n][0] for n in names])
+    now = _median([pairs[n][1] for n in names])
+    if then is None or now is None:
+        return None, None, None
+    return not fig.rose(c.args, then, now), then, now
+
+
+def _eff_note(hs):
+    """'; its efficiency held at 100%' -- the point of these findings, said:
+    the host still reaches its rate, which is why no rule above named it."""
+    if hs.change is None:
+        return ""
+    if int(round(hs.change)) == 0:
+        return "; its efficiency held at %.0f%%" % hs.efficiency
+    return "; its efficiency moved %s, to %.0f%%" % (_pts(hs.change),
+                                                      hs.efficiency)
+
+
+def _rose_too(c, names):
+    """'; its loss rose from 0.00% to 3.00%' -- for a host or rack a rule
+    above has named for its efficiency.  The loss and RTT chains leave a
+    host that is explained alone, so what they would have said goes here:
+    a host that fell because it now drops packets is one finding that says
+    both."""
+    if c.baseline is None or not names:
+        return ""
+    said = []
+    for fig in (LOSS_RISE, RTT_RISE):
+        pairs = [p for p in (fig.pair(c.hosts[n]) for n in names) if p]
+        if not pairs:
+            continue
+        then = _median([p[0] for p in pairs])
+        now = _median([p[1] for p in pairs])
+        if fig.rose(c.args, then, now):
+            said.append((fig.noun, fig.text(then), fig.text(now), fig.over))
+    if not said:
+        return ""
+    who = "its" if len(names) == 1 else "their"
+    text = "; %s %s rose from %s to %s%s" % ((who,) + said[0])
+    for more in said[1:]:
+        text += ", and %s %s from %s to %s%s" % ((who,) + more)
+    return text
+
+
+def _worst_peer(c, fig, name):
+    """The other end of NAME's flow with the most of FIG, for a command --
+    picked as LOSS_BELOW_CAPACITY and QUEUEING pick their worst flow."""
+    flows = sorted(((fig.flow_value(f), f) for f in c.by_host.get(name, [])
+                    if fig.flow_value(f) is not None),
+                   key=lambda vf: (-vf[0], vf[1].src, vf[1].dst))
+    if not flows:
+        return "PEER"
+    f = flows[0][1]
+    return f.dst if f.src == name else f.src
+
+
+def _host_rose(c, fig):
+    why = fig.not_compared(c)
+    if why:
+        return None, why
+    pairs = _rises(c, fig)
+    out = []
+    order = sorted(pairs, key=lambda n: (pairs[n][0] - pairs[n][1], n))
+    for name in order:
+        then, now = pairs[name]
+        if not fig.rose(c.args, then, now):
+            continue
+        hs = c.hosts[name]
+        mates = [n for n in pairs if n != name and hs.group is not None
+                 and c.hosts[n].group == hs.group]
+        if mates:
+            where = "the rest of %s" % c.hw.groups[hs.group].label
+        else:
+            mates = [n for n in pairs if n != name]
+            where = "the rest of the fleet"
+        held, mt, mn = _held(c, fig, pairs, mates)
+        # Its neighbours rose with it: that is the rack's finding or the
+        # fleet's, below, not this host's.
+        if not held:
+            continue
+        c.rose[fig.key].add(name)
+        say = ("%s's %s rose from %s to %s%s since %s (%s), while %s%s"
+               % (name, fig.noun, fig.text(then), fig.text(now), fig.over,
+                  c.baseline.since(), fig.of_flows,
+                  fig.moved(where, mt, mn), _eff_note(hs)))
+        peer = _worst_peer(c, fig, name)
+        if fig is LOSS_RISE:
+            fix = ("Something on %s or its link drops packets it did not "
+                   "drop then, and not on its neighbours: `ethtool -S` on "
+                   "its NIC for errors, discards and ring drops that are "
+                   "new, `netmesh check %s %s` to split the loss into "
+                   "forward and return, and `during` on it for drops in "
+                   "receive processing -- then the cable or optic."
+                   % (name, name, peer))
+        else:
+            fix = ("A queue grew on %s's paths and not on its neighbours': "
+                   "`netmesh run --baseline` under this load names the hop "
+                   "the latency appears at, and `agree` across %s and a "
+                   "rack-mate finds a setting that changed (interrupt "
+                   "coalescing, ring sizes, the qdisc)." % (name, name))
+        out.append(Finding(RULE_BY_ID[fig.ids[0]], WARN, name, say, fix))
+    return out, None
+
+
+def _group_rose(c, fig):
+    why = fig.not_compared(c)
+    if why:
+        return None, why
+    if not c.hw.groups:
+        return None, "no racks: no layout, or none that holds a measured host"
+    kind = c.hw.group_kind
+    pairs = _rises(c, fig)
+    out = []
+    for gname in sorted(c.hw.groups):
+        g = c.hw.groups[gname]
+        members = [h for h in g.hosts if h in pairs]
+        if len(members) < 2:
+            continue
+        rose = [h for h in members if fig.rose(c.args, *pairs[h])]
+        if len(rose) < 2 or len(rose) * 2 < len(members):
+            continue
+        others = [n for n in pairs if c.hosts[n].group != gname]
+        held, ot, on = _held(c, fig, pairs, others)
+        if not held:
+            continue
+        # Where the figure is now, across the boundary and inside it: the
+        # rise is the hosts', and this says which links carry it.
+        cross, inside = [], []
+        for f in c.run.flows:
+            v = fig.flow_value(f)
+            if (v is None or f.src in c.explained
+                    or f.dst in c.explained):
+                continue
+            a = c.hw.hosts[f.src].group == gname
+            b = c.hw.hosts[f.dst].group == gname
+            if a and b:
+                inside.append(v)
+            elif a or b:
+                cross.append(v)
+        mc, mi = _median(cross), _median(inside)
+        c.rose[fig.key].update(rose)
+        then = _median([pairs[h][0] for h in rose])
+        now = _median([pairs[h][1] for h in rose])
+        say = ("%s %s: %d of its %d hosts' %s rose since %s, median %s to "
+               "%s%s, while %s"
+               % (kind, g.label, len(rose), len(members), fig.noun,
+                  c.baseline.since(), fig.text(then), fig.text(now),
+                  fig.over, fig.moved("the other %ss" % kind, ot, on)))
+        if mc is not None:
+            say += ("; flows crossing its boundary now %s %s, %s"
+                    % (fig.verb, fig.text(mc),
+                       "those inside it %s" % fig.text(mi)
+                       if mi is not None else
+                       "and none inside it were measured"))
+        uplinks = mc is not None and (mi is None
+                                      or fig.rose(c.args, mi, mc))
+        if fig is LOSS_RISE and uplinks:
+            fix = ("Packets leaving %s are dropped now that were not then: "
+                   "an uplink or LAG member taking errors, an optic "
+                   "failing, or a policer.  The switch's counters on its "
+                   "uplinks show errors and discards, and `netmesh check` "
+                   "across them splits forward from return." % g.label)
+        elif fig is LOSS_RISE:
+            fix = ("Not its uplinks -- traffic that stays inside %s loses "
+                   "packets too.  What its hosts share changed: the switch "
+                   "(its buffers, configuration or firmware), or a change "
+                   "rolled out to these hosts and not the others; `agree` "
+                   "across one of them and a host in a rack that held "
+                   "finds it." % g.label)
+        elif uplinks:
+            fix = ("Queues grew on the way out of %s: its uplinks carry "
+                   "traffic this test does not send, or fewer links than "
+                   "they did (a LAG member down, ECMP hashing onto fewer), "
+                   "or their buffers changed.  `netmesh paths --compare` "
+                   "shows whether the paths out of it changed, and `netmesh "
+                   "run --baseline` under load names the hop." % g.label)
+        else:
+            fix = ("Not its uplinks -- traffic that stays inside %s queues "
+                   "longer too: the switch (its buffers or QoS), or a "
+                   "change rolled out to these hosts and not the others; "
+                   "`agree` across one of them and a host in a rack that "
+                   "held finds it." % g.label)
+        out.append(Finding(RULE_BY_ID[fig.ids[1]], WARN, "*", say, fix))
+    return out, None
+
+
+def _fleet_rose(c, fig):
+    why = fig.not_compared(c)
+    if why:
+        return None, why
+    pairs = _rises(c, fig)
+    if len(pairs) < 2:
+        return None, "fewer than two hosts compared in both runs"
+    held, then, now = _held(c, fig, pairs, list(pairs))
+    if held:
+        return [], None
+    rose = len([p for p in pairs.values() if fig.rose(c.args, *p)])
+    say = ("the fleet's %s rose from %s to %s%s since %s (median host; %d "
+           "of %d hosts up %s)"
+           % (fig.noun, fig.text(then), fig.text(now), fig.over,
+              c.baseline.since(), rose, len(pairs), fig.threshold(c.args)))
+    if c.baseline.describe and c.baseline.describe != c.run.describe():
+        say += ("; the runs differ -- that one was %s, this one %s"
+                % (c.baseline.describe, c.run.describe()))
+    if fig is LOSS_RISE:
+        fix = ("Every host loses more at once, which no single faulty part "
+               "does.  Look for what changed for all of them between the "
+               "runs: the test's own settings (a target nearer what the "
+               "links carry, another packet size), a driver, firmware or "
+               "kernel roll-out, or the switches' configuration -- "
+               "buffers, QoS, a policer.")
+    else:
+        fix = ("Every host's queue grew at once, which no single faulty "
+               "part does.  A heavier load fills every queue further, so "
+               "compare runs at the same target first; then look for what "
+               "changed for all of them: the switches' buffers or QoS, or a "
+               "driver, firmware or kernel roll-out (interrupt "
+               "coalescing).")
+    return [Finding(RULE_BY_ID[fig.ids[2]], WARN, "*", say, fix)], None
+
+
+def r_host_loss(c):
+    return _host_rose(c, LOSS_RISE)
+
+
+def r_group_loss(c):
+    return _group_rose(c, LOSS_RISE)
+
+
+def r_fleet_loss(c):
+    return _fleet_rose(c, LOSS_RISE)
+
+
+def r_host_rtt(c):
+    return _host_rose(c, RTT_RISE)
+
+
+def r_group_rtt(c):
+    return _group_rose(c, RTT_RISE)
+
+
+def r_fleet_rtt(c):
+    return _fleet_rose(c, RTT_RISE)
 
 
 def r_flow_short(c):
@@ -3533,6 +4027,10 @@ EVALUATORS = [
     ("HOST_REGRESSED", r_host_regressed),
     ("GROUP_REGRESSED", r_group_regressed),
     ("FLEET_REGRESSED", r_fleet_regressed),
+    ("HOST_LOSS_ROSE", r_host_loss), ("GROUP_LOSS_ROSE", r_group_loss),
+    ("FLEET_LOSS_ROSE", r_fleet_loss),
+    ("HOST_RTT_ROSE", r_host_rtt), ("GROUP_RTT_ROSE", r_group_rtt),
+    ("FLEET_RTT_ROSE", r_fleet_rtt),
     ("FLOW_SHORT", r_flow_short), ("LOSS_BELOW_CAPACITY", r_loss),
     ("QUEUEING", r_queueing),
 ]
@@ -3570,6 +4068,13 @@ LEADS = {
     "HOST_REGRESSED": "A host fell since the baseline.",
     "GROUP_REGRESSED": "A whole rack fell since the baseline.",
     "FLEET_REGRESSED": "The whole fleet fell since the baseline.",
+    "HOST_LOSS_ROSE": "A host's loss rose since the baseline.",
+    "GROUP_LOSS_ROSE": "A whole rack's loss rose since the baseline.",
+    "FLEET_LOSS_ROSE": "The whole fleet's loss rose since the baseline.",
+    "HOST_RTT_ROSE": "A queue grew on a host's paths since the baseline.",
+    "GROUP_RTT_ROSE": "Queues grew across a whole rack since the baseline.",
+    "FLEET_RTT_ROSE": "Queues grew across the whole fleet since the "
+                      "baseline.",
     "RAMP_ERRATIC": "The steps of the ramp disagree with each other.",
     "FIT_CHECK": "The fitted model does not describe the ramp.",
     "RAMP_CPU": "The ramp found the test hosts' limit, not the network's.",
@@ -3618,6 +4123,10 @@ def verdict_line(c, findings):
     if _no_baseline(c) is None:
         since = ", and no host fell %g points since %s" % (
             c.args.drop, c.baseline.since())
+        also = [fig.noun for fig in (LOSS_RISE, RTT_RISE)
+                if fig.not_compared(c) is None]
+        if also:
+            since += ", nor did any host's %s rise" % " or ".join(also)
     return ("Every host is within %g%% of what its hardware allows (median "
             "host %.0f%%)%s: the fabric delivers what it was built to."
             % (c.args.short, _median(effs), since))
@@ -3746,12 +4255,29 @@ def render_baseline(c):
         notes.append("%d host(s) are modelled at another NIC speed than in "
                      "the baseline, so their change is partly the "
                      "declaration: %s" % (len(c.base_nic), _names(c.base_nic)))
+    for fig in (LOSS_RISE, RTT_RISE):
+        out.append("             " + _wrap(_rise_line(c, fig), 13))
     if b.bad:
         notes.append("%d value(s) in the baseline are not numbers and are "
                      "left out" % b.bad)
     for note in notes:
         out.append("  NOTE       " + _wrap(note, 13))
     return out
+
+
+def _rise_line(c, fig):
+    """The BASELINE block's line for loss or RTT: what was compared, or why
+    it was not -- a figure one of the runs lacks is never a change, and
+    the report says which runs lacked it."""
+    why = fig.not_compared(c)
+    if why:
+        return "%s: not compared -- %s" % (fig.noun, why)
+    both = [p for p in (fig.pair(h) for h in c.hosts.values()) if p]
+    return ("%s: %d hosts in both; median host %s then, %s now; %d rose %s"
+            % (fig.noun, len(both), fig.text(_median([p[0] for p in both])),
+               fig.text(_median([p[1] for p in both])),
+               len([p for p in both if fig.rose(c.args, *p)]),
+               fig.threshold(c.args)))
 
 
 def _worst_first(eff):
@@ -3889,7 +4415,8 @@ def render_human(c, findings, skipped, args, C):
         out.append("    %s" % _wrap(
             "Nothing to chase: the run reached what its hardware allows.  "
             "Keep this run's --json: given to the next run as --baseline, "
-            "it says which hosts fell since.", 4))
+            "it says which hosts fell since, and whose loss or RTT under "
+            "load rose.", 4))
     else:
         seen = set()
         for fix in fixes:
@@ -3990,7 +4517,26 @@ def _baseline_record(c):
         "rose": sorted(h.name for h in both if h.change >= c.args.drop),
         "not_in_this_run": c.base_missing,
         "nic_changed": c.base_nic, "unreadable_values": b.bad,
+        "loss": _rise_record(c, LOSS_RISE, {"rise_pts": c.args.loss_rise}),
+        "added_rtt": _rise_record(c, RTT_RISE,
+                                  {"rise_us": c.args.rtt_rise,
+                                   "factor": c.args.rtt_factor}),
     }
+
+
+def _rise_record(c, fig, rec):
+    """The baseline block's loss or RTT: who rose, or why nobody could."""
+    unit = "pct" if fig is LOSS_RISE else "us"
+    both = dict((h.name, p) for h, p in ((h, fig.pair(h))
+                                         for h in c.hosts.values()) if p)
+    rec.update({
+        "not_compared": fig.not_compared(c),
+        "hosts_in_both": len(both),
+        "median_then_" + unit: _median([p[0] for p in both.values()]),
+        "median_now_" + unit: _median([p[1] for p in both.values()]),
+        "rose": sorted(n for n, p in both.items() if fig.rose(c.args, *p)),
+    })
+    return rec
 
 
 def render_json(c, findings, skipped, path):
@@ -4027,6 +4573,12 @@ def render_json(c, findings, skipped, path):
             "reported": h.reported, "compared_flows": h.compared,
             "short_flows": h.short, "added_rtt_us": h.added_rtt,
             "baseline_efficiency_pct": h.then, "change_pts": h.change,
+            "median_loss_pct": h.loss, "loss_flows": h.loss_flows,
+            "baseline_median_loss_pct": h.loss_then,
+            "loss_change_pts": h.loss_change,
+            "median_added_rtt_us": h.rtt, "added_rtt_flows": h.rtt_flows,
+            "baseline_median_added_rtt_us": h.rtt_then,
+            "added_rtt_change_us": h.rtt_change,
         } for _n, h in sorted(c.hosts.items())],
         "baseline": _baseline_record(c),
         "flows": [flow_record(f, c.run.unit) for f in
@@ -4072,6 +4624,17 @@ def overlay_tests(c):
         tests.append(("added_rtt", 'unit=us\thigher=bad\tagg=max\tdecimals=0\t'
                                    'short=+RTT\tlabel="RTT added under load, '
                                    'worst peer"'))
+    # What the next run's --baseline compares beside efficiency: each
+    # host's median, the figure its rules read.  Declared only when some
+    # host has one -- an unpaced run has no flow with room, so no loss.
+    if any(h.loss is not None for h in c.hosts.values()):
+        tests.append(("loss", 'unit=%\thigher=bad\tagg=median\tdecimals=2\t'
+                              'short=LOSS\tlabel="Loss with room for the '
+                              'target, median flow"'))
+    if any(h.rtt is not None for h in c.hosts.values()):
+        tests.append(("median_added_rtt", 'unit=us\thigher=bad\tagg=median\t'
+                                          'decimals=0\tshort=MRTT\tlabel="RTT '
+                                          'added under load, median flow"'))
     # The change since --baseline, in points of efficiency, on a diverging
     # ramp centred on "no change".  +/-50 is the ends: a fall that size is
     # already a fault, and a wider scale would leave a fall of --drop's few
@@ -4110,6 +4673,13 @@ def _points(v):
     to no change, and the viewer paints a minus sign as a fall."""
     text = "%.1f" % v
     return "0.0" if text == "-0.0" else text
+
+
+def _fixed(v, places):
+    """V to PLACES, never "-0.000": a reply a hair late is not a gain, and
+    the viewer paints the sign."""
+    text = "%.*f" % (places, v)
+    return text.lstrip("-") if float(text) == 0 else text
 
 
 def render_overlay(c, prefix, run_label, path):
@@ -4159,6 +4729,13 @@ def render_overlay(c, prefix, run_label, path):
                    source=hh.nic_source)
         if h.added_rtt is not None and c.idle is not None:
             sample("added_rtt", name, "%.0f" % h.added_rtt)
+        # A place more than the viewer shows, as efficiency has, so the
+        # next run's baseline reads close to what this one measured.
+        if h.loss is not None:
+            sample("loss", name, _fixed(h.loss, 3), flows=h.loss_flows)
+        if h.rtt is not None:
+            sample("median_added_rtt", name, _fixed(h.rtt, 1),
+                   flows=h.rtt_flows)
         if h.change is not None:
             sample("change", name, _points(h.change), then="%.1f" % h.then)
     for f in sorted(c.compared, key=lambda f: (f.src, f.dst, f.layer or "")):
@@ -4566,6 +5143,12 @@ def build_parser():
                    default=_env_num("MTU", int, DEFAULT_MTU))
     p.add_argument("--drop", type=float, metavar="PTS",
                    default=_env_num("DROP", float, DEFAULT_DROP))
+    p.add_argument("--loss-rise", type=float, metavar="PTS",
+                   default=_env_num("LOSS_RISE", float, DEFAULT_LOSS_RISE))
+    p.add_argument("--rtt-rise", type=float, metavar="US",
+                   default=_env_num("RTT_RISE", float, DEFAULT_RTT_RISE))
+    p.add_argument("--rtt-factor", type=float, metavar="F",
+                   default=_env_num("RTT_FACTOR", float, DEFAULT_RTT_FACTOR))
     p.add_argument("--keep-up", type=float, metavar="PCT",
                    default=_env_num("KEEP_UP", float, DEFAULT_KEEP_UP))
     p.add_argument("--predict", type=float, metavar="PPS",
@@ -4630,6 +5213,16 @@ def check_args(args):
     if not (math.isfinite(args.drop) and args.drop > 0):
         die("--drop must be a number of points above zero, not %g"
             % args.drop)
+    # A rise of nothing would name every host whose figure held.
+    if not (math.isfinite(args.loss_rise) and args.loss_rise > 0):
+        die("--loss-rise must be a number of points above zero, not %g"
+            % args.loss_rise)
+    if not (math.isfinite(args.rtt_rise) and args.rtt_rise > 0):
+        die("--rtt-rise must be a number of microseconds above zero, not %g"
+            % args.rtt_rise)
+    if not (math.isfinite(args.rtt_factor) and args.rtt_factor >= 1):
+        die("--rtt-factor must be 1 or more (1 is --rtt-rise alone), not %g"
+            % args.rtt_factor)
     if args.fail > args.short:
         die("--fail (%g) is the lower line and --short (%g) the upper"
             % (args.fail, args.short))
@@ -4674,6 +5267,16 @@ def _main(argv=None):
     for key in ("overlay", "flows", "csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    out = ["--" + k for k in ("overlay", "flows", "csv", "json")
+           if getattr(args, k) == ""]
+    if len(out) > 1:
+        die("%s %s standard output, where only one document can go: "
+            "give %s a path" % (" and ".join([", ".join(out[:-1]),
+                                               out[-1]]),
+                                 "both want" if len(out) == 2 else "all want",
+                                 "one of them" if len(out) == 2
+                                 else "all but one of them"))
     if layout and not os.path.isfile(layout):
         die("no such layout: %s" % layout)
 

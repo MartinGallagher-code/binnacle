@@ -62,7 +62,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 # Over --ssh this file arrives on the stdin of `python3 -`, where argv[0]
 # is "-": the heading, the advice and the JSON's meta.tool all named the
 # tool "-".  Read from stdin it is why-slow, whatever it was called here.
@@ -2532,6 +2532,10 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    if args.csv == "" and args.json == "":
+        die("--csv and --json both want standard output, where only one "
+            "document can go: give one of them a path")
 
     if args.rules:
         return cmd_rules()

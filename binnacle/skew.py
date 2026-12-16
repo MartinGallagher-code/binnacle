@@ -61,7 +61,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 PROG = os.path.basename(sys.argv[0]) or "skew.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -1640,6 +1640,10 @@ def _main(argv=None):
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")
+    # Two documents on one stdout is neither of them.
+    if args.csv == "" and args.json == "":
+        die("--csv and --json both want standard output, where only one "
+            "document can go: give one of them a path")
 
     if args.servers is None and _env("SERVERS"):
         args.servers = [s.strip() for s in _env("SERVERS").split(",")

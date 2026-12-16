@@ -70,7 +70,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 PROG = os.path.basename(sys.argv[0]) or "logtriage.py"
 
 MAX_BUCKETS = 4096
@@ -1427,6 +1427,9 @@ def build_parser():
     p.add_argument("--burst-factor", type=float, default=5.0)
     # Left unset here and read in _main, so a bad value can be refused
     # under the name it came from.
+    # Read here, as the numbers above are, so that a bad LOGTRIAGE_WEIGHTS
+    # is refused by name under --help too, before argparse prints it.
+    parse_weights(_env("WEIGHTS"), "LOGTRIAGE_WEIGHTS")
     p.add_argument("--weights")
     p.add_argument("--by", default="program", choices=["program", "none"])
     p.add_argument("--multiline", default="auto", choices=["auto", "off"])

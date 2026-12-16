@@ -45,6 +45,8 @@ MUST_REFUSE = {
     ("netmesh", "--jobs"), ("netmesh", "--port"),
     ("reckon", "--nic-gbps"), ("reckon", "--mtu"), ("reckon", "--drop"),
     ("reckon", "--keep-up"), ("reckon", "--predict"),
+    ("reckon", "--loss-rise"), ("reckon", "--rtt-rise"),
+    ("reckon", "--rtt-factor"),
     ("resolve", "--timeout"), ("resolve", "--attempts"),
     ("skew", "--timeout"), ("skew", "--attempts"), ("skew", "--samples"),
 }
