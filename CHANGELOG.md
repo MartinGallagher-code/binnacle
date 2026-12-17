@@ -4,6 +4,17 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-17
+
+shared_tools ST-049: the private board's link is out of `CLAUDE.md`.
+
+### Changed
+
+- **`CLAUDE.md` no longer links the owner's ticket board.** The board is
+  private, and only public things are linked from this repository; the
+  line that linked it now says so instead. Documentation only: no tool
+  changes behaviour.
+
 ## [0.15.0] - 2026-12-16
 
 shared_tools BN-017, BN-018 and BN-020: the two items 0.14.0 left, and
@@ -3139,6 +3150,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.15.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.0...v0.13.1
