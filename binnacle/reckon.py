@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
 """reckon.py -- what should this run have reached, and where did it fall short?
 
-Usage: reckon floor.dc --mx reports/               an mx run against the hardware
+Usage: reckon floor.dc --mx reports/               an mx run against hardware
        reckon floor.dc --iperf iperf_overlay.tsv   an iperf run against it
        reckon --nic-gbps 25 --mx reports/          no layout: the NICs alone
        reckon floor.dc --mx reports/ --idle idle/  add queueing, from netmesh
@@ -100,7 +100,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "reckon.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

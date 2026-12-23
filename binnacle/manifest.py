@@ -41,7 +41,7 @@ import os
 import re
 import sys
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "manifest.py"
 
 DEFAULT_ROLE = "server"
@@ -175,6 +175,28 @@ def expand_range(spec):
     for it in items:
         out.extend(expand_range(before + it + after))
     return out
+
+
+# canonical copy: binnacle/agree.py check_brackets.
+def check_brackets(tok):
+    """Refuse a selector term whose brackets do not pair, or hold
+    nothing: a range is only read between a [ and its ], so the
+    half-written `rack[1-2` would be looked up as a name, find nothing,
+    and drop out of a comma list whose other terms still answered."""
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +617,14 @@ def compile_term(term, kinds, unknown, loose=None):
     if term.startswith("+"):
         tag = term[1:].lower()
         return lambda el: tag in el.tags
+
+    # A bracket in a name, an id or a path is a range or a glob's class,
+    # and either way it pairs.  One that does not is a typing slip: read
+    # as a name it found nothing, and in a comma list the other terms
+    # answered without it.  key=value is left alone: an attribute's
+    # value can hold anything, and its glob may have to say so.
+    if term.find("=") <= 0:
+        check_brackets(term)
 
     m = re.match(r"^([A-Za-z_][\w-]*)\[(.+)\]$", term)
     if m:

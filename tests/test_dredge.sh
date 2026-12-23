@@ -186,6 +186,15 @@ t_brackets_that_do_not_pair_are_refused() {
         assert_status $rc 2
         assert_contains "$out" "bad brackets in host token '$spec'"
     done
+    # Nor is a range read with nothing between its brackets: app[] was
+    # collected from as a host of that name.
+    for spec in 'app[]' 'app[]=10.20.1.1'; do
+        set +e
+        out="$(dr logs/app.log -S "$spec" -d out 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "empty brackets in host token '$spec'"
+    done
     assert_eq "$(ssh_calls)" "0"
 }
 
@@ -204,8 +213,12 @@ t_a_range_carries_the_letters_in_front_of_its_numbers() {
 
 t_an_interrupted_run_exits_130() {
     # Sent from Python: a job bash puts in the background starts with
-    # SIGINT ignored.  The ssh says when it has been started, so the
-    # signal lands on a run that is waiting for a host, not on start-up.
+    # SIGINT ignored -- and so does everything under it, this suite
+    # included when it is itself run in the background, so the run is
+    # started with the signal put back to its default.  The ssh says when
+    # it has been started, and the signal is sent then: it lands on a run
+    # that is waiting for a host, not on start-up, and no pause stands in
+    # for how long start-up takes.
     cat > "$FAKE_BIN/ssh" <<'SHIM'
 #!/bin/bash
 : > "$TEST_TMPDIR/ssh-started"
@@ -218,11 +231,13 @@ import os, signal, subprocess, sys, time
 
 p = subprocess.Popen([sys.executable, sys.argv[1], "logs/app.log",
                       "-S", "web01", "--ssh", sys.argv[2], "-d", "out"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-deadline = time.time() + 20
+                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                     preexec_fn=lambda: signal.signal(signal.SIGINT,
+                                                      signal.SIG_DFL))
+deadline = time.time() + 60
 while not os.path.exists("ssh-started") and time.time() < deadline:
     time.sleep(0.05)
-time.sleep(0.2)
+print("ssh-started=%d" % os.path.exists("ssh-started"))
 p.send_signal(signal.SIGINT)
 try:
     err = p.communicate(timeout=30)[1].decode("utf-8", "replace")
@@ -233,6 +248,7 @@ except subprocess.TimeoutExpired:
     print("rc=never")
 EOF
 )"
+    assert_contains "$out" "ssh-started=1"
     assert_contains "$out" "rc=130"
     assert_contains "$out" "interrupted"
     assert_not_contains "$out" "Traceback"

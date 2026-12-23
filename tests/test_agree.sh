@@ -150,6 +150,55 @@ t_brackets_that_do_not_pair_are_refused() {
     assert_contains "$out" "rbn2=[fe80::1]:2222"
 }
 
+t_empty_brackets_are_refused() {
+    # A range is only read when something stands between its brackets,
+    # so app[] went on as a host of that name.  Refused by name, exit 2,
+    # before any host is contacted.
+    install_fake_ssh
+    for spec in 'app[]' 'app[]=10.0.0.1' 'app[1-2]=10.0.0.[]'; do
+        for verb in hosts run; do
+            set +e
+            out="$(ag_verb "$verb" -S "$spec" -- true 2>&1)"; rc=$?
+            set -e
+            assert_status $rc 2
+            assert_contains "$out" "empty brackets in host token '$spec'"
+        done
+    done
+    assert_eq "$(ssh_calls)" "0"
+}
+
+t_names_that_are_one_address_are_said_once_on_stderr() {
+    # vip[1-2]=ADDR is two names at one address, and is not refused: but
+    # each name is then asked the same machine, and their agreeing says
+    # nothing about a second one.  Said once, on stderr; the grouping,
+    # the exit status and every document are what they were.
+    seed
+    cd "$TEST_TMPDIR"
+    out="$(ag -S 'vip[1-2]=node01,node02' --csv r.csv --json r.json \
+           -- cat answer 2> err)"
+    assert_status $? 0
+    assert_contains "$out" "3 hosts, 1 group, 3 agree"
+    assert_not_contains "$out" "one address"
+    assert_eq "$(grep -c 'one address' err)" 1
+    assert_contains "$(cat err)" "2 names are one address (node01 is vip1, vip2): a machine answers once under each of its names, and agrees with itself"
+    assert_not_contains "$(cat r.csv r.json)" "one address"
+    # stdout still carries only the document it was asked for
+    out="$(ag -S 'vip[1-2]=node01' --quiet --json - -- cat answer 2> err)"
+    printf '%s' "$out" | "$PY" -c 'import json,sys; json.load(sys.stdin)'
+    assert_contains "$(cat err)" "2 names are one address"
+    # a bare name and another name for it, and two addresses at once
+    out="$("$PY" "$AG" hosts -S 'node01,alias=node01,a=10.0.0.1:2222,b=10.0.0.1:2222' 2> err)"
+    assert_eq "$(echo "$out" | wc -l | tr -d ' ')" "4"
+    assert_contains "$(cat err)" "4 names are 2 addresses (node01 is node01, alias; 10.0.0.1:2222 is a, b)"
+    # one address on two ports is two places, and a list where every
+    # name has its own address says nothing; nor does what --first cut
+    "$PY" "$AG" hosts -S 'a=10.0.0.1:2201,b=10.0.0.1:2202,node01,node02' \
+        > /dev/null 2> err
+    assert_eq "$(cat err)" ""
+    "$PY" "$AG" hosts -S 'vip[1-2]=node01' --first 1 > /dev/null 2> err
+    assert_eq "$(cat err)" ""
+}
+
 t_help_says_how_a_range_pairs_and_how_it_exits() {
     out="$("$PY" "$AG" --help)"
     assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
@@ -1264,6 +1313,8 @@ run_test "--help has pairing and exit status"  t_help_says_how_a_range_pairs_and
 run_test "host file: comments, order, dedup"   t_host_file_comments_and_order
 run_test "one name at two addresses is refused" t_one_name_at_two_addresses_is_refused
 run_test "brackets that do not pair are refused" t_brackets_that_do_not_pair_are_refused
+run_test "empty brackets are refused"       t_empty_brackets_are_refused
+run_test "names at one address are said once" t_names_that_are_one_address_are_said_once_on_stderr
 run_test "the old --hosts is gone"             t_the_old_hosts_spelling_is_gone
 run_test "the old -H is gone too"              t_the_old_inline_spelling_is_gone
 run_test "majority baseline, minority diffed"  t_majority_is_baseline_and_minority_is_diffed

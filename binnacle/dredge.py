@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
-"""dredge.py -- bring an answer back from every host, named so you can tell them apart.
+"""dredge.py -- bring an answer back from every host, named to tell them apart.
 
 Usage: dredge /var/log/syslog --servers hosts.txt    one file from every host
-       dredge --cmd 'ss -s' --servers hosts.txt      what a command says, instead
-       dredge /var/log/syslog --tail 200 -S 'web[01-40]'   only the last 200 lines
+       dredge --cmd 'ss -s' --servers hosts.txt      what a command says instead
+       dredge /var/log/syslog --tail 200 -S 'web[01-40]'   its last 200 lines
        dredge /etc/nginx --servers hosts.txt         a whole directory each
        dredge /var/log/app.log --since -1h           only what changed lately
-       dredge --cmd 'uptime' --tag before --servers h  labelled, to keep runs apart
-       dredge /var/log/app.log --follow -d out       only what is new since last time
-       dredge /var/log/app.log --daemon -d out       ... and again every five minutes
-       dredge --cmd probe --tsv m.tsv --servers h     a table of what each one said
+       dredge --cmd uptime --tag before --servers h  labelled to keep runs apart
+       dredge /var/log/app.log --follow -d out       what is new since last time
+       dredge /var/log/app.log --daemon -d out       ... again every 5 minutes
+       dredge --cmd probe --tsv m.tsv --servers h    a table of what each said
        dredge --cmd uptime --relay bastion --servers h  through a jump box
 
 Options:
@@ -123,7 +123,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "dredge.py"
 # What this tool is, as opposed to what it was invoked as: the state file
 # is stamped with it, so a copy running under another name still
@@ -442,6 +442,9 @@ def check_brackets(tok):
     if depth:
         die("bad brackets in host token %r: every [ needs its own ] before "
             "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 # canonical copy: binnacle/agree.py expand_token.

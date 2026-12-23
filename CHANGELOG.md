@@ -4,6 +4,88 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-23
+
+shared_tools BN-029 to BN-032: what the work on 0.17.0 turned up and left.
+Each item was confirmed against 0.17.0 before it was changed.
+
+### Added
+
+- **`netmesh`: `selftest`, `check` and `run` answer SIGHUP** (a closed
+  terminal, a dropped ssh session) as they answer SIGTERM: they tidy up, say
+  `hung up`, and exit 129 where a Ctrl-C exits 130. A SIGHUP that was being
+  ignored when netmesh started (`nohup`) stays ignored.
+- **`agree` says which names in the list are one address**
+  (`vip[1-2]=10.20.1.9`, or `a=10.0.0.1,b=10.0.0.1`), in one line on stderr
+  before any host is contacted: a machine answers once under each of its
+  names and agrees with itself. The grouping, the exit status and every
+  report, CSV and JSON are unchanged.
+- **`during --samples` writes a last column, `procs_hidden`** (1, 0 or
+  blank), and `--json` carries `run.procs_hidden`, so `--from-samples`
+  reaches the same conclusion about a hidden `/proc` as the live run. A
+  series without the column is read as before.
+
+### Changed
+
+- **`during --interval` under 0.02 is a usage error**, exit status 2, naming
+  the floor, before anything is run (`DURING_INTERVAL` too). It used to run
+  the whole window, sample nothing and exit 1. `--from-samples`, `--rules`
+  and `--explain` do not look at it.
+- **`netmesh check` and `run` say `terminated`**, not `interrupted`, when it
+  was a SIGTERM that stopped them while probing.
+- **`netmesh clean`, and so `check`, with `--include-self` removes
+  `--remote-dir` itself** after the per-host directories, if a deploy of
+  netmesh's made it and nothing else is in it.
+- **The manual states each tool's rule for a host written twice the same
+  way**, and why: `agree` drops the second, `reachable` probes it once and
+  keeps both lines, `dredge` and `netmesh gen` refuse it.
+  `docs/conventions.md` says which tools answer SIGTERM and SIGHUP, and with
+  what status.
+- **`netmesh --help` names its verbs as `VERB` in the usage line** and lists
+  them below; it printed all fifteen in braces on one line.
+
+### Fixed
+
+- **`during` passed `INTRUDER` on a `/proc` that hides other users'
+  processes.** It now reads how the `/proc` it samples is mounted, and on a
+  `hidepid` mount a run that found nobody reports the rule as skipped, with
+  the reason, under `--all` and in `--json`. One of your own processes that
+  stands out is still a finding.
+- **`during`'s "nothing was sampled" message names what happened**: a
+  `--settle` that swallowed the window, a Ctrl-C before the first sample or
+  inside `--settle`, or a command that finished before the first sample was
+  due. It blamed the interval every time. `--interval nan` was a traceback;
+  it is a usage error.
+- **`netmesh run -- CMD`, interrupted, stopped `CMD` alone**: a script given
+  as `CMD` went and the load it had started ran on. The processes descended
+  from `CMD` are stopped with it.
+- **`netmesh check` or `run` interrupted while deploying or starting** left
+  agents running and directories on the hosts, and `check` left its
+  temporary mesh on this machine. `check` now cleans the hosts it had
+  reached and `run` stops the agents it had started; the status is
+  unchanged. `check` also left an empty `netmesh-XXXXXXXX` whenever it
+  failed before starting.
+- **`netmesh stop` and `clean` on a mesh with no agent of its own left
+  stopped another mesh's.** With the pid file gone or stale they looked for
+  an agent by name, which is the same for every mesh on the host. They now
+  stop only an agent running out of that mesh's own directory; a host with
+  no `/proc` is as before.
+- **Empty brackets (`app[]`) are refused by name**, exit status 2, by
+  `agree`, `reachable`, `dredge` and `netmesh gen`; they were read as a host
+  of that name.
+- **`muster add` and `manifest` refuse brackets that do not pair or hold
+  nothing**, exit status 2. `muster` counted brackets without pairing them;
+  `manifest` dropped a half-written term from a comma list and answered
+  without it, exit status 0. Their `check_brackets` is held to `agree.py`'s
+  by the drift test.
+- **No `--help` line is wider than 80 columns**, under either name of a
+  command. Twenty were, across eight tools. `tests/test_compose.sh` checks
+  the width beside the length.
+- **The test suites no longer depend on what else the machine is doing.**
+  Each netmesh case takes its own ports and directory; the cases that send a
+  signal wait for a sign that the tool has got there; and they pass when the
+  suite is run in the background, where SIGINT starts out ignored.
+
 ## [0.17.0] - 2026-12-23
 
 shared_tools BN-025 to BN-028: what the work on 0.16.0 turned up and left.
@@ -3276,6 +3358,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.18.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.0...v0.15.1

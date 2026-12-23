@@ -4,8 +4,8 @@
 """agree.py -- run a command across a fleet and show who disagrees.
 
 Usage: agree.py [run] [OPTIONS] -- COMMAND...
-       agree.py script PATH|TOOL [OPTIONS] -- ARGS...  push a script, run it, collect
-       agree.py hosts  [OPTIONS]                   expand and print the host list
+       agree.py script PATH|TOOL [OPTIONS] -- ARGS...  push it, run it, collect
+       agree.py hosts  [OPTIONS]                   print the expanded host list
        agree.py doctor [OPTIONS]                   can this fleet be reached?
        agree.py watch record|check -b FILE [OPTIONS]  a standing drift check
        agree.py help                               every flag of every verb
@@ -120,7 +120,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "agree.py"
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
@@ -425,6 +425,9 @@ def check_brackets(tok):
     if depth:
         die("bad brackets in host token %r: every [ needs its own ] before "
             "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 def expand_token(tok):
@@ -647,7 +650,47 @@ def collect_hosts(args):
         hosts.append(h)
     if args.first is not None:
         hosts = hosts[:args.first]
+    say_shared(hosts)
     return hosts
+
+
+def say_shared(hosts):
+    """One line on stderr naming the names that are one address, and
+    nothing when every name has its own.
+
+    vip[1-2]=10.20.1.9 is two names at the one address written, which
+    is what a list of service names behind one address wants, so it is
+    not refused -- but each name is then asked the same machine, and
+    the two answers agreeing says nothing about a second machine.  Not
+    a finding: the grouping and the exit status are what they were, and
+    the line is not in any report, CSV or JSON.  Addresses are compared
+    as written, with their ports; nothing is looked up, so two names
+    that only DNS knows to be one machine are not caught here.
+    """
+    order, names = [], {}
+    for h in hosts:
+        key = (h.addr.lower(), h.port)
+        if key not in names:
+            names[key] = []
+            order.append(key)
+        names[key].append(h.name)
+    shared = [k for k in order if len(names[k]) > 1]
+    if not shared:
+        return
+    said = []
+    for addr, port in shared[:4]:
+        who = names[(addr, port)]
+        if port is not None:
+            addr = ("[%s]:%d" if is_ipv6(addr) else "%s:%d") % (addr, port)
+        said.append("%s is %s" % (addr, ", ".join(who[:8])
+                                  + (" ..." if len(who) > 8 else "")))
+    count = sum(len(names[k]) for k in shared)
+    sys.stderr.write(
+        "[%s] %d names are %s (%s%s): a machine answers once under "
+        "each of its names, and agrees with itself\n"
+        % (PROG, count, "one address" if len(shared) == 1
+           else "%d addresses" % len(shared), "; ".join(said),
+           "; ..." if len(shared) > 4 else ""))
 
 
 # ---------------------------------------------------------------------------

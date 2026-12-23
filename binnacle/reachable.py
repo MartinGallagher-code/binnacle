@@ -5,7 +5,7 @@
 
 Usage: reachable.py hosts.txt                 report, print the result to stdout
        reachable.py hosts.txt -o pruned.txt   write the result to a new file
-       reachable.py hosts.txt -i              rewrite hosts.txt in place (+ .bak)
+       reachable.py hosts.txt -i              rewrite the file in place (+ .bak)
        reachable.py hosts.txt --csv           one row per host, for a record
 
 Options:
@@ -63,7 +63,7 @@ import sys
 import time
 from datetime import date
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "reachable.py"
 
 # Lines this tool has commented out carry this marker, so a later run can
@@ -291,6 +291,9 @@ def check_brackets(tok):
     if depth:
         die("bad brackets in host token %r: every [ needs its own ] before "
             "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 # canonical copy: binnacle/agree.py expand_token.

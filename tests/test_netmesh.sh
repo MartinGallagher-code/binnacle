@@ -11,6 +11,37 @@ NM="$BINNACLE_DIR/netmesh.py"
 
 nm() { "$PY" "$NM" "$@"; }
 
+# port_pair: a UDP port N with N and N+1 both free, for a case's two agents.
+# Not fixed numbers: two runs of this suite on one machine would then be
+# two meshes on the same ports, each hearing the other's probes or failing
+# to bind.  And drawn from below the range the kernel hands out to sockets
+# that did not ask for a port (32768 up, on Linux), so nothing takes one in
+# the moment between this looking and the agent binding it.
+port_pair() {
+    "$PY" - <<'EOF'
+import random, socket
+
+def free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("", port))
+    except OSError:
+        return False
+    finally:
+        s.close()
+    return True
+
+rng = random.SystemRandom()
+for _ in range(200):
+    n = rng.randrange(20000, 32000, 2)
+    if free(n) and free(n + 1):
+        print(n)
+        break
+else:
+    raise SystemExit("no pair of free UDP ports found")
+EOF
+}
+
 t_cli_basics() {
     out="$(nm --version)"
     assert_contains "$out" "0."
@@ -73,7 +104,11 @@ t_ipv6_is_refused_clearly_not_misparsed() {
 
 t_selftest_passes_on_loopback() {
     # Real agents, real packets, no ssh and no second host.
-    out="$(nm selftest --for 4 --port 5410)"
+    nmport="$(port_pair)"
+    # What it said goes into the failure: a selftest that exits non-zero
+    # has named the reason, and the case used to end without showing it.
+    out="$(nm selftest --for 4 --port "$nmport" 2>&1)" \
+        || { printf '%s\n' "$out"; fail "selftest exited non-zero"; return 1; }
     assert_contains "$out" "PASS"
     assert_contains "$out" "a -> b"
     assert_contains "$out" "b -> a"
@@ -84,9 +119,12 @@ t_an_interrupted_selftest_stops_its_agents() {
     # but a terminal's Ctrl-C, which reaches the whole process group --
     # used to end it with 130 and leave both agents probing until their
     # --duration ran out.  Sent from Python: a job bash puts in the
-    # background starts with SIGINT ignored.
+    # background starts with SIGINT ignored -- and so does everything
+    # under it, this suite included when it is run in the background, so
+    # selftest is started with the signal put back to its default.
     cd "$TEST_TMPDIR"
-    out="$(TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" <<'EOF'
+    nmport="$(port_pair)"
+    out="$(TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" "$nmport" <<'EOF'
 import os, signal, subprocess, sys, time
 
 def agents():
@@ -108,14 +146,31 @@ def agents():
         lines = ps.decode("utf-8", "replace").splitlines()
     return [line for line in lines if want in line]
 
-p = subprocess.Popen([sys.executable, sys.argv[1], "selftest", "--for", "60",
-                      "--port", "5414"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-deadline = time.time() + 20
-while len(agents()) < 2 and time.time() < deadline:
+def started():
+    # How many agents, not how many processes: an agent that runs a
+    # command is, for the instant between its fork and the exec, two
+    # processes with the one command line.
+    return len(set(agents()))
+
+said = os.path.join(os.environ["TEST_TMPDIR"], "selftest.out")
+with open(said, "w") as f:
+    p = subprocess.Popen([sys.executable, sys.argv[1], "selftest",
+                          "--for", "60", "--port", sys.argv[2]],
+                         stdout=f, stderr=subprocess.STDOUT,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT,
+                                                          signal.SIG_DFL))
+
+def probing():
+    # Its own word for it, printed once both agents have been started:
+    # not a pause that guesses how long that takes.
+    with open(said) as f:
+        return "two agents probing" in f.read()
+
+deadline = time.time() + 60
+while not (started() >= 2 and probing()) and time.time() < deadline:
     time.sleep(0.1)
-print("started=%d" % len(agents()))
-time.sleep(0.5)
+print("started=%d" % started())
+print("probing=%d" % probing())
 p.send_signal(signal.SIGINT)
 try:
     print("rc=%d" % p.wait(timeout=30))
@@ -126,17 +181,26 @@ print("left=%d" % len(agents()))
 EOF
 )"
     assert_contains "$out" "started=2"
+    assert_contains "$out" "probing=1"
     assert_contains "$out" "rc=130"
     assert_contains "$out" "left=0"
     # And the directory it worked in went with them.
     assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-selftest-*' | wc -l | tr -d ' ')" "0"
 }
 
-# signalled SIG ARGS...: run `netmesh ARGS`, wait for its two agents (and,
-# with LOAD_TAG set, for the `sleep $LOAD_TAG` it was given after `--`),
-# send it SIG alone and say what was left.  Prints started=, load_started=,
-# rc=, left=, load_left= and then what netmesh said.  Everything it finds
+# signalled SIG ARGS...: run `netmesh ARGS`, wait for its two agents, for
+# netmesh to say they are running (and, with LOAD_TAG set, for the
+# `sleep $LOAD_TAG` it was given after `--`), send it SIG alone and say what
+# was left.  Prints started=, ready=, load_started=, rc=, left=, load_left=
+# and then what netmesh said.  The wait is for those signs and for nothing
+# else: no pause stands in for how long a start takes.  Everything it finds
 # still running it stops, by pid.
+#
+# With IGNORE_HUP set netmesh starts with SIGHUP ignored, as under nohup.
+# SIG may also be CTRL-C or HANGUP: netmesh then runs at a terminal of its
+# own (a pty), and the key is typed there or the terminal is closed, so the
+# signal comes from the terminal and reaches whatever it would reach.
+# Prints only `no-pty` where no terminal can be made.
 signalled() {
     TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" "$@" <<'EOF'
 import os, signal, subprocess, sys, time
@@ -159,35 +223,127 @@ def procs():
         found.append((int(pid), argv, cwd))
     return found
 
-def agents():
+def agent_procs():
     # This case's own: started with a mesh under its directory (selftest)
     # or in a working directory under it (check and run, --remote-dir).
-    return [pid for pid, argv, cwd in procs()
+    return [(pid, argv) for pid, argv, cwd in procs()
             if "agent" in argv and "--mesh" in argv
             and (cwd.startswith(TMP) or any(a.startswith(TMP) for a in argv))]
+
+def agents():
+    return [pid for pid, _ in agent_procs()]
+
+def started():
+    # How many agents, by the host each is: an agent that runs a command
+    # is, for the instant between its fork and the exec, two processes
+    # with the one command line, and counted by pid that is three agents.
+    return len(set(argv[argv.index("--host") + 1]
+                   for _, argv in agent_procs()
+                   if "--host" in argv[:-1]))
 
 def load():
     return [pid for pid, argv, _ in procs()
             if TAG and argv[:2] == ["sleep", TAG]]
 
+HOW = sys.argv[2]
+cmd = [sys.executable, sys.argv[1]] + sys.argv[3:]
 out = os.path.join(TMP, "signalled.out")
-with open(out, "w") as f:
-    p = subprocess.Popen([sys.executable, sys.argv[1]] + sys.argv[3:],
-                         stdout=f, stderr=subprocess.STDOUT)
-deadline = time.time() + 20
+said = []
+fd = None
+
+def ignore_hup():
+    # And SIGINT as netmesh finds it when a person starts it: not ignored,
+    # which it would be if this suite were run in the background, since a
+    # background job starts that way and hands it on.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if os.environ.get("IGNORE_HUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+# What netmesh prints once the agents it started are up: selftest when it
+# has started both, check and run when `start` has finished.  From then on
+# the verb is holding, and a signal finds it there, not half way in.
+READY = (b"two agents probing" if "selftest" in sys.argv[3:4]
+         else b"agents running")
+
+def ready():
+    if fd is not None:
+        return READY in b"".join(said)
+    try:
+        with open(out, "rb") as f:
+            return READY in f.read()
+    except (IOError, OSError):
+        return False
+
+def drain():
+    # What netmesh has written to its terminal so far.
+    import select
+    while fd is not None and select.select([fd], [], [], 0)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            return
+        if not data:
+            return
+        said.append(data)
+
+if HOW in ("CTRL-C", "HANGUP"):
+    import pty
+    try:
+        pid, fd = pty.fork()
+    except OSError:
+        print("no-pty")
+        sys.exit(0)
+    if pid == 0:
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.execv(sys.executable, cmd)
+        finally:
+            os._exit(127)
+else:
+    with open(out, "w") as f:
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT,
+                             preexec_fn=ignore_hup)
+deadline = time.time() + 60
 while time.time() < deadline:
-    if len(agents()) >= 2 and (not TAG or load()):
+    drain()
+    if started() >= 2 and ready() and (not TAG or load()):
         break
     time.sleep(0.1)
-print("started=%d" % len(agents()))
+print("started=%d" % started())
+print("ready=%d" % ready())
 print("load_started=%d" % len(load()))
-time.sleep(0.5)
-p.send_signal(getattr(signal, sys.argv[2]))
-try:
-    print("rc=%d" % p.wait(timeout=60))
-except subprocess.TimeoutExpired:
-    p.kill()
-    print("rc=never")
+drain()
+if HOW == "CTRL-C":
+    os.write(fd, b"\x03")
+elif HOW == "HANGUP":
+    os.close(fd)
+    fd = None
+else:
+    p.send_signal(getattr(signal, HOW))
+if HOW in ("CTRL-C", "HANGUP"):
+    rc = "never"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        drain()
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            rc = (os.WEXITSTATUS(status) if os.WIFEXITED(status)
+                  else -os.WTERMSIG(status))
+            break
+        time.sleep(0.1)
+    if rc == "never":
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    drain()
+    print("rc=%s" % rc)
+    with open(out, "wb") as f:
+        f.write(b"".join(said).replace(b"\r\n", b"\n"))
+else:
+    try:
+        print("rc=%d" % p.wait(timeout=60))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        print("rc=never")
 left = agents() + load()
 print("left=%d" % len(agents()))
 print("load_left=%d" % len(load()))
@@ -205,8 +361,10 @@ t_a_terminated_selftest_stops_its_agents() {
     # SIGTERM is what `timeout`, `kill` and a supervisor send first.  With
     # no handler it ended selftest there and then, agents still probing.
     cd "$TEST_TMPDIR"
-    out="$(signalled SIGTERM selftest --for 60 --port 5520)"
+    nmport="$(port_pair)"
+    out="$(signalled SIGTERM selftest --for 60 --port "$nmport")"
     assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
     assert_contains "$out" "rc=143"
     assert_contains "$out" "left=0"
     assert_contains "$out" "terminated"
@@ -217,36 +375,109 @@ t_a_terminated_check_cleans_its_hosts() {
     # As a Ctrl-C while probing does: clean every host, exit by what was
     # done rather than by the signal.
     cd "$TEST_TMPDIR"
-    out="$(signalled SIGTERM check a=127.0.0.1:5522 b=127.0.0.1:5523 \
+    nmport="$(port_pair)"
+    out="$(signalled SIGTERM check a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" \
              --include-self --for 60 --interval 2 --no-pmtu \
              --remote-dir "$TEST_TMPDIR/rd")"
     assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
     assert_contains "$out" "rc=0"
     assert_contains "$out" "left=0"
-    assert_contains "$out" "interrupted"
+    # It says which signal it was, here as on its last line elsewhere.
+    assert_contains "$out" "] terminated"
+    assert_not_contains "$out" "interrupted"
     assert_contains "$out" "clean on 2 hosts"
-    # Each local host's working directory, under the one given, is gone.
-    assert_eq "$(find "$TEST_TMPDIR/rd" -mindepth 1 | wc -l | tr -d ' ')" "0"
+    # Each local host's working directory is gone, and the one given,
+    # which the deploy made to hold them, with them.
+    assert_no_file "$TEST_TMPDIR/rd"
     assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
 }
 
-# run_signalled SIG PORT: `run -- sleep` on a two-agent loopback mesh, sent
-# SIG as soon as the agents and the sleep are up.
-run_signalled() {
+t_a_hung_up_check_cleans_its_hosts() {
+    # SIGHUP is what a closed terminal and a dropped ssh session send.  With
+    # no handler it ended check there and then: agents probing, directories
+    # on every host, the temporary mesh on this one.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:"$2" b=127.0.0.1:"$(($2 + 1))" --mesh r.csv \
+    nmport="$(port_pair)"
+    out="$(signalled SIGHUP check a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" \
+             --include-self --for 60 --interval 2 --no-pmtu \
+             --remote-dir "$TEST_TMPDIR/rd")"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "rc=0"
+    assert_contains "$out" "left=0"
+    assert_contains "$out" "] hung up"
+    assert_contains "$out" "clean on 2 hosts"
+    assert_no_file "$TEST_TMPDIR/rd"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_a_closed_terminal_does_not_stop_check_cleaning() {
+    # The same signal, sent the way it usually is: the terminal check was
+    # typed at goes away.  Every line check prints after that fails to be
+    # written, and none of them may be what stops the hosts being cleaned.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    out="$(signalled HANGUP check a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" \
+             --include-self --for 60 --interval 2 --no-pmtu \
+             --remote-dir "$TEST_TMPDIR/rd")"
+    if [ "$out" = "no-pty" ]; then return 0; fi
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "rc=0"
+    assert_contains "$out" "left=0"
+    assert_no_file "$TEST_TMPDIR/rd"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_a_hung_up_selftest_stops_its_agents_and_exits_129() {
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    out="$(signalled SIGHUP selftest --for 60 --port "$nmport")"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "rc=129"
+    assert_contains "$out" "left=0"
+    assert_contains "$out" "hung up"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-selftest-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_a_hangup_that_was_being_ignored_stays_ignored() {
+    # `nohup netmesh selftest` asks for the run to outlive its terminal:
+    # the handler must not take that away.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    out="$(IGNORE_HUP=1 signalled SIGHUP selftest --for 4 --port "$nmport")"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "rc=0"
+    assert_contains "$out" "selftest: PASS"
+    assert_not_contains "$out" "hung up"
+}
+
+# run_signalled SIG PORT [CMD...]: `run -- sleep` on a two-agent loopback
+# mesh, sent SIG as soon as the agents and the sleep are up.  CMD, if
+# given, is run in place of the sleep, and is to start it.
+run_signalled() {
+    local sig="$1" port="$2"
+    shift 2
+    cd "$TEST_TMPDIR"
+    nm gen a=127.0.0.1:"$port" b=127.0.0.1:"$((port + 1))" --mesh r.csv \
         --pps 40 --no-pmtu >/dev/null
     # A duration no other sleep on the box has, so the case finds its own.
-    LOAD_TAG="600.$$" signalled "$1" run --mesh r.csv --include-self \
+    [ $# -gt 0 ] || set -- sleep "600.$$"
+    LOAD_TAG="600.$$" signalled "$sig" run --mesh r.csv --include-self \
         --interval 2 --reports reports --remote-dir "$TEST_TMPDIR/rd" \
-        -- sleep "600.$$"
+        -- "$@"
 }
 
 t_an_interrupted_run_stops_the_command_it_was_given() {
     # A SIGINT to run alone used to summarize, stop the agents and leave
     # the command after `--` running, under pid 1, for as long as it liked.
-    out="$(run_signalled SIGINT 5524)"
+    nmport="$(port_pair)"
+    out="$(run_signalled SIGINT "$nmport")"
     assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
     assert_contains "$out" "load_started=1"
     assert_contains "$out" "load_left=0"
     assert_contains "$out" "interrupted -- summarizing what we have"
@@ -260,27 +491,276 @@ t_an_interrupted_run_stops_the_command_it_was_given() {
 }
 
 t_a_terminated_run_stops_its_command_and_its_agents() {
-    out="$(run_signalled SIGTERM 5526)"
+    nmport="$(port_pair)"
+    out="$(run_signalled SIGTERM "$nmport")"
     assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
     assert_contains "$out" "load_started=1"
     assert_contains "$out" "load_left=0"
     assert_not_contains "$out" "rc=never"
     assert_not_contains "$out" "rc=143"
     assert_not_contains "$out" "rc=-15"
+    assert_contains "$out" "terminated -- summarizing what we have"
+    assert_not_contains "$out" "interrupted"
     assert_contains "$out" "stop on 2 hosts"
     assert_contains "$out" "left=0"
+}
+
+t_an_interrupted_run_stops_what_its_command_started() {
+    # The command after `--` is often a script.  Stopped by its pid alone,
+    # the shell went and the load it had started ran on.  Here the sleep
+    # is the shell's child, in the background, where no signal sent to
+    # the shell reaches it.
+    local sig port
+    port="$(port_pair)"
+    for sig in SIGINT SIGTERM; do
+        out="$(run_signalled "$sig" "$port" sh -c "sleep 600.$$ & wait")"
+        assert_contains "$out" "started=2"
+        assert_contains "$out" "ready=1"
+        assert_contains "$out" "load_started=1"
+        assert_contains "$out" "load_left=0"
+        assert_not_contains "$out" "rc=never"
+        assert_contains "$out" "stop on 2 hosts"
+        assert_contains "$out" "left=0"
+        rm -rf "$TEST_TMPDIR/rd" "$TEST_TMPDIR/reports"
+        port=$((port + 2))
+    done
+}
+
+t_a_hung_up_run_stops_its_command_and_its_agents() {
+    nmport="$(port_pair)"
+    out="$(run_signalled SIGHUP "$nmport")"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "load_started=1"
+    assert_contains "$out" "load_left=0"
+    assert_not_contains "$out" "rc=never"
+    assert_not_contains "$out" "rc=129"
+    assert_not_contains "$out" "rc=-1"
+    assert_contains "$out" "hung up -- summarizing what we have"
+    assert_contains "$out" "stop on 2 hosts"
+    assert_contains "$out" "left=0"
+}
+
+t_ctrl_c_at_a_terminal_still_stops_the_command_and_its_children() {
+    # The command keeps netmesh's process group and its terminal, so a
+    # Ctrl-C typed there reaches it, and what it is running, as it always
+    # did; run then summarizes and stops the agents.
+    nmport="$(port_pair)"
+    out="$(run_signalled CTRL-C "$nmport" sh -c "sleep 600.$$; true")"
+    if [ "$out" = "no-pty" ]; then return 0; fi
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "ready=1"
+    assert_contains "$out" "load_started=1"
+    assert_contains "$out" "load_left=0"
+    assert_contains "$out" "interrupted -- summarizing what we have"
+    assert_not_contains "$out" "rc=never"
+    assert_not_contains "$out" "rc=130"
+    assert_contains "$out" "stop on 2 hosts"
+    assert_contains "$out" "left=0"
+}
+
+t_a_command_that_ends_by_itself_is_reported_as_before() {
+    # Nothing about how the command is started has changed: what it prints
+    # goes where the report does, and run exits by what netmesh did.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh r.csv --pps 40 \
+        --no-pmtu >/dev/null
+    set +e
+    out="$(timeout 120 "$PY" "$NM" run --mesh r.csv --include-self \
+             --interval 2 --reports reports --remote-dir "$TEST_TMPDIR/rd" \
+             -- sh -c 'sleep 5; echo the-load-said-this; exit 7' 2>&1)"
+    rc=$?
+    set -e
+    assert_status $rc 0
+    assert_contains "$out" "the-load-said-this"
+    assert_contains "$out" "stop on 2 hosts"
+}
+
+# stopped_while PHASE SIG VERB: `netmesh VERB` on two fake hosts, sent SIG
+# while it is deploying (PHASE deploy: the command that makes a host's
+# directory is held open) or starting (PHASE start: the one that starts an
+# agent is).  The ssh shim writes a file when it is in that command and
+# holds it until the signal has been sent, so nothing here is a guess at
+# how long a step takes.  Prints rc=, each host's directory and whether an
+# agent is running from it, and what is left in this machine's temporary
+# directory; then what netmesh said.  An agent it finds it stops, by pid.
+# All the while something that looks like another mesh's agent is running
+# on the same machine: bystander= says whether it still is afterwards.
+stopped_while() {
+    install_fake_ssh
+    for h in h1 h2; do fake_host "$h"; done
+    cat > "$FAKE_BIN/slowssh" <<'SHIM'
+#!/bin/bash
+case "$*" in
+  *"$HOLD_ON"*)
+    : > "$TEST_TMPDIR/held"
+    i=0
+    while [ ! -e "$TEST_TMPDIR/sent" ] && [ "$i" -lt 200 ]; do
+        sleep 0.1; i=$((i + 1))
+    done
+    sleep 0.3 ;;
+esac
+exec "$FAKE_BIN/ssh" "$@"
+SHIM
+    chmod +x "$FAKE_BIN/slowssh"
+    cd "$TEST_TMPDIR"
+    local hold="nohup"
+    [ "$1" = deploy ] && hold="mkdir -- "
+    HOLD_ON="$hold" TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" "$2" "$3" <<'EOF'
+import os, signal, subprocess, sys, time
+
+TMP = os.environ["TEST_TMPDIR"]
+BIN = os.environ["FAKE_BIN"]
+nm = [sys.executable, sys.argv[1]]
+if sys.argv[3] == "run":
+    subprocess.check_call(nm + ["gen", "h1=h1", "h2=h2", "--mesh", "m.csv",
+                                "--no-pmtu"], stdout=subprocess.DEVNULL)
+    verb = ["run", "--mesh", "m.csv", "--reports", "reports"]
+else:
+    verb = ["check", "h1", "h2", "--no-pmtu"]
+bystander = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(120)",
+     "netmesh.py agent --mesh of-another-run"])
+out = os.path.join(TMP, "stopped.out")
+with open(out, "w") as f:
+    p = subprocess.Popen(nm + verb + [
+        "--for", "60", "--interval", "2", "--ssh", BIN + "/slowssh",
+        "--scp", BIN + "/scp", "--remote-dir", "nmdir",
+        "--python", sys.executable], stdout=f, stderr=subprocess.STDOUT,
+        # Not ignored, as it would be were this suite in the background.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+deadline = time.time() + 20
+while not os.path.exists(TMP + "/held") and time.time() < deadline:
+    time.sleep(0.05)
+print("held=%d" % os.path.exists(TMP + "/held"))
+p.send_signal(getattr(signal, sys.argv[2]))
+with open(TMP + "/sent", "w"):
+    pass
+try:
+    print("rc=%d" % p.wait(timeout=60))
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("rc=never")
+for host in ("h1", "h2"):
+    d = os.path.join(os.environ["FAKE_ROOT"], host, "nmdir")
+    print("%s dir=%s" % (host, "left" if os.path.isdir(d) else "gone"))
+    running = False
+    try:
+        with open(os.path.join(d, "agent.pid")) as f:
+            pid = int(f.read())
+        # /proc, not ps; and a zombie is not a running agent.
+        with open("/proc/%d/stat" % pid) as f:
+            running = f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (IOError, OSError, ValueError):
+        pass
+    print("%s agent=%s" % (host, "running" if running else "none"))
+    if running:
+        os.kill(pid, signal.SIGKILL)
+print("local=%d" % len([n for n in os.listdir(TMP)
+                        if n.startswith("netmesh-")]))
+print("bystander=%s" % ("running" if bystander.poll() is None else "stopped"))
+bystander.kill()
+bystander.wait()
+with open(out) as f:
+    sys.stdout.write(f.read())
+EOF
+}
+
+t_a_check_stopped_while_starting_cleans_what_it_deployed() {
+    # It used to exit 130 from here with an agent running on every host,
+    # its directory beside it, and the temporary mesh that `clean` would
+    # have needed left on this machine.
+    out="$(stopped_while start SIGINT check)"
+    assert_contains "$out" "held=1"
+    assert_contains "$out" "rc=130"
+    assert_contains "$out" "clean on 2 hosts"
+    assert_contains "$out" "h1 dir=gone"
+    assert_contains "$out" "h2 dir=gone"
+    assert_not_contains "$out" "agent=running"
+    assert_contains "$out" "local=0"
+}
+
+t_a_check_terminated_while_deploying_cleans_what_it_deployed() {
+    out="$(stopped_while deploy SIGTERM check)"
+    assert_contains "$out" "held=1"
+    assert_contains "$out" "rc=143"
+    assert_contains "$out" "] terminated"
+    assert_contains "$out" "h1 dir=gone"
+    assert_contains "$out" "h2 dir=gone"
+    assert_not_contains "$out" "agent=running"
+    assert_contains "$out" "local=0"
+    # No agent of this run's had been started, so there was none to look
+    # for by name: the name finds every netmesh agent on a host, and here
+    # they could only be another mesh's.
+    assert_contains "$out" "bystander=running"
+}
+
+t_a_run_stopped_while_starting_stops_the_agents_it_started() {
+    # run leaves its directories on the hosts, as it does when it ends by
+    # itself; the agents in them are stopped.
+    out="$(stopped_while start SIGINT run)"
+    assert_contains "$out" "held=1"
+    assert_contains "$out" "rc=130"
+    assert_contains "$out" "interrupted -- stopping the agents already started"
+    assert_contains "$out" "stop on 2 hosts"
+    assert_contains "$out" "h1 dir=left"
+    assert_not_contains "$out" "agent=running"
+}
+
+t_a_check_that_cannot_make_its_mesh_leaves_no_temporary_directory() {
+    cd "$TEST_TMPDIR"
+    set +e
+    out="$(TMPDIR="$TEST_TMPDIR" "$PY" "$NM" check a=127.0.0.1 a=127.0.0.2 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_clean_removes_a_remote_dir_it_made_for_local_hosts() {
+    # With --include-self each local host's directory is one level below
+    # --remote-dir, and clean removed those and left the empty parent.  It
+    # goes now, if a deploy of netmesh's made it and nothing else is in it.
+    cd "$TEST_TMPDIR"
+    local pa pb
+    pa="$(free_port)"; pb="$(free_port)"
+    nm gen a=127.0.0.1:"$pa" b=127.0.0.1:"$pb" --mesh p.csv --pps 20 \
+        --no-pmtu >/dev/null
+    local self=(--mesh p.csv --include-self --python "$PY")
+
+    nm start "${self[@]}" --remote-dir made --interval 2 --duration 30 >/dev/null
+    assert_file_exists made/a/.netmesh-owned
+    nm clean "${self[@]}" --remote-dir made >/dev/null
+    assert_no_file made
+
+    # One that was there before netmesh came is not netmesh's to remove.
+    mkdir mine
+    nm start "${self[@]}" --remote-dir mine --interval 2 --duration 30 >/dev/null
+    nm clean "${self[@]}" --remote-dir mine >/dev/null
+    [ -d mine ] || fail "clean removed a --remote-dir netmesh did not make"
+    assert_eq "$(find mine -mindepth 1 | wc -l | tr -d ' ')" "0"
+
+    # Nor is one netmesh made that has since been given something else.
+    nm start "${self[@]}" --remote-dir shared --interval 2 --duration 30 >/dev/null
+    : > shared/notes
+    nm clean "${self[@]}" --remote-dir shared >/dev/null
+    assert_file_exists shared/notes
+    assert_no_file shared/a
 }
 
 t_help_gives_the_exit_statuses() {
     out="$(nm --help)"
     assert_contains "$out" "Exit status"
+    assert_contains "$out" "129  selftest, check or run ended by SIGHUP"
     assert_contains "$out" "130  interrupted"
     assert_contains "$out" "143  selftest, check or run ended by SIGTERM"
 }
 
 t_agent_writes_documented_columns() {
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5420 b=127.0.0.1:5421 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh m.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p da db
     nm agent --mesh m.csv --host a --dir da --interval 2 --duration 4 \
@@ -316,7 +796,8 @@ t_hostname_addresses_measure_not_100pc_loss() {
     # read 100% loss while the network carried every packet.  The agent
     # now resolves each peer once at start.
     cd "$TEST_TMPDIR"
-    nm gen a=localhost:5440 b=localhost:5441 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=localhost:"$nmport" b=localhost:"$((nmport + 1))" --mesh m.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p da db
     nm agent --mesh m.csv --host a --dir da --interval 2 --duration 4 \
@@ -351,7 +832,8 @@ t_a_peer_answering_from_another_address_is_measured() {
     # Reproduced here by naming b at 127.0.0.2 and letting it answer
     # unbound, so the kernel sources its replies from 127.0.0.1.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5460 b=127.0.0.2:5461 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.2:"$((nmport + 1))" --mesh m.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p da db
     nm agent --mesh m.csv --host a --dir da --interval 2 --duration 4 &
@@ -377,7 +859,8 @@ t_path_mtu_converges_to_a_peer_on_another_address() {
     # peer never converged: every size read as a black hole and the pair
     # reported no path MTU at all.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5462 b=127.0.0.2:5463 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.2:"$((nmport + 1))" --mesh m.csv --pps 40 \
         >/dev/null
     mkdir -p da db
     nm agent --mesh m.csv --host a --dir da --interval 3 --duration 6 &
@@ -401,7 +884,8 @@ t_an_unresolvable_peer_is_a_note_not_silence() {
     # row, with nothing sent -- a quiet row of blanks reads as "measured
     # and clean", and 100% loss reads as the network's fault.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5450 b=no-such-host.invalid:5451 --mesh m.csv \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=no-such-host.invalid:"$((nmport + 1))" --mesh m.csv \
         --pps 40 --no-pmtu >/dev/null
     mkdir -p da
     nm agent --mesh m.csv --host a --dir da --interval 1 --duration 2 \
@@ -421,14 +905,15 @@ t_loss_columns_go_blank_not_zero_when_peer_dies() {
     # A pair whose replies dried up must write no RTT at all: averaging a
     # blank in as zero would flatter the baseline.
     #
-    # The port pair here is this test's alone, and every other agent test
-    # in this file has its own. An agent is bounded by --duration rather
-    # than killed, so one can outlive the test that started it; while two
-    # tests shared 5430/5431 this one intermittently got real replies from
-    # the other's agent on 5431 and failed, which reads as a flake and is
-    # a fixture collision.
+    # The port pair here is this test's alone (port_pair), and every other
+    # agent test in this file has its own. An agent is bounded by
+    # --duration rather than killed, so one can outlive the test that
+    # started it; while two tests shared 5430/5431 this one intermittently
+    # got real replies from the other's agent on 5431 and failed, which
+    # reads as a flake and is a fixture collision.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5430 b=127.0.0.1:5431 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh m.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p da
     nm agent --mesh m.csv --host a --dir da --interval 1 --duration 3 \
@@ -524,6 +1009,91 @@ t_stopping_one_mesh_leaves_another_running() {
     done
 }
 
+# wait_gone PID...: until none of them is there at all, or fail after 30 s.
+# Asked with kill -0, as `stop` asks it of a pid file: an agent that has
+# ended but has not been reaped yet still answers, and `stop` would find
+# it by its pid.
+wait_gone() {
+    local i=0 pid left
+    while [ "$i" -lt 300 ]; do
+        left=""
+        for pid in "$@"; do
+            if kill -0 "$pid" 2>/dev/null; then left="$left $pid"; fi
+        done
+        [ -z "$left" ] && return 0
+        sleep 0.1; i=$((i + 1))
+    done
+    fail "still there after 30 s:$left"
+}
+
+# The same two meshes, but the one being stopped has no agent of its own
+# left to find by pid: it ran out its --duration, or its pid file was lost.
+# `stop` then looked for an agent by name, and the name is the same for
+# every mesh on the box, so it stopped the other mesh's.  It may stop only
+# an agent running out of its own directory.
+t_stopping_a_mesh_whose_agents_have_gone_leaves_another_running() {
+    install_fake_ssh
+    for h in h1 h2; do fake_host "$h"; done
+    cd "$TEST_TMPDIR"
+    local pa pb
+    pa="$(free_port)"; pb="$(free_port)"
+    nm gen h1=h1 h2=h2 --mesh a.csv --pps 20 --no-pmtu --port "$pa" >/dev/null
+    nm gen h1=h1 h2=h2 --mesh b.csv --pps 20 --no-pmtu --port "$pb" >/dev/null
+    local fleet=(--ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp")
+    local stop_b=(stop --mesh b.csv "${fleet[@]}" --remote-dir nm-b)
+    nm start --mesh a.csv "${fleet[@]}" --remote-dir nm-a --interval 1 --duration 2 --python "$PY" >/dev/null 2>&1
+    nm start --mesh b.csv "${fleet[@]}" --remote-dir nm-b --interval 2 --duration 60 --python "$PY" >/dev/null 2>&1
+    local apids="" bpids="" pid h
+    for h in h1 h2; do
+        assert_file_exists "$FAKE_ROOT/$h/nm-a/agent.pid"
+        assert_file_exists "$FAKE_ROOT/$h/nm-b/agent.pid"
+        apids="$apids $(cat "$FAKE_ROOT/$h/nm-a/agent.pid")"
+        bpids="$bpids $(cat "$FAKE_ROOT/$h/nm-b/agent.pid")"
+    done
+    for pid in $bpids; do
+        running "$pid" || { fail "b.csv's agent ($pid) never ran"; return 1; }
+    done
+    # shellcheck disable=SC2086  # a list of pids
+    wait_gone $apids || { nm "${stop_b[@]}" >/dev/null 2>&1; return 1; }
+
+    # a.csv's agents ended by themselves; its directories are still there.
+    out="$(nm stop --mesh a.csv "${fleet[@]}" --remote-dir nm-a 2>&1)" || true
+    for pid in $bpids; do
+        running "$pid" || { nm "${stop_b[@]}" >/dev/null 2>&1;
+            fail "stopping a.csv, whose agents had ended, killed b.csv's agent ($pid): $out"; return 1; }
+    done
+
+    # An agent whose pid file was lost is still found, by the directory it
+    # runs from, and is the only one stopped.  (Looked for with pgrep, so
+    # only where there is one: a slim container has no procps.)
+    if command -v pgrep >/dev/null 2>&1; then
+        nm start --mesh a.csv "${fleet[@]}" --remote-dir nm-a --interval 2 --duration 60 --python "$PY" >/dev/null 2>&1
+        apids=""
+        for h in h1 h2; do
+            apids="$apids $(cat "$FAKE_ROOT/$h/nm-a/agent.pid")"
+            rm -f "$FAKE_ROOT/$h/nm-a/agent.pid"
+        done
+        out="$(nm stop --mesh a.csv "${fleet[@]}" --remote-dir nm-a 2>&1)" || true
+        for pid in $apids; do
+            if running "$pid"; then
+                kill "$pid" 2>/dev/null
+                nm "${stop_b[@]}" >/dev/null 2>&1
+                fail "a.csv's agent ($pid), its pid file lost, outlived its stop: $out"; return 1
+            fi
+        done
+        assert_contains "$out" "stopped"
+        for pid in $bpids; do
+            running "$pid" || { nm "${stop_b[@]}" >/dev/null 2>&1;
+                fail "stopping a.csv by its directory killed b.csv's agent ($pid)"; return 1; }
+        done
+    fi
+
+    nm "${stop_b[@]}" >/dev/null 2>&1
+    for pid in $bpids; do
+        if running "$pid"; then fail "b.csv's agent ($pid) outlived its own stop"; return 1; fi
+    done
+}
+
 # --bind as mx and iperf-orchestrator read it: an interface name or part of
 # an address, matched against each host's own `ip -o -4 addr show`. A fake
 # `ip` answers per host from that host's sandbox, with loopback addresses
@@ -546,7 +1116,8 @@ t_bind_names_a_nic_on_every_host() {
     printf '1: lo    inet 127.0.0.1/8 scope host lo\n2: data    inet 127.0.0.41/24 scope global data\n' > "$FAKE_ROOT/h1/ip-addrs"
     printf '1: lo    inet 127.0.0.1/8 scope host lo\n2: data    inet 127.0.0.42/24 scope global data\n' > "$FAKE_ROOT/h2/ip-addrs"
     cd "$TEST_TMPDIR"
-    nm gen h1=h1 h2=h2 --mesh m.csv --pps 20 --no-pmtu --port 5466 >/dev/null
+    nmport="$(port_pair)"
+    nm gen h1=h1 h2=h2 --mesh m.csv --pps 20 --no-pmtu --port "$nmport" >/dev/null
 
     out="$(nm start --mesh m.csv --ssh "$FAKE_BIN/ssh" --scp "$FAKE_BIN/scp" \
              --remote-dir nmdir --interval 2 --duration 4 --python "$PY" \
@@ -558,7 +1129,10 @@ t_bind_names_a_nic_on_every_host() {
     assert_contains "$deployed" "h1=127.0.0.41"
     assert_contains "$deployed" "h2=127.0.0.42"
     assert_contains "$(cat m.csv)" "h1=h1"
-    sleep 6
+    # Until both agents have run out their four seconds and gone, however
+    # long that takes here.
+    # shellcheck disable=SC2046  # two pids
+    wait_gone $(cat "$FAKE_ROOT/h1/nmdir/agent.pid" "$FAKE_ROOT/h2/nmdir/agent.pid")
     # And the agents, bound to those addresses, heard each other.
     recv="$("$PY" - "$FAKE_ROOT/h1/nmdir/report.csv" <<'PYEOF'
 import csv, sys
@@ -593,7 +1167,8 @@ t_hand_run_agent_bound_where_peers_do_not_send_is_refused() {
     mkdir -p "$FAKE_ROOT/solo"
     printf '2: data    inet 127.0.0.43/24 scope global data\n' > "$FAKE_ROOT/solo/ip-addrs"
     cd "$FAKE_ROOT/solo"
-    nm gen a=127.0.0.1:5467 b=127.0.0.1:5468 --mesh m.csv --pps 20 --no-pmtu >/dev/null
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh m.csv --pps 20 --no-pmtu >/dev/null
     set +e
     out="$(nm agent --mesh m.csv --host a --dir . --duration 1 --bind data 2>&1)"; rc=$?
     set -e
@@ -790,7 +1365,8 @@ t_a_reply_ttl_is_recorded_for_every_bucket_not_just_one() {
     # its own socket, so reading the TTL off the main socket alone would
     # record it for one probe in N and call that the path.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5442 b=127.0.0.1:5443 --mesh mt.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh mt.csv --pps 40 \
         --no-pmtu --flows 3 >/dev/null
     mkdir -p ta tb
     nm agent --mesh mt.csv --host a --dir ta --interval 2 --duration 4 \
@@ -825,7 +1401,8 @@ t_a_steady_path_reports_no_change() {
     # A rule that fires on a path that did not move would make every
     # report untrustworthy in the direction that matters least.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5452 b=127.0.0.1:5453 --mesh ms.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh ms.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p sa sb
     nm agent --mesh ms.csv --host a --dir sa --interval 1 --duration 3 \
@@ -891,7 +1468,8 @@ t_the_hop_sweep_is_off_unless_asked_for() {
     # It is extra probes on the fabric being measured. A tool that
     # quietly adds traffic to look harder causes what it then reports.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5470 b=127.0.0.1:5471 --mesh mq.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh mq.csv --pps 40 \
         --no-pmtu >/dev/null
     assert_contains "$(cat mq.csv)" "hops=0"
     mkdir -p qa qb
@@ -973,7 +1551,8 @@ t_flow_buckets_break_the_rate_down_they_do_not_multiply_it() {
     # flow spreading on must not put more traffic on the fabric being
     # measured.  The buckets are a breakdown of the same probes.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5440 b=127.0.0.1:5441 --mesh mf.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh mf.csv --pps 40 \
         --no-pmtu --flows 4 >/dev/null
     assert_contains "$(cat mf.csv)" "flows=4"
     mkdir -p fa fb
@@ -1162,7 +1741,8 @@ t_a_garbled_config_line_is_refused_here() {
     # fleet that would not start -- so it is checked when the mesh is
     # read, on the box of whoever edited it.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5490 b=127.0.0.1:5491 --mesh m.csv >/dev/null 2>&1
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh m.csv >/dev/null 2>&1
     for bad in "size=big" "hops=xx" "port=abc"; do
         key="${bad%%=*}"
         sed "s/${key}=[^ ]*/${bad}/" m.csv > bad.csv
@@ -1410,15 +1990,18 @@ t_comparing_two_routes_names_where_they_part() {
 # past its argument parsing: the suite covered the verbs they call rather
 # than the calling. Both take --include-self, which makes every host local
 # and cuts ssh out entirely -- so these are real agents, real packets, two
-# ports on loopback, and no second machine. Ports 5500+ are this pair's
-# alone; an agent outlives its --duration and would otherwise answer a
-# later test's probes.
+# ports on loopback, and no second machine. The ports are this case's
+# alone (port_pair), and so is the directory the agents work in: left to
+# its default, /var/tmp/netmesh, two runs of this suite on one machine
+# deployed into, and cleaned, each other's.
 
 t_check_runs_start_to_clean_and_says_what_it_found() {
     cd "$TEST_TMPDIR"
     set +e
-    out="$(timeout 120 "$PY" "$NM" check a=127.0.0.1:5500 b=127.0.0.1:5501 \
-             --include-self --for 4 --interval 2 --no-pmtu 2>&1)"
+    nmport="$(port_pair)"
+    out="$(timeout 120 "$PY" "$NM" check a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" \
+             --include-self --for 4 --interval 2 --no-pmtu \
+             --remote-dir "$TEST_TMPDIR/rd" 2>&1)"
     rc=$?
     set -e
     assert_status $rc 0
@@ -1435,11 +2018,13 @@ t_check_runs_start_to_clean_and_says_what_it_found() {
 
 t_run_measures_an_existing_mesh_and_stops_the_agents() {
     cd "$TEST_TMPDIR"
-    "$PY" "$NM" gen a=127.0.0.1:5502 b=127.0.0.1:5503 --mesh r.csv \
+    nmport="$(port_pair)"
+    "$PY" "$NM" gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh r.csv \
         --pps 40 --no-pmtu >/dev/null
     set +e
     out="$(timeout 120 "$PY" "$NM" run --mesh r.csv --include-self --for 4 \
-             --interval 2 --reports reports 2>&1)"
+             --interval 2 --reports reports \
+             --remote-dir "$TEST_TMPDIR/rd" 2>&1)"
     rc=$?
     set -e
     assert_status $rc 0
@@ -1545,17 +2130,23 @@ t_real_agents_started_apart_read_no_loss() {
     # seconds after the other, so each spends two of its eight seconds
     # probing a peer that is not there.
     cd "$TEST_TMPDIR"
-    nm gen a=127.0.0.1:5470 b=127.0.0.1:5471 --mesh m.csv --pps 40 \
+    nmport="$(port_pair)"
+    nm gen a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" --mesh m.csv --pps 40 \
         --no-pmtu >/dev/null
     mkdir -p da db reports
     nm agent --mesh m.csv --host a --dir da --interval 1 --duration 8 \
-        --bind 127.0.0.1 &
+        --bind 127.0.0.1 > a.log 2>&1 &
     p1=$!
+    # The two seconds are counted from when a says it is probing, not from
+    # when it was asked to start: on a loaded machine the interpreter can
+    # take seconds to come up, and b would then start beside a, or first.
+    wait_for_file a.log "a: probing" || { cat a.log; kill "$p1" 2>/dev/null; return 1; }
     sleep 2
     nm agent --mesh m.csv --host b --dir db --interval 1 --duration 8 \
-        --bind 127.0.0.1 &
+        --bind 127.0.0.1 > b.log 2>&1 &
     p2=$!
     wait $p1 $p2
+    cat a.log b.log
     cp da/report.csv reports/a.csv
     cp db/report.csv reports/b.csv
     out="$(nm summarize --reports reports --no-collect --mesh /nonexistent)"
@@ -1608,6 +2199,15 @@ t_gen_reads_a_host_list_as_the_other_tools_do() {
         set -e
         assert_status $rc 2
         assert_contains "$out" "bad brackets in host token '$spec'"
+    done
+    # Nor is a range read with nothing between its brackets: n[] was a
+    # member of the mesh under that name.
+    for spec in 'n[]' '~n[]=10.0.0.1'; do
+        set +e
+        out="$(nm gen "$spec" x --mesh b.csv 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "empty brackets in host token '$spec'"
     done
     # The one place gen differs, and says why: a range in the name alone
     # is every name at the one address elsewhere, and here one address
@@ -1776,7 +2376,10 @@ t_status_shows_what_the_agent_is_doing() {
     set +e
     nm start "${fleet[@]}" --interval 2 --duration 20 --python "$PY" >/dev/null 2>&1
     set -e
-    # The agent logs once its sockets are open; give a slow box a moment.
+    # The agent logs once its sockets are open: wait for that line, however
+    # long a slow box takes to write it, then ask.
+    wait_for_file "$FAKE_ROOT/h1/nmdir/agent.log" "h1: probing" \
+        || { nm stop "${fleet[@]}" >/dev/null 2>&1; return 1; }
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         out="$(nm status "${fleet[@]}" 2>&1)"
         case "$out" in *"h1: probing"*) break ;; esac
@@ -2097,13 +2700,14 @@ t_real_agents_a_minute_apart_on_the_clock_read_no_loss() {
         > clock/sitecustomize.py
     for run in same ahead; do
         mkdir -p "$run/da" "$run/db" "$run/reports"
-        port=5480
-        [ "$run" = same ] || port=5482
+        port="$(port_pair)"
         nm gen "a=127.0.0.1:$port" "b=127.0.0.1:$((port + 1))" \
             --mesh "$TEST_TMPDIR/$run/m.csv" --pps 40 --no-pmtu >/dev/null
         nm agent --mesh "$TEST_TMPDIR/$run/m.csv" --host a --dir "$run/da" \
-            --interval 1 --duration 8 --bind 127.0.0.1 2>/dev/null &
+            --interval 1 --duration 8 --bind 127.0.0.1 > "$run/a.log" 2>&1 &
         p1=$!
+        # Two seconds after a says it is probing, not after it was asked to.
+        wait_for_file "$run/a.log" "a: probing" || { cat "$run/a.log"; kill "$p1" 2>/dev/null; return 1; }
         sleep 2
         if [ "$run" = ahead ]; then
             PYTHONPATH="$TEST_TMPDIR/clock" nm agent \
@@ -2152,6 +2756,19 @@ run_test "terminated selftest stops its agents" t_a_terminated_selftest_stops_it
 run_test "terminated check cleans its hosts"   t_a_terminated_check_cleans_its_hosts
 run_test "interrupted run stops its command"   t_an_interrupted_run_stops_the_command_it_was_given
 run_test "terminated run stops command and agents" t_a_terminated_run_stops_its_command_and_its_agents
+run_test "hung-up check cleans its hosts"      t_a_hung_up_check_cleans_its_hosts
+run_test "a closed terminal: check still cleans" t_a_closed_terminal_does_not_stop_check_cleaning
+run_test "hung-up selftest stops agents, exits 129" t_a_hung_up_selftest_stops_its_agents_and_exits_129
+run_test "an ignored hangup stays ignored"     t_a_hangup_that_was_being_ignored_stays_ignored
+run_test "interrupted run stops what its command started" t_an_interrupted_run_stops_what_its_command_started
+run_test "hung-up run stops command and agents" t_a_hung_up_run_stops_its_command_and_its_agents
+run_test "Ctrl-C at a terminal stops the command" t_ctrl_c_at_a_terminal_still_stops_the_command_and_its_children
+run_test "a command that ends by itself, as before" t_a_command_that_ends_by_itself_is_reported_as_before
+run_test "check stopped while starting cleans" t_a_check_stopped_while_starting_cleans_what_it_deployed
+run_test "check terminated while deploying cleans" t_a_check_terminated_while_deploying_cleans_what_it_deployed
+run_test "run stopped while starting stops agents" t_a_run_stopped_while_starting_stops_the_agents_it_started
+run_test "check with no mesh leaves no temp dir" t_a_check_that_cannot_make_its_mesh_leaves_no_temporary_directory
+run_test "clean removes a remote dir it made"  t_clean_removes_a_remote_dir_it_made_for_local_hosts
 run_test "help gives the exit statuses"        t_help_gives_the_exit_statuses
 run_test "agent writes documented columns"     t_agent_writes_documented_columns
 run_test "hostname mesh measures, not 100% loss" t_hostname_addresses_measure_not_100pc_loss
@@ -2159,6 +2776,7 @@ run_test "unresolvable peer is a note"         t_an_unresolvable_peer_is_a_note_
 run_test "dead peer leaves rtt blank not 0"    t_loss_columns_go_blank_not_zero_when_peer_dies
 run_test "fleet lifecycle through fake ssh"    t_fleet_lifecycle_through_fake_ssh
 run_test "stopping one mesh leaves another"  t_stopping_one_mesh_leaves_another_running
+run_test "stopping a mesh with no agent left spares another" t_stopping_a_mesh_whose_agents_have_gone_leaves_another_running
 run_test "--bind names a NIC on every host"    t_bind_names_a_nic_on_every_host
 run_test "--bind matching nothing starts nothing" t_bind_that_matches_nothing_starts_nothing
 run_test "a hand-run agent bound wrong is refused" t_hand_run_agent_bound_where_peers_do_not_send_is_refused

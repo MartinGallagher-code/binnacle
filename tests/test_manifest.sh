@@ -158,6 +158,40 @@ t_attributes_are_matched_and_globbed() {
     assert_eq "$(mf dc.dc 'model=nope*' --count 2>/dev/null)" "0"
 }
 
+t_brackets_that_do_not_pair_or_hold_nothing_are_refused() {
+    # A range is only read between a [ and its ]: the half-written
+    # rack[1-2 was looked up as a name and found nothing, and in a comma
+    # list the other term answered without it, exit 0.  Refused by name,
+    # exit 2, as the host-list tools refuse it.
+    write_layout
+    cd "$TEST_TMPDIR"
+    for term in 'rack[1-2' 'rack]1-2[' 'wr01Ar01u0[1-2]]' 'rack[[1-2]]'; do
+        for sel in "$term" "wr01Ar01u01,$term" "!$term"; do
+            set +e
+            out="$(mf dc.dc "$sel" 2>&1)"; rc=$?
+            set -e
+            assert_status $rc 2
+            assert_contains "$out" "bad brackets in host token '$term'"
+        done
+    done
+    set +e
+    out="$(mf dc.dc 'wr01Ar01u01,rack[]' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "empty brackets in host token 'rack[]'"
+    # Brackets that pair are untouched: a kind's ids, a range of names,
+    # a glob's class.
+    assert_eq "$(mf dc.dc 'rack[1-2]' --count 2>/dev/null)" "32"
+    assert_eq "$(mf dc.dc 'wr01Ar01u[01-02]' --count 2>/dev/null)" "2"
+    assert_eq "$(mf dc.dc '*Ar01u0[12]' --count 2>/dev/null)" "4"
+    # An attribute's value can hold anything, so its glob is not judged.
+    set +e
+    out="$(mf dc.dc 'model=r[7' --count 2>/dev/null)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_eq "$out" "0"
+}
+
 t_a_selector_can_be_negated() {
     write_layout
     cd "$TEST_TMPDIR"
@@ -572,6 +606,7 @@ run_test "servers by name directly"           t_servers_by_name_directly
 run_test "switches are not servers"           t_switches_are_not_servers
 run_test "tags inherit from ancestors"        t_tags_are_inherited_from_ancestors
 run_test "attributes match and glob"          t_attributes_are_matched_and_globbed
+run_test "bad brackets are refused"           t_brackets_that_do_not_pair_or_hold_nothing_are_refused
 run_test "a selector can be negated"          t_a_selector_can_be_negated
 run_test "paths on request"                   t_paths_are_printed_on_request
 run_test "a path or its suffix selects"       t_a_path_or_its_suffix_selects

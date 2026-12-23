@@ -13,7 +13,8 @@ Usage: during.py -- ./benchmark.sh          wrap a command, diagnose the window
 Options:
   --seconds S        how long to watch when not wrapping a command
                                                     (DURING_SECONDS)
-  --interval S       seconds between samples (DURING_INTERVAL, default 1.0)
+  --interval S       seconds between samples, 0.02 at the least
+                                          (DURING_INTERVAL, default 1.0)
   --settle S         ignore the first S seconds outright, live or with
                      --from-samples          (DURING_SETTLE, default 0)
   --samples [PATH]   the raw time series as tidy CSV (stdout if PATH is -
@@ -56,14 +57,14 @@ Exit status
   fails exactly when make does.  With no command (--seconds,
   --from-samples):
   0    the report was made, whatever it found
-  1    nothing was sampled: --settle, Ctrl-C or an --interval under
-       20ms left no usable interval
+  1    nothing was sampled: --settle swallowed the window, or Ctrl-C
+       came before the first sample (the message says which)
   With --exit-code, when the command succeeded or there was none:
   0    nothing worse than info    10  a warning    20  critical
   Always:
-  2    usage error, a DURING_ variable that cannot be read as what it
-       sets, a file that could not be read or written, or a command that
-       could not be run
+  2    usage error (an --interval under 0.02 is one), a DURING_
+       variable that cannot be read as what it sets, a file that could
+       not be read or written, or a command that could not be run
   130  interrupted outside the window (Ctrl-C during it ends the window
        and the report is still made), or the command outlived Ctrl-C
 
@@ -83,7 +84,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "during.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -91,6 +92,11 @@ SEVERITY_ORDER = {CRITICAL: 3, WARN: 2, INFO: 1}
 
 PROC = "/proc"
 SYS = "/sys"
+
+# The shortest interval a rate can be made from: two snapshots closer than
+# this have counters that have barely moved, so the sampler drops the pair,
+# and an --interval under it is refused rather than run to sample nothing.
+MIN_INTERVAL = 0.02
 
 # The states a sample can be in.  Exactly one, chosen by precedence, so the
 # shares add to 100% and "bound by two things at once" cannot be reported --
@@ -592,6 +598,99 @@ def read_procs():
     return out or None
 
 
+def _proc_mount_options():
+    """The options of the procfs mounted at PROC, or None when PROC is not
+    a mounted procfs this process can identify (a fixture directory, say).
+
+    Read from PROC's own self/mountinfo, so --proc-root pointed at a second
+    procfs is asked about itself.  Mounts stack: the last one on the mount
+    point is the one being read.
+    """
+    txt = _read(os.path.join(PROC, "self", "mountinfo"))
+    if not txt:
+        return None
+    try:
+        here = os.path.realpath(PROC)
+    except OSError:
+        return None
+    found = None
+    for line in txt.splitlines():
+        left, sep, right = line.partition(" - ")
+        lf, rf = left.split(), right.split()
+        if not sep or len(lf) < 6 or len(rf) < 3 or rf[0] != "proc":
+            continue
+        # The kernel writes a space, tab, newline or backslash in a path
+        # as a three-digit octal escape.
+        point = re.sub(r"\\([0-7]{3})",
+                       lambda m: chr(int(m.group(1), 8)), lf[4])
+        if point != here:
+            continue
+        found = {}
+        for opt in (lf[5] + "," + rf[2]).split(","):
+            key, _eq, val = opt.partition("=")
+            found[key] = val
+    return found
+
+
+def procs_hidden():
+    """1 when other users' processes are hidden from this run, 0 when they
+    are not, None when that cannot be told.
+
+    A procfs mounted with hidepid lists, or lets you read, only the
+    processes you could ptrace: your own.  An interloper belonging to
+    anybody else is then invisible, and a sampler that found nobody would
+    report a clean pass it has no grounds for.
+
+    The mount's own options are the evidence, never the shape of the pid
+    list: "pid 1 is missing" on its own is wrong in a pid namespace whose
+    pid 1 is yours, and "only my own processes are listed" is the ordinary
+    state of a container that runs everything as one user.  So nothing is
+    called hidden unless the mount says hidepid, and then only when nothing
+    shows this process to be exempt from it.
+    """
+    opts = _proc_mount_options()
+    if opts is None:
+        return None
+    mode = opts.get("hidepid", "0")
+    if mode in ("0", "off"):
+        return 0
+    # The mount's gid= group is exempt, and with no gid= that group is 0.
+    # Not under hidepid=4, which asks only what could be ptraced.
+    if mode not in ("4", "ptraceable"):
+        try:
+            gid = int(opts.get("gid") or 0)
+        except ValueError:
+            gid = None
+        if gid is not None and (gid == os.getegid()
+                                or gid in os.getgroups()):
+            return 0
+    # One readable process of another user's settles it.
+    me = os.geteuid()
+    try:
+        pids = [d for d in os.listdir(PROC) if d.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        try:
+            other = os.stat(os.path.join(PROC, pid)).st_uid != me
+        except OSError:
+            continue
+        if other and _read(os.path.join(PROC, pid, "stat")):
+            return 0
+    # Only this user's processes can be read.  CAP_SYS_PTRACE (bit 19)
+    # exempts a process too, and then that is simply everything there is --
+    # provided the capability reaches: pid 1 always exists, so where it
+    # cannot be read (a user namespace's capabilities stop at its edge)
+    # something is hidden.  Without the capability there is no ground to
+    # say nobody else ran.
+    m = re.search(r"^CapEff:\s*([0-9a-fA-F]+)",
+                  _read(os.path.join(PROC, "self", "status")) or "", re.M)
+    if (m and int(m.group(1), 16) & (1 << 19)
+            and _read(os.path.join(PROC, "1", "stat"))):
+        return 0
+    return 1
+
+
 # ---------------------------------------------------------------------------
 # One sample
 # ---------------------------------------------------------------------------
@@ -620,6 +719,11 @@ SAMPLE_FIELDS = [
     # diagnosis from the file, with nothing read live.
     "net_cc", "net_rmem_max_kb", "net_numa",
     "top_comm", "top_cpu_pct",
+    # 1 where the /proc sampled hid other users' processes (hidepid), 0
+    # where it did not, blank where that was not or could not be checked.
+    # Per row for the reason above: a saved series must not turn "nobody
+    # could be seen" back into "nobody ran".
+    "procs_hidden",
 ]
 
 
@@ -848,6 +952,9 @@ def watch(args, child=None):
     host = (host or "").strip() or "?"
     samples = []
     interrupted = [False]
+    # Why a window can end with nothing sampled: the message has to name
+    # the cause, and only this loop knows it.
+    lost = {"settled": 0, "ended_s": 0.0}
 
     def on_int(_sig, _frm):
         interrupted[0] = True
@@ -857,6 +964,7 @@ def watch(args, child=None):
         old_handler = None
 
     try:
+        hidden = None if args.no_procs else procs_hidden()
         prev = snapshot(not args.no_procs)
         tree = descendants(prev["procs"], child.pid if child else None)
         t0 = prev["t"]
@@ -879,9 +987,11 @@ def watch(args, child=None):
                     break
                 time.sleep(min(left, 0.05))
             if interrupted[0]:
+                lost["ended_s"] = time.monotonic() - t0
                 break
             cur = snapshot(not args.no_procs)
             elapsed = cur["t"] - t0
+            lost["ended_s"] = elapsed
             dt = cur["t"] - prev["t"]
             if child and cur["procs"]:
                 # Re-derived every sample: a benchmark that forks workers
@@ -893,8 +1003,13 @@ def watch(args, child=None):
             # benchmark and half nothing -- averaging it in is the warmup
             # mistake at the other end of the run, so it is dropped rather
             # than recorded as a real dip.
-            if not early and elapsed >= args.settle and dt >= 0.02:
-                samples.append(derive(prev, cur, elapsed, host, tree))
+            if not early and dt >= MIN_INTERVAL:
+                if elapsed >= args.settle:
+                    row = derive(prev, cur, elapsed, host, tree)
+                    row["procs_hidden"] = hidden
+                    samples.append(row)
+                else:
+                    lost["settled"] += 1
             prev = cur
             if early or (child is not None and child.poll() is not None):
                 break
@@ -903,7 +1018,34 @@ def watch(args, child=None):
     finally:
         if old_handler is not None:
             signal.signal(signal.SIGINT, old_handler)
-    return samples, interrupted[0]
+    return samples, interrupted[0], lost
+
+
+def nothing_sampled(args, interrupted, lost, wrapped):
+    """Why the window left no sample, as the one cause it was."""
+    ended = lost["ended_s"]
+    if interrupted and args.settle and ended < args.settle:
+        return ("interrupted %.1fs in, inside the --settle %g that discards "
+                "everything before it.  Let it run past --settle, or "
+                "shorten --settle." % (ended, args.settle))
+    if interrupted and not lost["settled"]:
+        return ("interrupted %.1fs in, before the first sample: it was due "
+                "one interval after the start (--interval is %gs).  Let it "
+                "run for longer, or lower --interval."
+                % (ended, args.interval))
+    if args.settle and (lost["settled"] or ended < args.settle):
+        return ("--settle %g swallowed the window, which closed %.1fs in: "
+                "nothing from before --settle is kept.  Shorten --settle, "
+                "or give the %s longer."
+                % (args.settle, ended, "benchmark" if wrapped else "window"))
+    if wrapped and ended < args.interval:
+        return ("the window closed shorter than one interval: the command "
+                "finished %.1fs in, and the first sample was due at %gs "
+                "(--interval).  Give the benchmark longer, or lower "
+                "--interval." % (ended, args.interval))
+    return ("no two snapshots were %g ms apart, which is the least a rate "
+            "can be made from.  Raise --interval."
+            % (MIN_INTERVAL * 1000))
 
 
 # ---------------------------------------------------------------------------
@@ -1167,6 +1309,15 @@ def analyse(samples, meta=None):
              for c, n in counts.items()
              if peak[c] >= 20 and n < 0.9 * len(samples)),
             key=lambda d: -d["peak_cpu_pct"])
+    # A /proc that hid other users' processes can only ever name one of
+    # yours.  Naming one is still a finding; naming nobody is not a pass.
+    f["run.procs_hidden"] = None
+    seen = [_num(s, "procs_hidden") for s in samples]
+    seen = [v for v in seen if v is not None]
+    if seen:
+        f["run.procs_hidden"] = any(seen)
+    if f["run.procs_hidden"] and not f["intruders"]:
+        f["intruders"] = None
     # The receive path.  These are worst-of rather than mean: a ring that
     # overflowed for ten seconds of a five-minute run dropped packets, and
     # averaging that to nearly zero would report a clean run.
@@ -1968,6 +2119,11 @@ Finding = namedtuple("Finding", "rule severity say fix")
 
 
 def missing_reason(f, key):
+    if key == "intruders" and f.get("run.procs_hidden"):
+        return ("other users' processes could not be seen: /proc was "
+                "mounted with hidepid, so only your own were sampled and "
+                "none of those stood out -- run as root, or as a user the "
+                "mount's gid= exempts")
     if key in MISSING_REASONS:
         return MISSING_REASONS[key]
     return "%s was not measured" % key
@@ -2579,17 +2735,28 @@ def _main(argv=None):
                          args.from_samples)
         meta["run.wrapped"] = None
         interrupted = False
+        lost = None
     else:
         if not cmd and not args.seconds:
             die("give a command to wrap (`%s -- ./bench.sh`) or a window "
                 "(`%s --seconds 60`)" % (PROG, PROG))
+        # Written so that a NaN fails it too.  An infinity would wait for
+        # a first sample that never comes.
+        if not MIN_INTERVAL <= args.interval < float("inf"):
+            die("--interval %g is under the floor: the least is %g "
+                "(%g ms), because two snapshots closer than that have "
+                "counters that have not moved enough to make a rate from"
+                % (args.interval, MIN_INTERVAL, MIN_INTERVAL * 1000)
+                if args.interval < MIN_INTERVAL else
+                "--interval must be a number of seconds, %g or more: %g"
+                % (MIN_INTERVAL, args.interval))
         if cmd:
             try:
                 child = subprocess.Popen(cmd)
             except OSError as exc:
                 die("cannot run %s: %s" % (cmd[0], exc))
             meta["run.wrapped"] = cmd[0]
-        samples, interrupted = watch(args, child)
+        samples, interrupted, lost = watch(args, child)
         if child is not None:
             try:
                 if interrupted:
@@ -2627,10 +2794,9 @@ def _main(argv=None):
         meta["net.expect_mbps"] = args.expect_mbps
 
     if not samples:
-        sys.stderr.write("%s: nothing was sampled -- the window closed "
-                         "shorter than one usable interval (--interval is "
-                         "%.1fs).  Give the benchmark longer, or lower "
-                         "--interval.\n" % (PROG, args.interval))
+        sys.stderr.write("%s: nothing was sampled: %s\n"
+                         % (PROG, nothing_sampled(args, interrupted, lost,
+                                                  bool(cmd))))
         # `or 1` read a successful command's 0 as "no status at all", so a
         # benchmark that got fast enough to finish inside one interval
         # started failing the pipeline this is meant to prefix: `during --

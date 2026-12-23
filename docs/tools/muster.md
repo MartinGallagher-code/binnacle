@@ -188,7 +188,11 @@ and `--item web01 --item web02` mean the same thing.
 Commas are split outside brackets only, so `node[1,3,5]` is still one range. A
 space *inside* a range is refused rather than half-expanded — `web[01-04, 06]`
 would otherwise leave a literal item called `web[01-04,` for somebody to find
-weeks later.
+weeks later. `add` holds what goes into the pool to the pairing
+[`agree`](agree.md#host-lists) holds a host to: brackets that do not pair
+(`web]1-2[`) and brackets with nothing between them (`web[]`) are refused by
+name with exit status 2 rather than added as items of those names. The
+refusal calls the item a host token, in the words the host-list tools use.
 
 Everything else is fine: a name may hold dots, colons, slashes or non-ASCII, so
 hostnames, paths and ticket numbers all work.
