@@ -54,10 +54,13 @@ Exit status
        or a selftest that failed
   2    usage error, or a mesh file that cannot be used
   130  interrupted (Ctrl-C); selftest stops its two agents first
+  143  selftest, check or run ended by SIGTERM, which they treat as an
+       interrupt; any other verb is simply killed by one
   check and run, interrupted while probing, finish rather than abandon the
-  run: check cleans every host, run summarizes what was measured and stops
-  the agents, and each then exits 0 or 1 as above, not 130.  Interrupted
-  at any other moment they exit 130 like the rest, with nothing stopped.
+  run: check cleans every host, run stops the command it was given after
+  `--`, summarizes what was measured and stops the agents, and each then
+  exits 0 or 1 as above, not 130 or 143.  Interrupted at any other moment
+  they exit 130, or 143 after a SIGTERM, with nothing stopped.
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/netmesh.html
 """
@@ -82,7 +85,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -807,6 +810,18 @@ def expand_range(spec):
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
                 continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
+                continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
             items.append(part)
@@ -816,13 +831,35 @@ def expand_range(spec):
     return out
 
 
+# canonical copy: binnacle/agree.py check_brackets.
+def check_brackets(tok):
+    """Refuse a host token whose brackets do not pair: a range is only
+    read between a [ and its ], so a half-written one would go on as
+    text, and "10.0.0.[1-2" as the address of every host in the token."""
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
+
+
 def expand_tokens(tokens):
     """Every range in a list of host tokens, expanded.  A range in a
     name=address token must expand to the same count on both sides, and
     pairs up in order (node[1-2]=10.0.0.[1-2]); a range in only the name
-    gives every host the same address, which is refused."""
+    gives every host the same address, which is refused: the other
+    tools take that as every name at the one address, and here one
+    address is one member of the mesh, so two names for it would be one
+    machine probing itself and reported as a link."""
     out = []
     for tok in tokens:
+        check_brackets(tok)
         lead = "~" if tok.startswith("~") else ""
         body = tok[len(lead):]
         if "=" in body:
@@ -832,9 +869,17 @@ def expand_tokens(tokens):
                 out.append(tok)
             elif len(names) == len(addrs):
                 out.extend("%s%s=%s" % (lead, n, a) for n, a in zip(names, addrs))
+            elif len(addrs) == 1:
+                die("range in %r gives %d names and 1 address: one address "
+                    "is one member of the mesh, so each name needs its own "
+                    "(node[1-2]=10.0.0.[1-2])" % (tok, len(names)))
             else:
-                die("range in %r gives %d name(s) and %d address(es)"
-                    % (tok, len(names), len(addrs)))
+                # The sentence agree, reachable and dredge refuse it in.
+                die("range in %r gives %s and %s: a range on both sides of = "
+                    "pairs up in order, so the two must come to the same count"
+                    % (tok,
+                       "1 name" if len(names) == 1 else "%d names" % len(names),
+                       "%d addresses" % len(addrs)))
         else:
             out.extend(lead + n for n in expand_range(body))
     return out
@@ -2117,7 +2162,7 @@ def guarded_rm(rdir):
     A directory that is not there is nothing to remove.  Anything else is
     refused with a `netmesh: refusing to remove` line on stderr and exit 3.
     This is the one `rm -rf` netmesh sends to a host (the pattern of
-    quarterdeck's fleet.guarded_rm, QD-014).  The deploy's id is not
+    quarterdeck's fleet.guarded_rm).  The deploy's id is not
     matched: `clean` is usually a later run than the one that deployed,
     and the directory, named by --remote-dir, is the deployment."""
     d = shlex.quote(rdir)
@@ -4398,7 +4443,65 @@ def _emit_json(measured, med, jit, sent, recv, black, trim=None):
 # Verbs: run / check
 # ---------------------------------------------------------------------------
 
+EXIT_INTERRUPTED = 130      # 128 + SIGINT
+EXIT_TERMINATED = 143       # 128 + SIGTERM
+
+
+class _Terminated(KeyboardInterrupt):
+    """A SIGTERM, raised where a Ctrl-C would be.
+
+    A KeyboardInterrupt, so that everything a verb does about a Ctrl-C it
+    does about a SIGTERM as well; a class of its own, so that main() can
+    say which it was and exit 143 rather than 130.
+    """
+
+
+def _sigterm_as_interrupt():
+    """Have a SIGTERM tidy up as a Ctrl-C does, for the verbs with
+    something of their own to stop: selftest, check and run.
+
+    With no handler a SIGTERM ended the process there and then, which is
+    what `timeout`, `kill` and a supervisor send first: selftest's agents
+    probed on, check cleaned no host, run stopped no agent.
+    """
+    def _raise(_signum, _frame):
+        raise _Terminated()
+
+    try:
+        signal.signal(signal.SIGTERM, _raise)
+    except (OSError, ValueError, RuntimeError):
+        # Not the main thread, or no such signal here: the default
+        # handler stays, and a SIGTERM ends the run as it always did.
+        pass
+
+
+def _stop_load(child):
+    """Stop the command `run -- CMD` started, if it has not finished.
+
+    A Ctrl-C at a terminal reaches CMD as well, since it shares the
+    process group.  A signal sent to this process alone (`kill -INT`, a
+    supervisor) reaches nobody else, and CMD used to run on after `run`
+    had summarized, stopped the agents and gone.  SIGTERM first; SIGKILL
+    for one that has not gone a few seconds later.
+    """
+    if child is None or child.poll() is not None:
+        return
+    try:
+        child.terminate()
+    except OSError:
+        pass
+    try:
+        child.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        try:
+            child.kill()
+        except OSError:
+            pass
+        child.wait()
+
+
 def cmd_run(args, mesh=None, fleet=None):
+    _sigterm_as_interrupt()
     mesh = mesh or load_mesh(args.mesh)
     fleet = fleet or Fleet(mesh, args)
     load_cmd = [c for c in (getattr(args, "cmd", None) or []) if c != "--"]
@@ -4432,6 +4535,7 @@ def cmd_run(args, mesh=None, fleet=None):
         return cmd_stop(args, mesh, fleet)
 
     split = None
+    child = None
     try:
         if baseline:
             log("[%s] idle baseline for %s" % (PROG, fmt_secs(baseline)))
@@ -4462,6 +4566,9 @@ def cmd_run(args, mesh=None, fleet=None):
             time.sleep(args.for_secs + 1.0)
     except KeyboardInterrupt:
         log("[%s] interrupted -- summarizing what we have" % PROG)
+        # The load first: left running, it would outlive this run and
+        # load the path under whatever is measured next.
+        _stop_load(child)
         if load_cmd and split is not None:
             args.load_end = int(time.time())
 
@@ -4470,13 +4577,21 @@ def cmd_run(args, mesh=None, fleet=None):
     # Both of these report real trouble -- a fleet only partly collected,
     # agents that would not stop -- and both used to be thrown away under
     # a hardcoded 0.
-    summarised = cmd_summarize(args, mesh, fleet)
+    try:
+        summarised = cmd_summarize(args, mesh, fleet)
+    except SystemExit:
+        # Nothing to summarize (an interrupt before the first interval
+        # was written, say) is no reason to leave the agents probing:
+        # under `-- CMD` or --baseline they run until they are stopped.
+        cmd_stop(args, mesh, fleet)
+        raise
     stopped = cmd_stop(args, mesh, fleet)
     return 1 if (summarised or stopped) else 0
 
 
 def cmd_check(args):
     """The headline: probe a handful of hosts and clean up after itself."""
+    _sigterm_as_interrupt()
     tokens = expand_tokens(list(args.hosts))
     if len(tokens) < 2 and not args.include_self:
         die("check needs at least two hosts (or one plus --include-self)")
@@ -4940,6 +5055,7 @@ def cmd_selftest(args):
     This answers "is my Python OK, can I open a UDP socket here, does PMTU
     probing work on this kernel" before anyone tries a real fleet.
     """
+    _sigterm_as_interrupt()
     workdir = tempfile.mkdtemp(prefix="netmesh-selftest-")
     procs = []
     try:
@@ -5019,8 +5135,8 @@ def cmd_selftest(args):
         return 0
     finally:
         # Before the directory goes: an agent still running here is one
-        # this run did not see out -- a Ctrl-C, or a second agent that
-        # would not start -- and nothing else will ever stop it.
+        # this run did not see out -- a Ctrl-C, a SIGTERM, or a second
+        # agent that would not start -- and nothing else will ever stop it.
         _stop_selftest_agents(procs)
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -5355,9 +5471,12 @@ def main(argv=None):
     block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
         return _main(argv)
+    except _Terminated:
+        sys.stderr.write("\nterminated\n")
+        return EXIT_TERMINATED
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        return 130
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

@@ -316,7 +316,7 @@ echo "why-slow"
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     facts_json "$TEST_TMPDIR/f.json"
     cd "$TEST_TMPDIR"
@@ -342,7 +342,7 @@ t_a_dash_is_stdout_not_a_file() {
 
 
 t_help_states_the_real_top_default() {
-    # BN-013: --help said (5); the default is 3.
+    # --help said (5); the default is 3.
     out="$(ws --help)"
     assert_contains "$out" "evidence block (3)"
     assert_not_contains "$out" "evidence block (5)"
@@ -477,7 +477,7 @@ run_test "a counter reset is unknown"          t_a_counter_reset_is_unknown_not_
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 run_test "--help states the real --top default" t_help_states_the_real_top_default
 
-# -- BN-016 ------------------------------------------------------------------
+# -- what the book found ----------------------------------------------------
 
 t_a_bad_environment_value_is_refused_by_name() {
     # argparse never checks a default, so WHY_SLOW_TOP=abc was a
@@ -644,6 +644,12 @@ t_help_says_what_the_exit_statuses_are() {
     local out rc
     out="$(ws --help)"
     assert_contains "$out" "Exit status"
+    # ...and the option's own line must not contradict that section: 0
+    # is what the findings cost without --exit-code, not what every run
+    # exits with.
+    assert_not_contains "$out" "always 0"
+    assert_contains "$out" "(without it: 0"
+    assert_contains "$out" "whatever was found)"
     assert_contains "$out" "  10   with --exit-code: the worst finding is a warning"
     assert_contains "$out" "  20   with --exit-code: the worst finding is critical"
     assert_contains "$out" "  2    usage error"

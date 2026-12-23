@@ -101,6 +101,55 @@ t_a_range_on_both_sides_of_different_lengths_is_refused() {
     assert_eq "$(ssh_calls)" "0"
 }
 
+t_one_name_at_two_addresses_is_refused() {
+    # Keeping the first address ran the command on one machine and never
+    # said the other had been left out.  Refused by name, exit 2, before
+    # any host is contacted.
+    install_fake_ssh
+    for spec in 'app01=10.0.0.1,app01=10.0.0.2' 'app01,app01=10.0.0.1' \
+                'app01=10.0.0.1,app01=10.0.0.1:2222'; do
+        for verb in hosts run; do
+            set +e
+            out="$(ag_verb "$verb" -S "$spec" -- true 2>&1)"; rc=$?
+            set -e
+            assert_status $rc 2
+            assert_contains "$out" "host 'app01' is given twice with different addresses"
+        done
+    done
+    assert_eq "$(ssh_calls)" "0"
+    # From a file as well, and the refusal quotes both spellings.
+    printf 'app01=10.0.0.1\ndb01\napp01=10.0.0.2\n' > "$TEST_TMPDIR/two.txt"
+    set +e
+    out="$("$PY" "$AG" hosts --servers "$TEST_TMPDIR/two.txt" 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "'app01=10.0.0.1' and 'app01=10.0.0.2'"
+    # The same host written twice is still one host, said once.
+    out="$("$PY" "$AG" hosts -S 'app01=10.0.0.1,db01,app01=10.0.0.1')"
+    assert_eq "$out" "$(printf 'app01=10.0.0.1\ndb01')"
+}
+
+t_brackets_that_do_not_pair_are_refused() {
+    # A range is only read between a [ and its ]: the half-written one
+    # went on as text, and "10.0.0.[1-2" as the address of both hosts.
+    install_fake_ssh
+    for spec in 'app[1-2]=10.0.0.[1-2' 'app[1-2' 'app1-2]' 'app[[1,2]]'; do
+        for verb in hosts run; do
+            set +e
+            out="$(ag_verb "$verb" -S "$spec" -- true 2>&1)"; rc=$?
+            set -e
+            assert_status $rc 2
+            assert_contains "$out" "bad brackets in host token '$spec'"
+        done
+    done
+    assert_eq "$(ssh_calls)" "0"
+    # Brackets that do pair are untouched: a range, two ranges, an
+    # IPv6 address with its port.
+    out="$("$PY" "$AG" hosts -S 'r[a-b]n[1,2]=[fe80::1]:2222')"
+    assert_eq "$(echo "$out" | wc -l | tr -d ' ')" "4"
+    assert_contains "$out" "rbn2=[fe80::1]:2222"
+}
+
 t_help_says_how_a_range_pairs_and_how_it_exits() {
     out="$("$PY" "$AG" --help)"
     assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
@@ -747,7 +796,7 @@ t_slices_that_can_only_empty_the_comparison_are_refused() {
     assert_not_contains "$out" "    a"
 }
 
-# -- what a host's login shell prints before the command (BN-011) ----------
+# -- what a host's login shell prints before the command ----------
 #
 # sshd runs the command through the user's login shell, which reads its
 # startup files first.  A host with a .bashrc in its sandbox (fake_login_rc)
@@ -947,7 +996,7 @@ t_the_commands_own_output_is_never_cut() {
     assert_eq "$(cat "$TEST_TMPDIR/got")" '{"outcome": "ok", "rc": 0, "out": "Linux\n", "err": "", "cut": 14}'
 }
 
-# -- BN-016: the rough edges the book found ---------------------------------
+# -- the rough edges the book found ---------------------------------
 
 answer_hosts() {
     # answer_hosts TEXT HOST... -- each HOST answers `cat answer` with TEXT
@@ -1213,6 +1262,8 @@ run_test "a range on both sides pairs up"      t_a_range_on_both_sides_pairs_up_
 run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
 run_test "--help has pairing and exit status"  t_help_says_how_a_range_pairs_and_how_it_exits
 run_test "host file: comments, order, dedup"   t_host_file_comments_and_order
+run_test "one name at two addresses is refused" t_one_name_at_two_addresses_is_refused
+run_test "brackets that do not pair are refused" t_brackets_that_do_not_pair_are_refused
 run_test "the old --hosts is gone"             t_the_old_hosts_spelling_is_gone
 run_test "the old -H is gone too"              t_the_old_inline_spelling_is_gone
 run_test "majority baseline, minority diffed"  t_majority_is_baseline_and_minority_is_diffed

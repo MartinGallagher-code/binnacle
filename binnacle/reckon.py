@@ -100,7 +100,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "reckon.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

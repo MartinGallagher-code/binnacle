@@ -79,7 +79,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "logtriage.py"
 
 MAX_BUCKETS = 4096
@@ -1589,7 +1589,7 @@ def _main(argv=None):
     args = build_parser().parse_args(glue_relative_times(argv, TIME_OPTIONS))
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
     # called `-` in the current directory: `resolve --json -` wrote one,
-    # and it was committed to this repository by accident (BN-012).
+    # and it was committed to this repository by accident.
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")

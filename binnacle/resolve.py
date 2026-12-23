@@ -31,7 +31,8 @@ Options:
   --quiet            the verdict, the findings and what to do next, without
                      the resolvers and names; like --min-severity, printing
                      only
-  --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
+  --exit-code        exit 0 ok / 10 warn / 20 critical (without it: 0
+                     whatever was found)
   --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
                      out; written to PATH, the report still prints
   --json [PATH]      meta + facts + findings + skipped, the same way
@@ -67,7 +68,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "resolve.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -1721,7 +1722,7 @@ def _main(argv=None):
     args = build_parser().parse_args(argv)
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
     # called `-` in the current directory: `resolve --json -` wrote one,
-    # and it was committed to this repository by accident (BN-012).
+    # and it was committed to this repository by accident.
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")

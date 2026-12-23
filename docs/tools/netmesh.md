@@ -335,7 +335,7 @@ loaded one can share a file.
 | Verb | What it does |
 |---|---|
 | `check HOST...` | the headline: gen → deploy → probe → summarize → clean |
-| `gen` | write `mesh.csv` for repeatable runs; `--servers -` reads stdin, and ranges such as `node[01-04]` are expanded |
+| `gen` | write `mesh.csv` for repeatable runs; `--servers -` reads stdin, and ranges such as `node[01-04]` are expanded ([the host list `gen` reads](#the-host-list-gen-reads)) |
 | `start` / `stop` | deploy and run agents / stop them, keeping reports |
 | `status` | one line per host: the live ticker — what the agent is probing, how often, and for how long — or `NOT-RUNNING` |
 | `summarize` | collect and diagnose; `--grid DIR` for the N×N CSVs, `--overlay FILE` for the floor plan |
@@ -386,6 +386,31 @@ keeps the addresses ssh reaches the hosts at. An agent started by hand
 whose `--bind` is not the address its mesh gives peers for it is refused,
 since every probe would arrive where nothing is listening.
 
+### The host list gen reads
+
+`gen` and `check` take `[~]name[=addr[:port]]` tokens and expand ranges as
+[`agree`](agree.md#host-lists), [`reachable`](reachable.md) and
+[`dredge`](dredge.md) do: `node[01-24]`, `node[1,3,5-8]`,
+`rack[a-c]-node[01-04]`, and `rack[a01-a04]` where both ends carry the same
+letters. A range on both sides of the `=` pairs up in order,
+`node[1-2]=10.0.0.[1-2]`, and sides that come to different counts are
+refused in the sentence the other three use. Brackets that do not pair,
+`node[1-2]=10.0.0.[1-2`, are refused by name. All of these exit 2 before
+anything is written.
+
+One token is read differently here, on purpose. A range in the name alone,
+`vip[1-2]=10.20.1.9`, is every name at the one address to the other three
+tools: two names for one machine, each asked in turn. `gen` refuses it:
+
+```text
+netmesh: range in 'vip[1-2]=10.20.1.9' gives 2 names and 1 address: one address is one member of the mesh, so each name needs its own (node[1-2]=10.0.0.[1-2])
+```
+
+One address is one member of the mesh. Two names at it would be one machine
+probing itself, and the grid would report that as a link between two hosts.
+So a list written for `agree` that names one address twice has to give each
+name its own address before `gen` will take it.
+
 ## The mesh file
 
 Same grammar as `mx`'s `matrix.csv`, so anyone who knows one knows the
@@ -417,6 +442,7 @@ per-row note (`cannot resolve ...`) with nothing sent, never silence.
 | `1` | it did not: a host that could not be reached, deployed to, collected from, stopped or cleaned, reports with nothing in them, or a `selftest` that failed |
 | `2` | usage error, or a mesh file that cannot be used |
 | `130` | interrupted (Ctrl-C) |
+| `143` | `selftest`, `check` or `run` ended by SIGTERM |
 
 A summary that names sick links still exits 0: the report is the answer,
 and the status says only whether netmesh could do what it was asked.
@@ -425,13 +451,24 @@ An interrupt is not the same thing to every verb. `selftest` stops the two
 agents it started, removes its temporary directory and exits 130. `check`
 and `run`, interrupted while they are probing, finish rather than abandon
 the run: `check` prints `interrupted` and cleans every host; `run` prints
-`interrupted -- summarizing what we have`, summarizes what was measured and
-stops the agents. Each then exits 0 or 1 by the table above, not 130, so a
-script cannot tell a `check` or `run` that was cut short from one that ran
-its full `--for` by the status alone. Interrupted at any other moment
-(while deploying, say, or a second time while they tidy up) they exit 130
-like every other verb, with nothing more stopped: `netmesh clean` is what
-puts that right.
+`interrupted -- summarizing what we have`, stops the command it was given
+after `--` if that is still running (SIGTERM, then SIGKILL five seconds
+later), summarizes what was measured and stops the agents. Each then exits
+0 or 1 by the table above, not 130, so a script cannot tell a `check` or
+`run` that was cut short from one that ran its full `--for` by the status
+alone. A `run` interrupted before any agent has written its first interval
+has nothing to summarize: it says so, stops the agents and exits 1.
+Interrupted at any other moment (while deploying, say, or a second time
+while they tidy up) they exit 130 like every other verb, with nothing more
+stopped: `netmesh clean` is what puts that right.
+
+SIGTERM, which is what `timeout`, `kill` and most supervisors send, is an
+interrupt to `selftest`, `check` and `run`: each does exactly what it does
+about a Ctrl-C, and where that ends in 130 it prints `terminated` and exits
+143 instead. The other verbs start nothing of their own to stop and are
+simply ended by it. The command after `--` is stopped by its process id
+alone: if it is a shell script that started other things, stopping them is
+the script's business.
 
 ## Leaves nothing behind
 

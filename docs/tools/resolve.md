@@ -205,9 +205,10 @@ that is not a number, or a severity that is not `info`, `warn` or
 
 ## Exit codes
 
-`0` always, unless the tool itself failed (`2` = usage). Severity is opt-in
-via `--exit-code`: `0` ok / `10` warn / `20` critical. So it is safe in a
-pipeline by default.
+`0` whatever was found, so it is safe in a pipeline by default; only the
+tool's own failure is anything else (`2` for a usage error or a file that
+could not be read or written, `130` when interrupted). Severity is opt-in
+via `--exit-code`: `0` ok / `10` warn / `20` critical.
 
 ## Testing
 

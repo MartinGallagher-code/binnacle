@@ -40,7 +40,7 @@ import io
 import os
 import sys
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "binnacle.py"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -486,7 +486,7 @@ def build_parser():
 
 
 def watch(argv):
-    """`binnacle watch ...` is `agree watch ...` (shared_tools BN-009).
+    """`binnacle watch ...` is `agree watch ...`.
 
     The code is agree's, beside its runner and its grouping, since a
     standalone instrument cannot import another; this verb only hands the

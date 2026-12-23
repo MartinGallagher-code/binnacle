@@ -3,8 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
 
 # agree watch (and binnacle watch): a saved probe set, a saved baseline,
-# and a check against both and against the host's peers (shared_tools
-# BN-009).
+# and a check against both and against the host's peers.
 #
 # A fake fleet behind the ssh shim: each host is a directory, and the
 # probes read files in it, so a "BIOS upgrade" is a file rewritten.
@@ -377,7 +376,7 @@ t_binnacle_watch_survives_an_ascii_stdout() {
 }
 
 t_a_login_shell_that_prints_is_not_drift() {
-    # BN-011: a host whose login shell prints before the command (a
+    # a host whose login shell prints before the command (a
     # greeting from ~/.bashrc, a setlocale warning) answers what a quiet
     # one does, so a baseline recorded through it and checked through a
     # quiet shell, or the other way round, shows no drift.

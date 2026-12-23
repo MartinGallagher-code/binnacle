@@ -566,6 +566,44 @@ t_a_fresh_lock_is_waited_for_then_refused() {
     assert_contains "$out" "could not lock"
 }
 
+t_an_interrupt_exits_130_and_leaves_the_pool_alone() {
+    # Ctrl-C while muster waits for somebody else's lock: 130, one word on
+    # stderr, and neither the lock (which is not ours) nor the pool is
+    # touched. --help has to list the status it exits with. The signal is
+    # sent from Python because a bash background job starts with SIGINT
+    # ignored.
+    cd "$TEST_TMPDIR"
+    mu add 'web[01-02]' >/dev/null 2>&1
+    printf 'someone-alive 00000000\n%s\n' "$(date +%s)" > muster.csv.lock
+    cp muster.csv before.csv
+    cp muster.csv.lock before.lock
+    out="$("$PY" - "$MU" <<'EOF'
+import signal, subprocess, sys, time
+
+p = subprocess.Popen([sys.executable, sys.argv[1], "take", "1",
+                      "--lock-timeout", "60", "--stale-lock", "3600"],
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+time.sleep(1)
+p.send_signal(signal.SIGINT)
+try:
+    out, err = p.communicate(timeout=30)
+    print("rc=%d" % p.returncode)
+    print("out=%r" % out)
+    print("err=%r" % err)
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("rc=never")
+EOF
+)"
+    assert_contains "$out" "rc=130"
+    assert_contains "$out" "out=b''"
+    assert_contains "$out" "interrupted"
+    assert_not_contains "$out" "Traceback"
+    cmp -s muster.csv before.csv || fail "the pool changed"
+    cmp -s muster.csv.lock before.lock || fail "the lock changed"
+    assert_contains "$(mu --help)" "  130 interrupted"
+}
+
 t_an_item_with_a_control_character_is_refused() {
     # A control character in a name would come back from the CSV as
     # something else. Whitespace ones are not the case to test any more
@@ -805,4 +843,5 @@ run_test "every variable is in --help"       t_every_variable_it_reads_is_in_hel
 run_test "a non-numeric variable is refused" t_a_variable_that_is_not_a_number_is_refused_by_name
 run_test "release --item without --as works" t_release_by_name_without_as_is_your_own
 run_test "take --item is all or nothing"     t_take_by_name_is_all_or_nothing
+run_test "an interrupt exits 130, pool intact" t_an_interrupt_exits_130_and_leaves_the_pool_alone
 finish

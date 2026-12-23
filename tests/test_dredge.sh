@@ -174,6 +174,72 @@ t_a_range_on_both_sides_of_different_lengths_is_refused() {
     assert_contains "$out" "pairs up in order"
 }
 
+t_brackets_that_do_not_pair_are_refused() {
+    # A range is only read between a [ and its ]: the half-written one
+    # went on as text, and "10.20.1.[1-2" as the address of both hosts.
+    seed
+    cd "$TEST_TMPDIR"
+    for spec in 'app[1-2]=10.20.1.[1-2' 'app[1-2' 'app1-2]'; do
+        set +e
+        out="$(dr logs/app.log -S "$spec" -d out 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "bad brackets in host token '$spec'"
+    done
+    assert_eq "$(ssh_calls)" "0"
+}
+
+t_a_range_carries_the_letters_in_front_of_its_numbers() {
+    # rack[a01-a03] is a01, a02, a03, as agree and reachable read it: one
+    # list has to mean the same hosts whichever tool is handed it.
+    out="$("$PY" "$DR" logs/app.log -S 'rack[a01-a03]' --dry-run)"
+    assert_contains "$out" "# 3 host(s): racka01 racka02 racka03"
+    # Different letters at the two ends are not one range.
+    set +e
+    out="$("$PY" "$DR" logs/app.log -S 'rack[a01-b03]' --dry-run 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "cannot expand range 'a01-b03'"
+}
+
+t_an_interrupted_run_exits_130() {
+    # Sent from Python: a job bash puts in the background starts with
+    # SIGINT ignored.  The ssh says when it has been started, so the
+    # signal lands on a run that is waiting for a host, not on start-up.
+    cat > "$FAKE_BIN/ssh" <<'SHIM'
+#!/bin/bash
+: > "$TEST_TMPDIR/ssh-started"
+exec sleep 20
+SHIM
+    chmod +x "$FAKE_BIN/ssh"
+    cd "$TEST_TMPDIR"
+    out="$("$PY" - "$DR" "$FAKE_BIN/ssh" <<'EOF'
+import os, signal, subprocess, sys, time
+
+p = subprocess.Popen([sys.executable, sys.argv[1], "logs/app.log",
+                      "-S", "web01", "--ssh", sys.argv[2], "-d", "out"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+deadline = time.time() + 20
+while not os.path.exists("ssh-started") and time.time() < deadline:
+    time.sleep(0.05)
+time.sleep(0.2)
+p.send_signal(signal.SIGINT)
+try:
+    err = p.communicate(timeout=30)[1].decode("utf-8", "replace")
+    print("rc=%d" % p.returncode)
+    print(err)
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("rc=never")
+EOF
+)"
+    assert_contains "$out" "rc=130"
+    assert_contains "$out" "interrupted"
+    assert_not_contains "$out" "Traceback"
+    out="$("$PY" "$DR" --help)"
+    assert_contains "$out" "  130 interrupted"
+}
+
 # --- only the part you need ------------------------------------------------
 
 t_tail_brings_back_only_the_end() {
@@ -1885,6 +1951,9 @@ run_test "a run gets a directory of its own"   t_a_run_gets_a_directory_of_its_o
 run_test "the name carries host and path"      t_the_name_carries_the_host_and_the_path
 run_test "two hosts of one name are refused"   t_two_hosts_of_one_name_are_refused
 run_test "a range on both sides pairs up"     t_a_range_on_both_sides_pairs_up_in_order
+run_test "brackets that do not pair are refused" t_brackets_that_do_not_pair_are_refused
+run_test "a range carries its letters"        t_a_range_carries_the_letters_in_front_of_its_numbers
+run_test "an interrupted run exits 130"       t_an_interrupted_run_exits_130
 run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
 run_test "tail brings back only the end"       t_tail_brings_back_only_the_end
 run_test "head brings back only the start"     t_head_brings_back_only_the_start
@@ -1997,7 +2066,7 @@ run_test "an unreachable jump box says so"    t_a_jump_box_that_cannot_be_reache
 run_test "a relay cannot resume"              t_a_relay_cannot_resume_what_it_does_not_keep
 run_test "a dry run via a jump box is dry"    t_a_dry_run_through_a_jump_box_contacts_nothing
 run_test "a file comes back through it too"   t_a_file_comes_back_through_a_jump_box_too
-# --- BN-016 -----------------------------------------------------------------
+# --- what the book found ---------------------------------------------------
 
 t_dredge_tsv_in_the_environment_leaves_a_file_run_alone() {
     # A table is made of a command's variables. DREDGE_TSV in a profile

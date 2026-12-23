@@ -21,7 +21,7 @@
 #
 # Exit status: 0 when every check holds, 1 when one does not, 2 on misuse.
 #
-# Copied from shared_tools' templates/check_version.sh (BN-002). The places
+# Copied from shared_tools' templates/check_version.sh. The places
 # and the changelog just below are this repository's own; everything under
 # the line that says so is the same in every copy, so a fix there is copied
 # over verbatim.

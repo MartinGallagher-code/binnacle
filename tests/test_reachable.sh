@@ -306,6 +306,37 @@ t_a_range_on_both_sides_of_different_lengths_is_refused() {
     done
 }
 
+t_brackets_that_do_not_pair_are_refused() {
+    # A range is only read between a [ and its ]: the half-written one
+    # was probed as the address "10.20.1.[1-2".  Refused by name, exit 2,
+    # before anything is probed or rewritten.
+    install_fake_probes
+    for spec in 'app[1-2]=10.20.1.[1-2' 'app[1-2' 'app1-2]'; do
+        printf 'web01\n%s  # a note [sic\n' "$spec" > "$TEST_TMPDIR/h.txt"
+        cp "$TEST_TMPDIR/h.txt" "$TEST_TMPDIR/orig.txt"
+        set +e
+        out="$(re "$TEST_TMPDIR/h.txt" -i 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "bad brackets in host token '$spec'"
+        assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
+        assert_no_file "$TEST_TMPDIR/h.txt.bak"
+    done
+    # A bracket in a comment is nobody's range.
+    printf 'web01  # see [the note\n# and ] this one\n' > "$TEST_TMPDIR/c.txt"
+    out="$(re "$TEST_TMPDIR/c.txt" --dry-run)"
+    assert_eq "$out" "web01"
+}
+
+t_one_name_at_two_addresses_is_two_entries() {
+    # Each entry of the list is probed and judged on its own line, so a
+    # name written at two addresses is two checks, not one kept and one
+    # dropped.
+    printf 'app01=10.0.0.1\napp01=10.0.0.2\n' > "$TEST_TMPDIR/two.txt"
+    out="$(re "$TEST_TMPDIR/two.txt" --dry-run)"
+    assert_eq "$out" "$(printf 'app01=10.0.0.1\napp01=10.0.0.2')"
+}
+
 t_help_says_how_a_range_pairs_and_how_it_exits() {
     out="$("$PY" "$RE" --help)"
     assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
@@ -378,7 +409,7 @@ t_a_port_outside_the_range_is_refused() {
     assert_contains "$out" "out of range"
 }
 
-# -- BN-016: the rough edges the book found ---------------------------------
+# -- the rough edges the book found ---------------------------------
 
 t_require_ping_says_why_and_never_says_kept() {
     # Under --require ping or both, a host that answers ssh and not ping is
@@ -535,7 +566,7 @@ t_rewriting_keeps_the_file_it_was_given() {
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     install_fake_probes
     printf 'web01\nweb02\n' > "$TEST_TMPDIR/h.txt"
@@ -568,6 +599,8 @@ run_test "-i keeps a backup"                   t_in_place_keeps_a_backup
 run_test "--dry-run contacts nobody"           t_dry_run_contacts_nobody
 run_test "name=address form"                   t_name_equals_address_form
 run_test "a range on both sides pairs up"      t_a_range_on_both_sides_pairs_up_in_order
+run_test "brackets that do not pair are refused" t_brackets_that_do_not_pair_are_refused
+run_test "one name at two addresses is two entries" t_one_name_at_two_addresses_is_two_entries
 run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
 run_test "--help has pairing and exit status"  t_help_says_how_a_range_pairs_and_how_it_exits
 run_test "--recheck-only is narrow"            t_recheck_only_touches_commented_lines

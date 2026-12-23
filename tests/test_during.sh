@@ -335,6 +335,55 @@ t_a_short_window_still_reports_a_command_that_failed() {
     assert_status $rc 7
 }
 
+t_a_window_with_nothing_sampled_and_no_command_exits_1() {
+    # With no command there is no status to pass through, so a window
+    # that left no sample is the one case that exits 1. --help names the
+    # ways to get there, and each is produced here: a --settle that
+    # swallows the window, and an interrupt before the first sample. An
+    # interrupt after samples exist ends the window and reports, exit 0.
+    local out rc
+    set +e
+    out="$(du_ --seconds 0.4 --interval 0.2 --settle 5 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "nothing was sampled"
+    assert_not_contains "$out" "VERDICT"
+    # --exit-code has no finding to speak for either.
+    set +e
+    du_ --seconds 0.4 --interval 0.2 --settle 5 --exit-code >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_status $rc 1
+    # The signal comes from Python: a bash background job starts with
+    # SIGINT ignored.
+    out="$("$PY" - "$DU" <<'EOF'
+import signal, subprocess, sys, time
+
+def run(interval, wait):
+    p = subprocess.Popen([sys.executable, sys.argv[1], "--seconds", "60",
+                          "--interval", interval, "--no-procs"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(wait)
+    p.send_signal(signal.SIGINT)
+    try:
+        out, err = p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return "never", ""
+    return p.returncode, (out + err).decode("utf-8", "replace")
+
+rc, said = run("30", 1.5)
+print("before=%s %s" % (rc, "nothing was sampled" in said))
+rc, said = run("0.2", 2.0)
+print("after=%s %s" % (rc, "VERDICT" in said and "interrupted" in said))
+EOF
+)"
+    assert_contains "$out" "before=1 True"
+    assert_contains "$out" "after=0 True"
+    out="$(du_ --help)"
+    assert_contains "$out" "  1    nothing was sampled: --settle, Ctrl-C or an --interval under"
+}
+
 t_asking_for_neither_a_command_nor_a_window_is_a_usage_error() {
     set +e
     du_ >/dev/null 2>&1; rc=$?
@@ -451,7 +500,7 @@ t_a_foreign_csv_is_not_a_quiet_healthy_run() {
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     # during has three such flags: --samples is the third.
     during_samples "$TEST_TMPDIR/s.csv" 30
@@ -471,7 +520,7 @@ t_a_dash_is_stdout_not_a_file() {
 
 
 t_a_recorded_numa_node_of_zero_does_not_crash() {
-    # BN-013: a run read back from its CSV gives net_numa as the text "0",
+    # a run read back from its CSV gives net_numa as the text "0",
     # and NIC_NUMA formatted it with %d: a traceback, not a finding.
     during_samples "$TEST_TMPDIR/s.csv" 30 net_if=eth0 net_numa=0
     out="$(du_ --from-samples "$TEST_TMPDIR/s.csv" --all)"
@@ -479,7 +528,7 @@ t_a_recorded_numa_node_of_zero_does_not_crash() {
     assert_not_contains "$out" "Traceback"
 }
 
-# --- BN-016: what the book found ------------------------------------------
+# --- what the book found ------------------------------------------
 
 # Thirty samples, the first eleven a ramp: 37% warmup, which is a WARN.
 long_warmup() {
@@ -807,7 +856,14 @@ t_a_window_limited_run_measured_the_buffer() {
     # The figures are bytes over 1,024 and were labelled kB.  The numbers
     # and the column they come from keep their names; the unit is KiB.
     assert_contains "$out" "rmem_max 6144 KiB against a 48828 KiB"
-    assert_contains "$out" "past 48828 KiB"
+    # The advice names a sysctl, and that sysctl is set in bytes: the
+    # figure to type is the byte one, with the KiB beside it.
+    assert_contains "$out" "which is set in bytes"
+    assert_contains "$out" "past 50000000 (48828 KiB)"
+    csv="$(du_ --from-samples "$TEST_TMPDIR/run.csv" --rtt-ms 40 --csv)"
+    assert_contains "$csv" "past 50000000 (48828 KiB)"
+    assert_contains "$(du_ --from-samples "$TEST_TMPDIR/run.csv" \
+        --rtt-ms 40 --json)" "past 50000000 (48828 KiB)"
     assert_not_contains "$out" " kB"
     assert_contains "$(du_ --from-samples "$TEST_TMPDIR/run.csv" \
         --rtt-ms 40 --json)" '"net.bdp_kb": 48828.125'
@@ -906,6 +962,7 @@ run_test "a series with no hostname says ?"   t_a_series_without_a_hostname_says
 run_test "the series reads back in"            t_the_series_written_out_reads_back_in
 run_test "a too-short window says so"          t_a_window_shorter_than_one_interval_says_so
 run_test "a short window keeps the failure"    t_a_short_window_still_reports_a_command_that_failed
+run_test "nothing sampled, no command: exit 1" t_a_window_with_nothing_sampled_and_no_command_exits_1
 run_test "neither command nor window errors"   t_asking_for_neither_a_command_nor_a_window_is_a_usage_error
 run_test "a foreign csv is refused"           t_a_foreign_csv_is_not_a_quiet_healthy_run
 run_test "softirq pinning is not an idle box"  t_a_box_pinned_in_softirq_is_not_an_idle_box

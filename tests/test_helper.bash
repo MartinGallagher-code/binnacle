@@ -183,7 +183,7 @@ fi
 cd "$FAKE_ROOT/$host" || exit 255
 # A host with a .bashrc in its sandbox (fake_login_rc) has its bash read
 # that first, before the command, as sshd's bash reads ~/.bashrc: what it
-# prints comes ahead of the command on stdout and stderr (BN-011).  Read
+# prints comes ahead of the command on stdout and stderr.  Read
 # once, through login_rc, so a bash the command starts does not read it
 # again.
 if [ -f .bashrc ]; then
@@ -191,7 +191,7 @@ if [ -f .bashrc ]; then
 fi
 # FAKE_SSH_DETACH=1: as OpenSSH does, the "remote" command runs in a
 # session of its own, apart from this client, so killing the client
-# leaves it running (BN-004).  Otherwise it is this process.
+# leaves it running.  Otherwise it is this process.
 if [ -n "${FAKE_SSH_DETACH:-}" ]; then
   exec 3<&0
   "${FAKE_PY:-python3}" -c 'import os, sys
