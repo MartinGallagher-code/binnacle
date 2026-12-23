@@ -4618,6 +4618,17 @@ def _signals_as_interrupt():
 
     def _hup(_signum, _frame):
         _HUNG_UP[0] = True
+        # A terminal that has gone takes no more writes, and Python turns
+        # the failed flush at exit into status 120 over our own.  Output
+        # that goes to a file or a pipe is left where it is.
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            for fd in (1, 2):
+                if os.isatty(fd):
+                    os.dup2(null, fd)
+            os.close(null)
+        except OSError:
+            pass
         raise _HungUp()
 
     for name, handler in (("SIGTERM", _term), ("SIGHUP", _hup)):

@@ -195,12 +195,14 @@ t_an_interrupt_reports_without_waiting_for_the_command() {
     # hostage for as long as it liked.
     # Not the du_ helper: backgrounding a shell function makes $! the
     # subshell, and the signal would go there instead of to the tool.
+    # shellcheck disable=SC2016  # $1 is the inner sh's, not ours
+    local started_then_sleep='trap "" INT; : > "$1"; exec sleep 20'
     # The command says when it has been started, so the signal cannot land
     # on an interpreter still coming up, however slow the machine; the
     # second after that is five sampling intervals, for the report to have
     # samples in it.
     "$PY" "$DU" --interval 0.2 -- \
-        sh -c 'trap "" INT; : > "$1"; exec sleep 20' sh "$TEST_TMPDIR/cmd-started" \
+        sh -c "$started_then_sleep" sh "$TEST_TMPDIR/cmd-started" \
         > "$TEST_TMPDIR/int.out" 2>&1 &
     local pid=$!
     wait_for_file "$TEST_TMPDIR/cmd-started" || { kill -9 "$pid" 2>/dev/null; return 1; }
