@@ -733,7 +733,7 @@ echo "plumb"
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     plumb_facts_json "$TEST_TMPDIR/f.json"
     cd "$TEST_TMPDIR"
@@ -793,7 +793,7 @@ run_test "the default set covers the targets"   t_the_default_set_covers_what_an
 run_test "json carries the judgements"          t_json_carries_the_judgements
 run_test "a dash is stdout, not a file"           t_a_dash_is_stdout_not_a_file
 
-# --- BN-016 -----------------------------------------------------------------
+# --- what the book found ---------------------------------------------------
 
 t_a_bad_environment_value_is_refused_by_name() {
     # argparse never checks a default: PLUMB_MAX_MB=abc was a ValueError

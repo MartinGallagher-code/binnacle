@@ -259,8 +259,11 @@ offset over 1000 seconds unless started with `-g`.
 - **Every rule is a pure function of the fact dictionary**, so
   `--from-facts` reproduces any diagnosis with no clock being read at the
   time — which is also how the rules are tested.
-- **Exit status is 0 unless you ask for `--exit-code`**, so it is safe in a
-  pipeline by default.
+- **Exit status is 0 whatever was found, unless you ask for
+  `--exit-code`** (`10` for a warning, `20` for critical), so it is safe in
+  a pipeline by default. Only the tool's own failure is anything else: `2`
+  for a usage error or a file that could not be read or written, `130`
+  when interrupted.
 - **`--min-severity` and `--quiet` shape only what is printed.**
   `--min-severity L` leaves out the findings below `L`; `--quiet` prints the
   verdict, the findings and what to do next, without the sources and clock

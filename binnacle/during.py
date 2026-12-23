@@ -56,14 +56,16 @@ Exit status
   fails exactly when make does.  With no command (--seconds,
   --from-samples):
   0    the report was made, whatever it found
-  1    nothing was sampled: the window was stopped before one interval
+  1    nothing was sampled: --settle, Ctrl-C or an --interval under
+       20ms left no usable interval
   With --exit-code, when the command succeeded or there was none:
   0    nothing worse than info    10  a warning    20  critical
   Always:
   2    usage error, a DURING_ variable that cannot be read as what it
        sets, a file that could not be read or written, or a command that
        could not be run
-  130  interrupted
+  130  interrupted outside the window (Ctrl-C during it ends the window
+       and the report is still made), or the command outlived Ctrl-C
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/during.html
 """
@@ -72,6 +74,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import os
 import re
 import signal
@@ -80,7 +83,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "during.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -1769,10 +1772,11 @@ def _window_limited():
     def fix(f):
         return ("This run could not have reached line rate on a single flow "
                 "no matter what the network did.  Either raise "
-                "net.ipv4.tcp_rmem's third value past %.0f KiB, or use "
+                "net.ipv4.tcp_rmem's third value, which is set in bytes, "
+                "past %.0f (%.0f KiB), or use "
                 "parallel streams and read the aggregate -- but do not "
                 "record this run's number as what the path can carry."
-                % f["net.bdp_kb"])
+                % (math.ceil(f["net.bdp_kb"] * 1024), f["net.bdp_kb"]))
     return level, say, fix
 
 
@@ -2537,7 +2541,7 @@ def _main(argv=None):
     args = build_parser().parse_args(argv)
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
     # called `-` in the current directory: `resolve --json -` wrote one,
-    # and it was committed to this repository by accident (BN-012).
+    # and it was committed to this repository by accident.
     for key in ("samples", "csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")

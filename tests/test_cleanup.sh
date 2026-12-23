@@ -3,8 +3,8 @@
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
 
 # The one rm -rf agree and netmesh each send to a host, as an invariant:
-# each deletes only a directory it made and marked (BN-001, after
-# quarterdeck's QD-014).
+# each deletes only a directory it made and marked (after
+# quarterdeck's).
 #
 #   agree    pushes into --remote-dir/agree.<run id>, holding .agree-owned
 #            with that id, and cleanup removes that directory and nothing

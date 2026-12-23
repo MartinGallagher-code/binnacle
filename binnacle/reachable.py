@@ -63,7 +63,7 @@ import sys
 import time
 from datetime import date
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "reachable.py"
 
 # Lines this tool has commented out carry this marker, so a later run can
@@ -275,6 +275,24 @@ def expand_range(spec):
     return out
 
 
+# canonical copy: binnacle/agree.py check_brackets.
+def check_brackets(tok):
+    """Refuse a host token whose brackets do not pair: a range is only
+    read between a [ and its ], so a half-written one would go on as
+    text, and "10.0.0.[1-2" as the address of every host in the token."""
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
+
+
 # canonical copy: binnacle/agree.py expand_token.
 def expand_token(tok):
     """Every host one token stands for, as name[=addr[:port]] tokens.
@@ -286,6 +304,7 @@ def expand_token(tok):
     name.  A range in the name alone is every name at the one address
     written.
     """
+    check_brackets(tok)
     if "=" not in tok:
         return expand_range(tok)
     name, addr = tok.split("=", 1)
@@ -908,7 +927,7 @@ def _main(argv=None):
     args = build_parser().parse_args(argv)
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
     # called `-` in the current directory: `resolve --json -` wrote one,
-    # and it was committed to this repository by accident (BN-012).
+    # and it was committed to this repository by accident.
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")

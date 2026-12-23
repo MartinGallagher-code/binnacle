@@ -1871,7 +1871,7 @@ t_a_hostile_locale_loses_nothing() {
 }
 
 echo "reckon"
-# --- BN-016: what the book found ------------------------------------------
+# --- what the book found ------------------------------------------
 
 # A report as one line, so a phrase is found wherever the wrap fell.
 flat_text() { tr -s ' \n' '  '; }

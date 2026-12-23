@@ -212,6 +212,7 @@ hostnames, paths and ticket numbers all work.
 | `0` | nothing wrong |
 | `1` | something worth seeing: a conflict, an unknown item, a stuck item, a take that took nothing |
 | `2` | usage error, or the pool could not be locked |
+| `130` | interrupted (Ctrl-C): a run stopped while it waited for the pool lock leaves that lock, and the pool, as they were |
 
 `muster status` exiting 1 on a stuck item makes it usable as a cron check.
 An expired lease going back in the pile is routine and is reported in the

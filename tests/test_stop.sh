@@ -3,8 +3,8 @@
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
 
 # A command agree gives up on -- past --timeout or --max-output -- is
-# stopped on the host, not only its local ssh killed (BN-004, after
-# quarterdeck's QD-026).  Real OpenSSH runs the command apart from the
+# stopped on the host, not only its local ssh killed (after
+# quarterdeck's).  Real OpenSSH runs the command apart from the
 # client, so killing ssh leaves it running; FAKE_SSH_DETACH=1 makes the
 # fake ssh do the same, and the stop cases run that way.  Each command
 # would leave a mark (MARK, CHILD) a few seconds on; a stopped one never
@@ -155,7 +155,7 @@ t_an_answer_in_time_is_unchanged() {
 }
 
 t_a_printing_login_shell_does_not_stop_the_stop() {
-    # BN-011: the line now goes to stdout too, and what the login shell
+    # the line now goes to stdout too, and what the login shell
     # prints before it is dropped; the stop still finds the command's
     # group, and its own ssh's greeting is not taken for its error.
     setup_detached

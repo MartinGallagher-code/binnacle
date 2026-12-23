@@ -210,8 +210,10 @@ agree script ./during.py --servers prod.txt --fleet-csv -- --seconds 60 --csv
   agent, nothing left behind. Nothing is lost without root: the only
   per-process file read is `/proc/<pid>/stat`, which any user can read,
   and no per-process I/O is sampled at all. (The one exception is not
-  about root as such: where `/proc` is mounted with `hidepid`, other
-  users' processes are hidden from you, and `INTRUDER` cannot see them.)
+  about root as such: where `/proc` is mounted with `hidepid=2`, another
+  user's processes are not listed for you at all, so `INTRUDER` passes
+  without naming one and is not reported as skipped. Run as root there,
+  or as a user the mount's `gid=` exempts, if the interloper matters.)
 - **A fact that could not be measured is blank, never 0**, and any rule
   that needed it is reported as skipped with the reason (`--all` lists
   them).
@@ -243,6 +245,15 @@ which always wins: reporting `warn` for a benchmark that never finished
 would hide a build failure behind a diagnosis of it, and there is nothing
 worth reading in a run that did not complete.
 
+With no command to speak for (`--seconds`), the status is `0` once the
+report is made, whatever it found, and `1` when nothing was sampled:
+`--settle` at least as long as the window, a `^C` before the first sample,
+or an `--interval` so small that no two snapshots were 20 ms apart, below
+which the counters have not moved enough to make a rate from. The message on stderr says so. A wrapped
+command that left nothing to sample still exits with its own status.
+`--from-samples` with a `--settle` that leaves nothing is a usage error,
+`2`.
+
 A command killed by a signal reports `128 + N`, the same as a shell would.
 `Popen` gives `-N` for those, and passing that through hands the shell
 `256 - N` — `254` for a plain `^C`, where running the command directly
@@ -256,6 +267,13 @@ traps `SIGINT` decides to finish. The command is given two seconds to exit
 so its real status can be collected, and is then reported as still running
 rather than killed: stopping somebody's benchmark uninvited would be
 destructive without saying so, and saying so is cheaper.
+
+So a `^C` inside the window does not by itself make the status `130`: the
+window ends, the report is made, and the status is what it would have
+been (`0`, the command's own, or `--exit-code`'s). `130` is a command that
+died of the same `^C`, one still running two seconds after it, or an
+interrupt that arrived outside the window, while the report was being
+worked out.
 
 ## The receive path
 
@@ -321,7 +339,9 @@ during --rtt-ms 40 -- ./bench.sh    # ...and goes in here
 Without it the rule **skips and says so**, naming the flag and `netmesh`,
 rather than assuming a number. A 10 Gbit link at 40 ms is a 50 MB
 bandwidth-delay product, which the finding prints as 48828 KiB (its
-figures are bytes divided by 1,024); the common 6 MiB `tcp_rmem` ceiling
+figures are bytes divided by 1,024). `net.ipv4.tcp_rmem` is set in bytes,
+so the advice gives that figure first, as the number to type: "past
+50000000 (48828 KiB)". The common 6 MiB `tcp_rmem` ceiling
 (6144 KiB) caps one flow near 1.26 Gbit/s, and a test that reports that as
 "what the path can carry" is wrong by a factor of eight.
 

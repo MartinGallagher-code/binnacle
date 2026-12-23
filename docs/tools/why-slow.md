@@ -270,8 +270,10 @@ would without them.
 
 ## Exit codes
 
-`0` always, unless the tool itself failed (`2` = usage), so it is safe in a
-pipeline by default. Severity is opt-in
+`0` whatever was found, so it is safe in a pipeline by default; only the
+tool's own failure is anything else (`2` for a usage error, a file that
+could not be read or written, or no `/proc`; `130` when interrupted).
+Severity is opt-in
 via `--exit-code`, which returns `0` ok / `10` warn / `20` critical —
 deliberately not `1`/`2`, so a monitoring wrapper can never confuse a
 severity with a usage error.

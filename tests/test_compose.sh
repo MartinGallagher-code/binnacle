@@ -591,7 +591,22 @@ VERBATIM = [
     ("_WriteGuard", "why_slow.py", "muster.py"),
     ("_WriteGuard", "why_slow.py", "reckon.py"),
     ("_WriteGuard", "why_slow.py", "plumb.py"),
+    # The host list: one list has to mean the same hosts whichever tool
+    # is handed it.  dredge's and netmesh's expand_range were marked as
+    # copies, were not in this table, and had stopped reading a01-a04.
     ("expand_range", "agree.py", "reachable.py"),
+    ("expand_range", "agree.py", "dredge.py"),
+    ("expand_range", "agree.py", "netmesh.py"),
+    ("check_brackets", "agree.py", "reachable.py"),
+    ("check_brackets", "agree.py", "dredge.py"),
+    ("check_brackets", "agree.py", "netmesh.py"),
+    ("expand_token", "agree.py", "reachable.py"),
+    ("expand_token", "agree.py", "dredge.py"),
+    ("split_commas", "agree.py", "dredge.py"),
+    ("split_host_port", "agree.py", "dredge.py"),
+    ("parse_host_token", "agree.py", "dredge.py"),
+    ("read_host_file", "agree.py", "dredge.py"),
+    ("is_ipv6", "agree.py", "dredge.py"),
     ("expand_range", "agree.py", "muster.py"),
     ("split_commas", "agree.py", "muster.py"),
     ("split_commas", "agree.py", "manifest.py"),

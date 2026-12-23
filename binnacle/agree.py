@@ -120,7 +120,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "agree.py"
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
@@ -135,7 +135,7 @@ SENTINEL = ".agree-owned"
 OK, FAILED, TIMEOUT, UNREACHABLE, PUSH_FAILED = (
     "ok", "failed", "timeout", "unreachable", "push-failed")
 
-# Stopping a command on the host (BN-004, after quarterdeck's QD-026).
+# Stopping a command on the host (after quarterdeck's).
 # agree's ssh asks for no terminal, so when agree kills its ssh -- past
 # --timeout or --max-output -- sshd does not hang the command up: it goes
 # on running on the host (reproduced against OpenSSH 9.6 and 10.3; pdsh,
@@ -158,8 +158,8 @@ MARK_SH = ("p=$PPID; g=0; s=; if { read -r s < /proc/$p/stat; } 2>/dev/null; "
            "case ${1:-x} in *[!0-9]*) ;; *) g=$1 ;; esac; fi; "
            "echo %s $p $g >&2")
 
-# What the login shell says first (BN-011, the binnacle side of
-# quarterdeck's QD-038).  sshd runs the command through the user's login
+# What the login shell says first (the binnacle side of
+# quarterdeck's).  sshd runs the command through the user's login
 # shell, and that shell reads its startup files -- ~/.bashrc,
 # /etc/bash.bashrc, ~/.zshenv -- before it runs anything.  Whatever they
 # print (a greeting, a maintenance notice, `bash: warning: setlocale`)
@@ -405,6 +405,28 @@ def expand_range(spec):
     return out
 
 
+def check_brackets(tok):
+    """Refuse a host token whose brackets do not pair.
+
+    app[1-2]=10.0.0.[1-2 has a range that was never closed, and a range
+    is only read between a [ and its ]: left alone, the half-written one
+    went on as text, and "10.0.0.[1-2" became the address of every host
+    in the token.  It is a typing slip, and the place to say so is here,
+    by name, before any host is contacted.
+    """
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
+
+
 def expand_token(tok):
     """Every host one token stands for, as name[=addr[:port]] tokens.
 
@@ -417,6 +439,7 @@ def expand_token(tok):
     count, and a token where they do not is refused by name.  A range in
     the name alone is every name at the one address written.
     """
+    check_brackets(tok)
     if "=" not in tok:
         return expand_range(tok)
     name, addr = tok.split("=", 1)
@@ -605,12 +628,22 @@ def collect_hosts(args):
     for tok in tokens:
         expanded.extend(expand_token(tok))
 
-    hosts, seen = [], set()
+    hosts, seen = [], {}
     for tok in expanded:
         h = parse_host_token(tok)
         if h.name in seen:
+            first, first_tok = seen[h.name]
+            # The same host written twice is one host.  The same name at
+            # two addresses is not: keeping the first, as this did, ran
+            # the command on one machine and never said the other had
+            # been left out of a check whose point is that none is.
+            if (first.addr, first.port) != (h.addr, h.port):
+                die("host %r is given twice with different addresses (as "
+                    "%r and %r): one name is one machine in the report, "
+                    "so give each address its own name"
+                    % (h.name, first_tok, tok))
             continue
-        seen.add(h.name)
+        seen[h.name] = (h, tok)
         hosts.append(h)
     if args.first is not None:
         hosts = hosts[:args.first]
@@ -785,7 +818,7 @@ class Result(object):
         # running there.  The why is in stderr.
         self.left_running = False
         # How many bytes this host's login shell printed before the
-        # command, which were dropped (BN-011).  Only counted, for the one
+        # command, which were dropped.  Only counted, for the one
         # line run_fleet says about it: never part of the answer, the
         # outcome or any output.
         self.preamble = 0
@@ -806,7 +839,7 @@ class Runner(object):
         # directory another run is working in.  The run id names the
         # directory and is written into it, in SENTINEL, when it is made;
         # cleanup removes a directory only if it is still this run's (see
-        # guarded_rm).  quarterdeck's fleet.py does the same (QD-014).
+        # guarded_rm).  quarterdeck's fleet.py does the same.
         self.run_id = secrets.token_hex(6)
         self.work_dir = "%s/agree.%s" % (self.remote_dir.rstrip("/"),
                                          self.run_id)
@@ -838,7 +871,7 @@ class Runner(object):
         # each): past HEAD_MAX, this much is held back at a time so the
         # line is still taken off when it comes across two reads.
         self._mark_max = len(self.mark) + 43
-        # Drop what the login shell prints before the command (BN-011),
+        # Drop what the login shell prints before the command,
         # unless --keep-preamble: then the command goes out as in 0.11.0.
         self.cut = not getattr(args, "keep_preamble", False)
 
@@ -877,7 +910,7 @@ class Runner(object):
         command_for, _remote), the process group the host said it runs in,
         with that line taken off: -> (rc, stdout, stderr, group, cut).
         Unless --keep-preamble, the line came on stdout too, and on each
-        stream what came before it -- the login shell talking, BN-011 --
+        stream what came before it -- the login shell talking --
         is dropped; `cut` is how many bytes of it there were.  The group
         is None when the line never came, and 0 when the shell does not
         lead a group of its own.  Past the deadline rc is TimedOut, past
@@ -1254,7 +1287,7 @@ def guarded_rm(work_dir, run_id):
 
 def say_preamble(results):
     """One line on stderr naming the hosts whose login shell printed
-    before the command, and nothing when none did (BN-011).  Not a
+    before the command, and nothing when none did.  Not a
     finding: the host keeps the group and the outcome its command earned,
     and the line is not in any report, CSV or JSON.  It is said so the
     startup file can be quieted, rather than dropped silently."""
@@ -1997,7 +2030,7 @@ def run_fleet(args, command, label=None):
 # watch: a saved probe set, a saved baseline, and a check against both
 # ---------------------------------------------------------------------------
 #
-# shared_tools BN-009.  `agree run` answers "who disagrees, right now?"
+# `agree run` answers "who disagrees, right now?"
 # once, for one command.  `watch` makes that a standing check: `watch
 # record` runs a set of probes -- BIOS, CPU microcode, kernel, NIC driver
 # and firmware, NIC settings -- across the fleet and saves every host's
@@ -2810,7 +2843,7 @@ def _main(argv=None):
     args.command_argv = command_argv
     # `-` is stdout, as it is in every other tool here, and never a file:
     # taken literally it left a file called `-` in the current directory
-    # (BN-012).  "" is how the writers are told stdout.
+    #.  "" is how the writers are told stdout.
     for key in ("csv", "json", "merge_csv"):
         if getattr(args, key, None) == "-":
             setattr(args, key, "")

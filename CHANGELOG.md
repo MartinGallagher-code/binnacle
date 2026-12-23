@@ -4,6 +4,70 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-23
+
+shared_tools BN-025 to BN-028: what the work on 0.16.0 turned up and left.
+Each item was confirmed against 0.16.0 before it was changed.
+
+### Fixed
+
+- **`netmesh run -- CMD` interrupted by a signal sent to it alone** (`kill
+  -INT`, a supervisor) left `CMD` running after it had summarized and
+  stopped the agents. It now stops `CMD` first: SIGTERM, then SIGKILL five
+  seconds later.
+- **`netmesh run` interrupted before any agent had written an interval**
+  said there was nothing to summarize and exited 1 without stopping the
+  agents, which under `-- CMD` or `--baseline` probe until they are
+  stopped. It stops them first now.
+- **`netmesh selftest`, `check` and `run` did nothing about a SIGTERM**,
+  which is what `timeout` and `kill` send: selftest's agents probed on,
+  check cleaned no host, run stopped neither its agents nor its command.
+  Each now treats a SIGTERM as it treats a Ctrl-C.
+- **`agree` refuses a name given at two different addresses** (`-S
+  app01=10.0.0.1,app01=10.0.0.2`), by name and with exit status 2, where
+  it used to run against the first and say nothing. The same host written
+  twice is still one host.
+- **`agree`, `reachable`, `dredge` and `netmesh gen` refuse a host token
+  whose brackets do not pair** (`app[1-2]=10.0.0.[1-2`), by name and with
+  exit status 2. The half-written range used to be read as text and
+  become the address of every host in the token.
+- **`dredge` and `netmesh` read `rack[a01-a04]`** as `agree` and
+  `reachable` do. Their copies of the range expander had fallen behind
+  and refused it; the test that declared copies have not drifted now
+  holds them to `agree`'s.
+- **`during`: the `WINDOW_LIMITED` advice gives the figure to type.**
+  `net.ipv4.tcp_rmem` is set in bytes, and the advice said "past 48828
+  KiB"; it now says "past 50000000 (48828 KiB)", in the report, `--csv`
+  and `--json` alike. The finding's detail and the facts are unchanged.
+- **`why-slow`, `plumb`, `resolve`, `skew`: `--exit-code`'s option line
+  no longer says "default: always 0".** Without it the status is 0
+  whatever was found; a usage error is still 2 and an interrupt 130.
+- **`muster --help` and `dredge --help` list status 130** (interrupted),
+  which each has always exited with. A `dredge --daemon` asked to stop
+  finishes the pass in hand and exits 0.
+- **`during --help` says how status 1 is reached with no command** (a
+  `--settle` that swallows the window, Ctrl-C before the first sample, an
+  `--interval` under 20 ms), and no longer says an interrupt always exits
+  130: Ctrl-C during the window ends it and the report is still made.
+- **`docs/tools/during.md`: the `hidepid` caveat says what happens.** On
+  a `/proc` mounted `hidepid=2`, another user's processes are not listed,
+  so `INTRUDER` passes without naming one and is not reported as skipped.
+
+### Changed
+
+- **`netmesh selftest`, `check` and `run` ended by a SIGTERM print
+  `terminated` and exit 143** where a Ctrl-C would exit 130; `check` and
+  `run` terminated while probing finish and exit 0 or 1, as they do for a
+  Ctrl-C. `--help` and the manual say so.
+- **`netmesh gen` refuses a range of unequal counts in the same sentence
+  as `agree`, `reachable` and `dredge`.** When it refuses a range in the
+  name alone, it says why: one address is one member of the mesh. The
+  manual pages of all four say what a range in the name alone means to
+  each.
+- **No comment in the tools or the tests names a ticket** (BN-028): the
+  ids of a private board meant nothing to a reader here. Comments only;
+  this file keeps its own.
+
 ## [0.16.0] - 2026-12-23
 
 shared_tools BN-021 to BN-024: what a reading of the binnacle book against
@@ -3212,6 +3276,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.17.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.14.0...v0.15.0

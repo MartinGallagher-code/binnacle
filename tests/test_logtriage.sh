@@ -258,7 +258,7 @@ echo "logtriage"
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     gen_log "$TEST_TMPDIR/test.log"
     cd "$TEST_TMPDIR"
@@ -275,7 +275,7 @@ t_a_dash_is_stdout_not_a_file() {
 
 
 t_mask_sizes_run_into_kb() {
-    # BN-013: 38204206kB has a lowercase k, which the unit rule missed, so
+    # 38204206kB has a lowercase k, which the unit rule missed, so
     # every OOM kill was a template of its own.
     out="$(lt --mask 'Killed process 1 total-vm:38204206kB, anon-rss:287kB 4KiB 5MB' | head -1)"
     assert_contains "$out" "total-vm:<NUM><UNIT>, anon-rss:<NUM><UNIT> <NUM><UNIT> <NUM><UNIT>"
@@ -341,7 +341,7 @@ run_test "an unfilterable record is disclosed" t_records_a_window_cannot_filter_
 run_test "a split outside the log is refused" t_a_split_outside_the_log_is_refused
 run_test "a dash is stdout, not a file" t_a_dash_is_stdout_not_a_file
 run_test "sizes ending kB are masked" t_mask_sizes_run_into_kb
-# --- BN-016 -----------------------------------------------------------------
+# --- what the book found ---------------------------------------------------
 
 t_a_java_trace_stays_with_its_error_line() {
     # Logback prints the exception's name flush left, between the timed

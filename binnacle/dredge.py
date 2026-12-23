@@ -95,6 +95,8 @@ Exit status
       ceiling was hit (OVERSIZE, TRUNCATED), a name collided, or nothing
       was collected
   2   usage error
+  130 interrupted (a --daemon asked to stop finishes the pass in hand
+      and exits 0)
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/dredge.html
 """
@@ -121,7 +123,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "dredge.py"
 # What this tool is, as opposed to what it was invoked as: the state file
 # is stamped with it, so a copy running under another name still
@@ -403,6 +405,18 @@ def expand_range(spec):
                 for c in range(ord(a), ord(b) + 1):
                     items.append(chr(c))
                 continue
+            # a01-a04: the same letters in front of a number at both ends
+            # are a numbered range that carries them.  Different letters
+            # (a01-b04) are not one range, and are refused below.
+            ma = re.match(r"^(.*\D)(\d+)$", a)
+            mb = re.match(r"^(.*\D)(\d+)$", b)
+            if ma and mb and ma.group(1) == mb.group(1):
+                lo, hi = ma.group(2), mb.group(2)
+                width = len(lo) if lo.startswith("0") else 0
+                for v in range(int(lo), int(hi) + 1):
+                    items.append(ma.group(1) + (str(v).zfill(width) if width
+                                                else str(v)))
+                continue
             die("cannot expand range %r in %r" % (part, spec))
         else:
             items.append(part)
@@ -410,6 +424,24 @@ def expand_range(spec):
     for it in items:
         out.extend(expand_range(before + it + after))
     return out
+
+
+# canonical copy: binnacle/agree.py check_brackets.
+def check_brackets(tok):
+    """Refuse a host token whose brackets do not pair: a range is only
+    read between a [ and its ], so a half-written one would go on as
+    text, and "10.0.0.[1-2" as the address of every host in the token."""
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
 
 
 # canonical copy: binnacle/agree.py expand_token.
@@ -423,6 +455,7 @@ def expand_token(tok):
     name.  A range in the name alone is every name at the one address
     written.
     """
+    check_brackets(tok)
     if "=" not in tok:
         return expand_range(tok)
     name, addr = tok.split("=", 1)

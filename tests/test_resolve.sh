@@ -426,7 +426,7 @@ echo "resolve"
 t_a_dash_is_stdout_not_a_file() {
     # `resolve --json -` once wrote a file called `-` in the current
     # directory, and one was committed to the repository by accident
-    # (BN-012).  `-` is stdout, as it is in reckon, and prints what the
+    #.  `-` is stdout, as it is in reckon, and prints what the
     # bare flag prints.
     resolve_facts_json "$TEST_TMPDIR/f.json"
     cd "$TEST_TMPDIR"
@@ -481,7 +481,7 @@ run_test "a zero query budget is refused"     t_a_query_budget_of_zero_is_refuse
 run_test "ndots:0 is a setting, not absent"   t_ndots_zero_is_a_setting_not_an_absent_one
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 
-# -- BN-016 ------------------------------------------------------------------
+# -- what the book found ----------------------------------------------------
 
 # fact KEY -- one fact from a --facts run on stdin, as Python prints it.
 fact() { "$PY" -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
@@ -585,6 +585,12 @@ t_help_says_what_the_exit_statuses_are() {
     local out rc
     out="$(rs --help)"
     assert_contains "$out" "Exit status"
+    # ...and the option's own line must not contradict that section: 0
+    # is what the findings cost without --exit-code, not what every run
+    # exits with.
+    assert_not_contains "$out" "always 0"
+    assert_contains "$out" "(without it: 0"
+    assert_contains "$out" "whatever was found)"
     assert_contains "$out" "  10   with --exit-code: the worst finding is a warning"
     assert_contains "$out" "  20   with --exit-code: the worst finding is critical"
     assert_contains "$out" "  2    usage error"

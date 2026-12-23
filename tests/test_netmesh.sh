@@ -132,10 +132,150 @@ EOF
     assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-selftest-*' | wc -l | tr -d ' ')" "0"
 }
 
+# signalled SIG ARGS...: run `netmesh ARGS`, wait for its two agents (and,
+# with LOAD_TAG set, for the `sleep $LOAD_TAG` it was given after `--`),
+# send it SIG alone and say what was left.  Prints started=, load_started=,
+# rc=, left=, load_left= and then what netmesh said.  Everything it finds
+# still running it stops, by pid.
+signalled() {
+    TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" "$@" <<'EOF'
+import os, signal, subprocess, sys, time
+
+TMP = os.environ["TEST_TMPDIR"]
+TAG = os.environ.get("LOAD_TAG", "")
+
+def procs():
+    # /proc, not ps: a slim container has none.
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                argv = f.read().decode("utf-8", "replace").split("\0")
+            cwd = os.readlink("/proc/%s/cwd" % pid)
+        except (IOError, OSError):
+            continue
+        found.append((int(pid), argv, cwd))
+    return found
+
+def agents():
+    # This case's own: started with a mesh under its directory (selftest)
+    # or in a working directory under it (check and run, --remote-dir).
+    return [pid for pid, argv, cwd in procs()
+            if "agent" in argv and "--mesh" in argv
+            and (cwd.startswith(TMP) or any(a.startswith(TMP) for a in argv))]
+
+def load():
+    return [pid for pid, argv, _ in procs()
+            if TAG and argv[:2] == ["sleep", TAG]]
+
+out = os.path.join(TMP, "signalled.out")
+with open(out, "w") as f:
+    p = subprocess.Popen([sys.executable, sys.argv[1]] + sys.argv[3:],
+                         stdout=f, stderr=subprocess.STDOUT)
+deadline = time.time() + 20
+while time.time() < deadline:
+    if len(agents()) >= 2 and (not TAG or load()):
+        break
+    time.sleep(0.1)
+print("started=%d" % len(agents()))
+print("load_started=%d" % len(load()))
+time.sleep(0.5)
+p.send_signal(getattr(signal, sys.argv[2]))
+try:
+    print("rc=%d" % p.wait(timeout=60))
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("rc=never")
+left = agents() + load()
+print("left=%d" % len(agents()))
+print("load_left=%d" % len(load()))
+for pid in left:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+with open(out) as f:
+    sys.stdout.write(f.read())
+EOF
+}
+
+t_a_terminated_selftest_stops_its_agents() {
+    # SIGTERM is what `timeout`, `kill` and a supervisor send first.  With
+    # no handler it ended selftest there and then, agents still probing.
+    cd "$TEST_TMPDIR"
+    out="$(signalled SIGTERM selftest --for 60 --port 5520)"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "rc=143"
+    assert_contains "$out" "left=0"
+    assert_contains "$out" "terminated"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-selftest-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_a_terminated_check_cleans_its_hosts() {
+    # As a Ctrl-C while probing does: clean every host, exit by what was
+    # done rather than by the signal.
+    cd "$TEST_TMPDIR"
+    out="$(signalled SIGTERM check a=127.0.0.1:5522 b=127.0.0.1:5523 \
+             --include-self --for 60 --interval 2 --no-pmtu \
+             --remote-dir "$TEST_TMPDIR/rd")"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "rc=0"
+    assert_contains "$out" "left=0"
+    assert_contains "$out" "interrupted"
+    assert_contains "$out" "clean on 2 hosts"
+    # Each local host's working directory, under the one given, is gone.
+    assert_eq "$(find "$TEST_TMPDIR/rd" -mindepth 1 | wc -l | tr -d ' ')" "0"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
+}
+
+# run_signalled SIG PORT: `run -- sleep` on a two-agent loopback mesh, sent
+# SIG as soon as the agents and the sleep are up.
+run_signalled() {
+    cd "$TEST_TMPDIR"
+    nm gen a=127.0.0.1:"$2" b=127.0.0.1:"$(($2 + 1))" --mesh r.csv \
+        --pps 40 --no-pmtu >/dev/null
+    # A duration no other sleep on the box has, so the case finds its own.
+    LOAD_TAG="600.$$" signalled "$1" run --mesh r.csv --include-self \
+        --interval 2 --reports reports --remote-dir "$TEST_TMPDIR/rd" \
+        -- sleep "600.$$"
+}
+
+t_an_interrupted_run_stops_the_command_it_was_given() {
+    # A SIGINT to run alone used to summarize, stop the agents and leave
+    # the command after `--` running, under pid 1, for as long as it liked.
+    out="$(run_signalled SIGINT 5524)"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "load_started=1"
+    assert_contains "$out" "load_left=0"
+    assert_contains "$out" "interrupted -- summarizing what we have"
+    # Interrupted before the agents had written an interval there is
+    # nothing to summarize, and run says so and exits 1; the agents are
+    # stopped all the same, where they used to be left probing.
+    assert_not_contains "$out" "rc=never"
+    assert_not_contains "$out" "rc=130"
+    assert_contains "$out" "stop on 2 hosts"
+    assert_contains "$out" "left=0"
+}
+
+t_a_terminated_run_stops_its_command_and_its_agents() {
+    out="$(run_signalled SIGTERM 5526)"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "load_started=1"
+    assert_contains "$out" "load_left=0"
+    assert_not_contains "$out" "rc=never"
+    assert_not_contains "$out" "rc=143"
+    assert_not_contains "$out" "rc=-15"
+    assert_contains "$out" "stop on 2 hosts"
+    assert_contains "$out" "left=0"
+}
+
 t_help_gives_the_exit_statuses() {
     out="$(nm --help)"
     assert_contains "$out" "Exit status"
     assert_contains "$out" "130  interrupted"
+    assert_contains "$out" "143  selftest, check or run ended by SIGTERM"
 }
 
 t_agent_writes_documented_columns() {
@@ -1430,7 +1570,7 @@ print("ok" if m and float(m.group(1)) < 2.0 else "bad: %s" % (m and m.group(1)))
 echo "netmesh"
 
 t_gen_reads_stdin_and_expands_ranges() {
-    # BN-013: `manifest ... | netmesh gen --servers -` was refused
+    # `manifest ... | netmesh gen --servers -` was refused
     # ("server list not found: -"), and node[03-04] was read as one host.
     cd "$TEST_TMPDIR"
     printf 'node[01-03]\n# a comment\nweb1 ~vip=10.0.0.9\n' \
@@ -1448,13 +1588,42 @@ t_gen_reads_stdin_and_expands_ranges() {
     out2="$(: | nm gen --servers - --mesh r.csv 2>&1)"; rc2=$?
     set -e
     assert_status $rc 2
-    assert_contains "$out" "gives 3 name(s) and 2 address(es)"
+    # The sentence agree, reachable and dredge refuse it in.
+    assert_contains "$out" "gives 3 names and 2 addresses"
+    assert_contains "$out" "same count"
     [ "$rc2" -ne 0 ] || fail "an empty stdin list was accepted"
     assert_contains "$out2" "stdin lists no hosts"
 }
 
+t_gen_reads_a_host_list_as_the_other_tools_do() {
+    # One list has to mean the same hosts whichever tool is handed it.
+    cd "$TEST_TMPDIR"
+    # rack[a01-a02] carries its letters, as agree and reachable read it.
+    nm gen 'rack[a01-a02]' x --mesh a.csv >/dev/null
+    assert_contains "$(cat a.csv)" "racka01=racka01,racka02=racka02,x=x"
+    # Brackets that do not pair are a typing slip, refused by name.
+    for spec in 'n[1-2]=10.0.0.[1-2' 'n[1-2' '~n1-2]'; do
+        set +e
+        out="$(nm gen "$spec" x --mesh b.csv 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "bad brackets in host token '$spec'"
+    done
+    # The one place gen differs, and says why: a range in the name alone
+    # is every name at the one address elsewhere, and here one address
+    # is one member of the mesh.
+    set +e
+    out="$(nm gen 'vip[1-2]=10.20.1.9' x --mesh c.csv 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "gives 2 names and 1 address:"
+    assert_contains "$out" "one member of the mesh"
+    assert_no_file b.csv
+    assert_no_file c.csv
+}
+
 t_summarize_writes_a_floor_plan_overlay() {
-    # BN-013: netmesh had no floor-plan export; --overlay writes the
+    # netmesh had no floor-plan export; --overlay writes the
     # viewer's results format, every test named netmesh_.
     cd "$TEST_TMPDIR"
     mkdir -p reports
@@ -1485,7 +1654,7 @@ t_summarize_writes_a_floor_plan_overlay() {
 }
 
 
-# --- BN-016: what the book found ------------------------------------------
+# --- what the book found ------------------------------------------
 
 # pair_reports DIR SRC>DST:P50:P99:LOSS ... -- one tx row per pair, and the
 # receiver's rx row for it, each pair's numbers as given.  Every host named
@@ -1744,7 +1913,7 @@ EOF
     assert_contains "$out" "skew"
 }
 
-# BN-018: the window that leaves out the fleet's start and stop was cut at
+# the window that leaves out the fleet's start and stop was cut at
 # each host's row stamps, compared with every other host's: a host whose
 # clock was out had probes cut, or kept, at the wrong place, and that read
 # as loss.  The window is placed by the probes' sequence numbers now, so
@@ -1806,7 +1975,7 @@ t_a_clock_a_minute_out_moves_no_loss() {
     assert_contains "$want" "c,0.000,0.000,"
     assert_contains "$want" "a b 1150 1138"
     # The forward/return split still reads the stamps, and still says so
-    # rather than printing what the clocks made up (BN-016).
+    # rather than printing what the clocks made up.
     out="$(nm summarize --reports ahead --no-collect --mesh /nonexistent)"
     assert_contains "$out" "No forward/return split for 4 pairs"
     assert_contains "$out" "skew"
@@ -1979,6 +2148,10 @@ run_test "ping-only cannot originate"          t_ping_only_cannot_originate
 run_test "ipv6 refused, not misparsed"         t_ipv6_is_refused_clearly_not_misparsed
 run_test "selftest passes on loopback"         t_selftest_passes_on_loopback
 run_test "interrupted selftest stops its agents" t_an_interrupted_selftest_stops_its_agents
+run_test "terminated selftest stops its agents" t_a_terminated_selftest_stops_its_agents
+run_test "terminated check cleans its hosts"   t_a_terminated_check_cleans_its_hosts
+run_test "interrupted run stops its command"   t_an_interrupted_run_stops_the_command_it_was_given
+run_test "terminated run stops command and agents" t_a_terminated_run_stops_its_command_and_its_agents
 run_test "help gives the exit statuses"        t_help_gives_the_exit_statuses
 run_test "agent writes documented columns"     t_agent_writes_documented_columns
 run_test "hostname mesh measures, not 100% loss" t_hostname_addresses_measure_not_100pc_loss
@@ -2041,6 +2214,7 @@ run_test "start-up loss is not idle loss"      t_start_up_loss_is_not_counted_as
 run_test "the loaded window is only the load"  t_the_loaded_window_is_only_the_load
 run_test "real agents started apart, no loss"  t_real_agents_started_apart_read_no_loss
 run_test "gen reads stdin, expands ranges"   t_gen_reads_stdin_and_expands_ranges
+run_test "gen reads a list as the others do" t_gen_reads_a_host_list_as_the_other_tools_do
 run_test "summarize writes an overlay"       t_summarize_writes_a_floor_plan_overlay
 run_test "check carries --hops"                t_check_carries_hops_into_its_mesh
 run_test "a dry run prints every command"     t_a_dry_run_prints_every_command_and_starts_nothing

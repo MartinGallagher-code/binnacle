@@ -918,7 +918,7 @@ not carry and nothing will bring back.
 | `-c, --cmd CMD` | a bash command to run on each host; its output is the artifact |
 | `-t, --tag NAME` | label this run's artifacts so several runs can share a directory |
 | `--suffix EXT` | put EXT on the end of every file the run creates; a bare word gains a dot |
-| `-S, --server TOKEN` | servers, repeatable, each `name[=addr[:port]]`; ranges expand (`web[01-40]`). A range on both sides of the `=` pairs up in order, as [`agree`](agree.md#host-lists) reads it: `app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, and sides that come to different counts are refused (exit 2). A range in the name alone is every name at the one address, each collected under its own name |
+| `-S, --server TOKEN` | servers, repeatable, each `name[=addr[:port]]`; ranges expand (`web[01-40]`). A range on both sides of the `=` pairs up in order, as [`agree`](agree.md#host-lists) reads it: `app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, and sides that come to different counts are refused (exit 2). A range in the name alone is every name at the one address, each collected under its own name (`netmesh gen` [refuses that](netmesh.md#the-host-list-gen-reads)). A range may carry letters in front of its numbers when both ends carry the same ones (`rack[a01-a04]`). Brackets that do not pair (`app[1-2]=10.20.1.[1-2`) are refused by name, exit 2, as is a name given twice |
 | `--servers FILE` | a server list — [`reachable`](reachable.md)'s output works, its comments included |
 | `-d, --dir DIR` | where collected files land (default: a `dredge-<timestamp>` of this run's own) |
 | `--head N` / `--tail N` | only that many lines, cut on the far side |
@@ -974,6 +974,7 @@ of a `--cmd` run that does not `--follow`, and is left alone by a `PATH` run.
 | `0` | every host answered, everything asked for came back, and any command exited zero |
 | `1` | a host failed, a path was missing, a command exited non-zero, a ceiling was hit (`OVERSIZE`, `TRUNCATED`), a name collided, or nothing was collected |
 | `2` | usage error |
+| `130` | interrupted (Ctrl-C). A `--daemon` asked to stop is the exception: it finishes the pass in hand and exits 0 |
 
 Exit 1 on an empty collection is deliberate: a script that fans out to gather
 evidence and gathers none should stop, not carry on with an empty directory.

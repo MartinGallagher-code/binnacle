@@ -10,17 +10,17 @@
 # and client key, as this user: nothing of this machine's ssh setup is read
 # or changed), then checks what the fake ssh in the suites cannot prove:
 # that a command agree gives up on, past --timeout or --max-output, is
-# stopped on the host with its children (BN-004), a pushed script too,
+# stopped on the host with its children, a pushed script too,
 # under --sudo and --sudo-user too where `sudo -n` works, and that a
 # command that finishes in time answers exactly as before.  Then, with the
 # login shell printing before every command (this sshd sets HOME to the
 # check's own directory, whose .bashrc and .zshenv print), that the greeting
 # and warning are dropped, --keep-preamble keeps them, and the stop still
-# works (BN-011).  Each command would leave a mark a few seconds on; a
+# works.  Each command would leave a mark a few seconds on; a
 # stopped one never does.  Needs sshd and ssh-keygen (openssh-server);
 # skips, exit 0, where there are none.  Not run by CI.  Exit status: 0
 # when every check passed, 1 when one failed.  After quarterdeck's
-# tests/check_real_sshd.sh (QD-026).
+# tests/check_real_sshd.sh.
 
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -76,7 +76,7 @@ CONF
 # The login shell's startup files are this check's own, so they can print
 # before the command without this user's being touched: HOME is $d, whose
 # .bashrc (bash under sshd reads ~/.bashrc) and .zshenv are empty until the
-# BN-011 checks print from them; BASH_ENV for a bash built not to.  SetEnv
+# login-shell checks print from them; BASH_ENV for a bash built not to.  SetEnv
 # is OpenSSH 7.8 and later; without it those checks skip.
 login_rc() {
     printf '%s\n' "$@" > "$d/.bashrc"
@@ -214,7 +214,7 @@ else
     fail "in time: agree said $got, plain ssh $want"
 fi
 
-# BN-011: a login shell that prints before the command, under a real sshd
+# a login shell that prints before the command, under a real sshd
 # and a real bash.  agree hears what a quiet one says; --keep-preamble
 # hears what plain ssh does, greeting and all; and the stop still works.
 login_rc "echo 'Welcome -- maintenance Friday'" \

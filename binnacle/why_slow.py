@@ -32,7 +32,8 @@ Options:
   --boot-window S    how far back a kernel message still counts, whether it
                      came from dmesg, the journal or a log file (3600)
                                                       (WHY_SLOW_BOOT_WINDOW)
-  --exit-code        exit 0 ok / 10 warn / 20 critical (default: always 0)
+  --exit-code        exit 0 ok / 10 warn / 20 critical (without it: 0
+                     whatever was found)
   --csv [PATH]       findings as CSV: on stdout alone if PATH is - or left
                      out; written to PATH, the report still prints
   --json [PATH]      meta + facts + findings + skipped, the same way
@@ -73,7 +74,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 # Over --ssh this file arrives on the stdin of `python3 -`, where argv[0]
 # is "-": the heading, the advice and the JSON's meta.tool all named the
 # tool "-".  Read from stdin it is why-slow, whatever it was called here.
@@ -2539,7 +2540,7 @@ def _main(argv=None):
     args = build_parser().parse_args(argv)
     # `-` is stdout, as it is in reckon.  Taken literally it is a file
     # called `-` in the current directory: `resolve --json -` wrote one,
-    # and it was committed to this repository by accident (BN-012).
+    # and it was committed to this repository by accident.
     for key in ("csv", "json"):
         if getattr(args, key) == "-":
             setattr(args, key, "")

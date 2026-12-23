@@ -175,7 +175,18 @@ A range on both sides of the `=` pairs up in order, as
 hosts, not each name at each address. The two sides must come to the same
 count: `app[01-03]=10.20.1.[1-2]` is refused by name with exit status 2,
 before anything is probed or written. A range in the name alone,
-`vip[1-2]=10.20.1.9`, is every name at the one address written.
+`vip[1-2]=10.20.1.9`, is every name at the one address written, each its
+own entry (`netmesh gen`
+[refuses that token](netmesh.md#the-host-list-gen-reads): there one address
+is one member of the mesh). A range may carry letters in front of its
+numbers, `rack[a01-a04]`, when both ends carry the same ones. Brackets that
+do not pair, `app[1-2]=10.20.1.[1-2`, are refused by name with exit status
+2, before anything is probed or written, rather than probed as the address
+`10.20.1.[1-2`.
+
+Every entry is probed and judged on its own line, so a name written at two
+addresses is two entries and two checks. [`agree`](agree.md#host-lists)
+refuses such a list, and [`dredge`](dredge.md) any name given twice.
 
 ## Writing safely
 

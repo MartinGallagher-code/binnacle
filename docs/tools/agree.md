@@ -359,9 +359,26 @@ before any host is contacted, as is one name with a range of addresses.
 (Read as one string, the token used to be every name at every address, of
 which the first address was kept for each name: two names for one machine,
 compared with itself and found to agree.) A range in the name alone,
-`vip[1-2]=10.20.1.9`, is every name at the one address written.
-[`reachable`](reachable.md) and [`dredge`](dredge.md) read a list the same
-way.
+`vip[1-2]=10.20.1.9`, is every name at the one address written: two names
+for one machine, each asked and each reported, which is what a list of
+service names behind one address wants. [`reachable`](reachable.md) and
+[`dredge`](dredge.md) read a list the same way. `netmesh gen` is the one
+that does not: there an address is a member of the mesh, and it
+[refuses the token](netmesh.md#the-host-list-gen-reads).
+
+A range may carry letters in front of its numbers, `rack[a01-a04]`, when
+both ends carry the same ones; `rack[a01-b04]` is not one range and is
+refused. Brackets that do not pair, `app[1-2]=10.0.0.[1-2`, are refused by
+name with exit status 2 as well, rather than read as text: the half-written
+range used to become the address of every host in the token.
+
+A host written twice is one host: the second mention is dropped and the
+order is that of the first. A name written at two different addresses, or
+at one address on two ports, is not: `-S app01=10.0.0.1,app01=10.0.0.2` is
+refused by name with exit status 2, because one name is one machine in the
+report and keeping the first address, as `agree` once did, left the other
+machine out of the check without a word. ([`dredge`](dredge.md) refuses any
+name given twice, since the name is what keeps its files apart.)
 
 `AGREE_SERVERS` is the fleet when the command line names none. `--servers`
 or `-S` **replaces** it, never adds to it, and `watch check` goes to the

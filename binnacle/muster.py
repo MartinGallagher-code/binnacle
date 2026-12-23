@@ -39,6 +39,7 @@ Exit status
   1   something worth seeing: a conflict, an unknown item, a stuck item,
       a take that took nothing
   2   usage error, or the pool could not be locked
+  130 interrupted
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/muster.html
 """
@@ -56,7 +57,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"

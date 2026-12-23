@@ -415,7 +415,7 @@ echo "binnacle"
 t_no_file_named_dash_is_tracked() {
     # `resolve --json -` once wrote its report to a file called `-`, and
     # `git add -A` committed it to the root of this repository, where it
-    # sat for a release (BN-012).  Every tool now reads `-` as stdout; this
+    # sat for a release.  Every tool now reads `-` as stdout; this
     # catches the next one that does not.  Only a checkout of this
     # repository can say: an installed copy, or a box with no git, passes.
     command -v git >/dev/null 2>&1 || return 0
