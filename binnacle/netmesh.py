@@ -4616,6 +4616,16 @@ def _signals_as_interrupt():
     def _term(_signum, _frame):
         raise _Terminated()
 
+    # Asked now, while the terminal is there to answer: one that has hung
+    # up no longer says it is a terminal.
+    terminals = []
+    for fd in (1, 2):
+        try:
+            if os.isatty(fd):
+                terminals.append(fd)
+        except OSError:
+            pass
+
     def _hup(_signum, _frame):
         _HUNG_UP[0] = True
         # A terminal that has gone takes no more writes, and Python turns
@@ -4623,9 +4633,8 @@ def _signals_as_interrupt():
         # that goes to a file or a pipe is left where it is.
         try:
             null = os.open(os.devnull, os.O_WRONLY)
-            for fd in (1, 2):
-                if os.isatty(fd):
-                    os.dup2(null, fd)
+            for fd in terminals:
+                os.dup2(null, fd)
             os.close(null)
         except OSError:
             pass
