@@ -74,7 +74,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.17.0"
+VERSION = "0.17.1"
 # Over --ssh this file arrives on the stdin of `python3 -`, where argv[0]
 # is "-": the heading, the advice and the JSON's meta.tool all named the
 # tool "-".  Read from stdin it is why-slow, whatever it was called here.
