@@ -79,6 +79,65 @@ t_selftest_passes_on_loopback() {
     assert_contains "$out" "b -> a"
 }
 
+t_an_interrupted_selftest_stops_its_agents() {
+    # A SIGINT to selftest alone -- `kill -INT`, a supervisor, anything
+    # but a terminal's Ctrl-C, which reaches the whole process group --
+    # used to end it with 130 and leave both agents probing until their
+    # --duration ran out.  Sent from Python: a job bash puts in the
+    # background starts with SIGINT ignored.
+    cd "$TEST_TMPDIR"
+    out="$(TMPDIR="$TEST_TMPDIR" "$PY" - "$NM" <<'EOF'
+import os, signal, subprocess, sys, time
+
+def agents():
+    # /proc where there is one: a slim container has no ps.
+    want = " agent --mesh " + os.environ["TEST_TMPDIR"]
+    lines = []
+    if os.path.isdir("/proc/self"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    args = f.read().replace(b"\0", b" ")
+            except (IOError, OSError):
+                continue
+            lines.append(" " + args.decode("utf-8", "replace"))
+    else:
+        ps = subprocess.check_output(["ps", "-eo", "pid=,args="])
+        lines = ps.decode("utf-8", "replace").splitlines()
+    return [line for line in lines if want in line]
+
+p = subprocess.Popen([sys.executable, sys.argv[1], "selftest", "--for", "60",
+                      "--port", "5414"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.time() + 20
+while len(agents()) < 2 and time.time() < deadline:
+    time.sleep(0.1)
+print("started=%d" % len(agents()))
+time.sleep(0.5)
+p.send_signal(signal.SIGINT)
+try:
+    print("rc=%d" % p.wait(timeout=30))
+except subprocess.TimeoutExpired:
+    p.kill()
+    print("rc=never")
+print("left=%d" % len(agents()))
+EOF
+)"
+    assert_contains "$out" "started=2"
+    assert_contains "$out" "rc=130"
+    assert_contains "$out" "left=0"
+    # And the directory it worked in went with them.
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-selftest-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_help_gives_the_exit_statuses() {
+    out="$(nm --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "130  interrupted"
+}
+
 t_agent_writes_documented_columns() {
     cd "$TEST_TMPDIR"
     nm gen a=127.0.0.1:5420 b=127.0.0.1:5421 --mesh m.csv --pps 40 \
@@ -1919,6 +1978,8 @@ run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
 run_test "ping-only cannot originate"          t_ping_only_cannot_originate
 run_test "ipv6 refused, not misparsed"         t_ipv6_is_refused_clearly_not_misparsed
 run_test "selftest passes on loopback"         t_selftest_passes_on_loopback
+run_test "interrupted selftest stops its agents" t_an_interrupted_selftest_stops_its_agents
+run_test "help gives the exit statuses"        t_help_gives_the_exit_statuses
 run_test "agent writes documented columns"     t_agent_writes_documented_columns
 run_test "hostname mesh measures, not 100% loss" t_hostname_addresses_measure_not_100pc_loss
 run_test "unresolvable peer is a note"         t_an_unresolvable_peer_is_a_note_not_silence

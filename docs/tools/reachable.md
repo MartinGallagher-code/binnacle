@@ -169,6 +169,14 @@ are commented out. A block you have edited since -- a host moved or added,
 a note on one line -- is left as the lines it now is, and its `#[split]`
 line is then only a comment.
 
+A range on both sides of the `=` pairs up in order, as
+[`netmesh gen`](netmesh.md) and [`agree`](agree.md) read it:
+`app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, two
+hosts, not each name at each address. The two sides must come to the same
+count: `app[01-03]=10.20.1.[1-2]` is refused by name with exit status 2,
+before anything is probed or written. A range in the name alone,
+`vip[1-2]=10.20.1.9`, is every name at the one address written.
+
 ## Writing safely
 
 - Default output is **stdout**, so nothing is modified unless you ask.
@@ -194,8 +202,11 @@ takes the list's place there; written to a file, the list still goes to
 stdout as usual (and with `-o` or `-i` it goes to its file either way).
 
 Exit `0` if everything is usable, `1` if anything was not, `2` for a usage
-error -- a list with no host entries in it included -- so cron can tell
-the difference.
+error -- a list with no host entries in it included -- or a file that
+could not be read or written, so cron can tell the difference. `--dry-run`
+exits `0`, as does a `--recheck-only` with nothing commented out to
+recheck; an interrupted run exits `130`. `reachable --help` lists the same
+statuses.
 
 The summary and the advice go to stderr, and `--quiet` leaves them out
 along with the progress lines. It changes nothing else: the list, the

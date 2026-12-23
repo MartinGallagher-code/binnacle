@@ -254,6 +254,67 @@ t_name_equals_address_form() {
     assert_eq "$(cat "$TEST_TMPDIR/out.txt")" "web01=10.0.0.5"
 }
 
+t_a_range_on_both_sides_pairs_up_in_order() {
+    # app[01-02]=10.20.1.[1-2] is two hosts, each name at its own address.
+    # Expanded as one string it was four: each name at each address.
+    install_fake_probes
+    printf 'app[01-02]=10.20.1.[1-2]\n' > "$TEST_TMPDIR/h.txt"
+    out="$(re "$TEST_TMPDIR/h.txt" --dry-run)"
+    assert_eq "$out" "$(printf 'app01=10.20.1.1\napp02=10.20.1.2')"
+    # All good: the line stays as written.
+    printf '10.20.1.1\n10.20.1.2\n' > "$TEST_TMPDIR/ssh_ok"
+    re "$TEST_TMPDIR/h.txt" -o "$TEST_TMPDIR/out.txt" --quiet
+    assert_status $? 0
+    assert_eq "$(cat "$TEST_TMPDIR/out.txt")" "app[01-02]=10.20.1.[1-2]"
+    # Mixed: one line per pair, and only the pair that failed is out.
+    printf '10.20.1.2\n' > "$TEST_TMPDIR/ssh_ok"
+    set +e
+    re "$TEST_TMPDIR/h.txt" -i --no-backup --quiet; rc=$?
+    set -e
+    assert_status $rc 1
+    body="$(cat "$TEST_TMPDIR/h.txt")"
+    assert_contains "$body" "#[split] app[01-02]=10.20.1.[1-2]"
+    assert_contains "$body" "# app01=10.20.1.1  #[unreachable]"
+    assert_eq "$(grep -cx 'app02=10.20.1.2' "$TEST_TMPDIR/h.txt")" "1"
+    assert_eq "$(wc -l < "$TEST_TMPDIR/h.txt" | tr -d ' ')" "3"
+    # Healed: the range is put back as it was written.
+    printf '10.20.1.1\n10.20.1.2\n' > "$TEST_TMPDIR/ssh_ok"
+    re "$TEST_TMPDIR/h.txt" -i --no-backup --quiet
+    assert_status $? 0
+    assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "app[01-02]=10.20.1.[1-2]"
+    # A range in the name alone is every name at the one address written.
+    printf 'vip[1-2]=10.20.1.9\n' > "$TEST_TMPDIR/v.txt"
+    out="$(re "$TEST_TMPDIR/v.txt" --dry-run)"
+    assert_eq "$out" "$(printf 'vip1=10.20.1.9\nvip2=10.20.1.9')"
+}
+
+t_a_range_on_both_sides_of_different_lengths_is_refused() {
+    # Refused by name, exit 2, before anything is probed or rewritten.
+    install_fake_probes
+    : > "$TEST_TMPDIR/probed"
+    for spec in 'app[01-03]=10.20.1.[1-2]' 'app=10.20.1.[1-2]'; do
+        printf 'web01\n%s\n' "$spec" > "$TEST_TMPDIR/h.txt"
+        cp "$TEST_TMPDIR/h.txt" "$TEST_TMPDIR/orig.txt"
+        set +e
+        out="$(re "$TEST_TMPDIR/h.txt" -i 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "range in '$spec'"
+        assert_contains "$out" "same count"
+        assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
+        assert_no_file "$TEST_TMPDIR/h.txt.bak"
+    done
+}
+
+t_help_says_how_a_range_pairs_and_how_it_exits() {
+    out="$("$PY" "$RE" --help)"
+    assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
+    assert_contains "$out" "pairs up in order"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  1   at least one host checked is not usable"
+    assert_contains "$out" "  130 interrupted"
+}
+
 t_recheck_only_touches_commented_lines() {
     install_fake_probes
     printf 'web01\n# db07  #[unreachable] no ping, no ssh - 2026-01-01\n' \
@@ -506,6 +567,9 @@ run_test "all-good range stays compact"        t_range_all_good_stays_compact
 run_test "-i keeps a backup"                   t_in_place_keeps_a_backup
 run_test "--dry-run contacts nobody"           t_dry_run_contacts_nobody
 run_test "name=address form"                   t_name_equals_address_form
+run_test "a range on both sides pairs up"      t_a_range_on_both_sides_pairs_up_in_order
+run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
+run_test "--help has pairing and exit status"  t_help_says_how_a_range_pairs_and_how_it_exits
 run_test "--recheck-only is narrow"            t_recheck_only_touches_commented_lines
 run_test "rewriting keeps the file given"     t_rewriting_keeps_the_file_it_was_given
 run_test "inline comment survives a split" t_an_inline_comment_survives_a_split_range

@@ -31,6 +31,20 @@ Options:
                       the exit status and --csv/--json are the same
       --dry-run       check nothing; print what would be contacted
 
+The list is name[=addr[:port]] entries, with # for a comment.  Ranges
+expand: node[01-24], node[1,3,5-8], rack[a-c]-node[01-04].  A range on both
+sides of the = pairs up in order: app[01-02]=10.0.0.[1-2] is app01=10.0.0.1
+and app02=10.0.0.2, and sides that come to different counts are refused.
+A range in the name alone is every name at the one address.
+
+Exit status
+  0   every host checked is usable; --dry-run; a --recheck-only with
+      nothing commented out to recheck
+  1   at least one host checked is not usable
+  2   usage error (a list with no host entries in it is one), or a file
+      that could not be read or written
+  130 interrupted
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/reachable.html
 """
 
@@ -49,7 +63,7 @@ import sys
 import time
 from datetime import date
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "reachable.py"
 
 # Lines this tool has commented out carry this marker, so a later run can
@@ -261,6 +275,31 @@ def expand_range(spec):
     return out
 
 
+# canonical copy: binnacle/agree.py expand_token.
+def expand_token(tok):
+    """Every host one token stands for, as name[=addr[:port]] tokens.
+
+    A range on both sides of the = pairs up in order, as `netmesh gen`
+    reads it: app[01-02]=10.20.1.[1-2] is app01=10.20.1.1 and
+    app02=10.20.1.2, not each name at each address.  The two sides must
+    come to the same count, and a token where they do not is refused by
+    name.  A range in the name alone is every name at the one address
+    written.
+    """
+    if "=" not in tok:
+        return expand_range(tok)
+    name, addr = tok.split("=", 1)
+    names, addrs = expand_range(name), expand_range(addr)
+    if len(addrs) == 1:
+        return ["%s=%s" % (n, addrs[0]) for n in names]
+    if len(names) != len(addrs):
+        die("range in %r gives %s and %s: a range on both sides of = "
+            "pairs up in order, so the two must come to the same count"
+            % (tok, "1 name" if len(names) == 1 else "%d names" % len(names),
+               "%d addresses" % len(addrs)))
+    return ["%s=%s" % pair for pair in zip(names, addrs)]
+
+
 def is_ipv6(addr):
     """A colon in an address can only be IPv6: v4 and names have none."""
     return ":" in addr
@@ -423,7 +462,7 @@ class Line(object):
             return []
         out = []
         for tok in code.split():
-            out.extend(expand_range(tok))
+            out.extend(expand_token(tok))
         return out
 
     def trailing(self):

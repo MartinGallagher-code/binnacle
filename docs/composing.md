@@ -40,15 +40,22 @@ they land in the same group.
 ### Why `--fleet-csv`
 
 The preset is exactly `--mask-hosts --mask-times`. Both are load-bearing,
-and leaving either off silently costs you the whole result. Every row these
-tools emit begins `host,ts,...`:
+and leaving either off silently costs you the whole result. The findings
+CSV of `why-slow`, `plumb`, `resolve`, `skew`, `during` and `reckon` begins
+`host,ts,...`:
 
-- the **host** column is different on every machine by construction, so
-  without `--mask-hosts` no two hosts can ever agree about anything and each
-  one becomes its own group
-- the **ts** column is epoch seconds, so two hosts answering either side of
-  a tick land in different groups for a reason that has nothing to do with
-  what is wrong with them
+- the **host** is different on every machine by construction, so without
+  `--mask-hosts` no two hosts can ever agree about anything and each one
+  becomes its own group
+- the **ts** is epoch seconds, so two hosts answering either side of a tick
+  land in different groups for a reason that has nothing to do with what is
+  wrong with them
+
+Neither is a column mask. `--mask-hosts` replaces the host's own name, its
+first label and its address wherever they stand as whole words in a line,
+and `--mask-times` replaces anything shaped like a timestamp, so both do
+their work on output that has no such columns too, `logtriage --csv`
+among it.
 
 Neither normalization touches `--merge-csv`, which stacks the **raw**
 output: the

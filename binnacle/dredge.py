@@ -25,6 +25,12 @@ Options:
                       spelling, `--suffix=-raw`          (DREDGE_SUFFIX)
   -S, --server TOKEN  servers, repeatable; ranges expand (`web[01-40]`)
       --servers FILE  a server list, one per line -- reachable's output works
+                      A server is name[=addr[:port]].  A range on both
+                      sides of the = pairs up in order:
+                      app[01-02]=10.0.0.[1-2] is app01=10.0.0.1 and
+                      app02=10.0.0.2, and sides that come to different
+                      counts are refused.  A range in the name alone is
+                      every name at the one address, each collected apart
   -d, --dir DIR       where collected files land
                                      (DREDGE_DIR, default: dredge-<stamp>)
       --head N        only the first N lines of each file
@@ -115,7 +121,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "dredge.py"
 # What this tool is, as opposed to what it was invoked as: the state file
 # is stamped with it, so a copy running under another name still
@@ -406,6 +412,31 @@ def expand_range(spec):
     return out
 
 
+# canonical copy: binnacle/agree.py expand_token.
+def expand_token(tok):
+    """Every host one token stands for, as name[=addr[:port]] tokens.
+
+    A range on both sides of the = pairs up in order, as `netmesh gen`
+    reads it: app[01-02]=10.20.1.[1-2] is app01=10.20.1.1 and
+    app02=10.20.1.2, not each name at each address.  The two sides must
+    come to the same count, and a token where they do not is refused by
+    name.  A range in the name alone is every name at the one address
+    written.
+    """
+    if "=" not in tok:
+        return expand_range(tok)
+    name, addr = tok.split("=", 1)
+    names, addrs = expand_range(name), expand_range(addr)
+    if len(addrs) == 1:
+        return ["%s=%s" % (n, addrs[0]) for n in names]
+    if len(names) != len(addrs):
+        die("range in %r gives %s and %s: a range on both sides of = "
+            "pairs up in order, so the two must come to the same count"
+            % (tok, "1 name" if len(names) == 1 else "%d names" % len(names),
+               "%d addresses" % len(addrs)))
+    return ["%s=%s" % pair for pair in zip(names, addrs)]
+
+
 # canonical copy: binnacle/agree.py _port_of.
 def _port_of(text, spec):
     """A port number, or a refusal naming the token it came from."""
@@ -518,7 +549,7 @@ def collect_hosts(args):
 
     hosts, seen = [], {}
     for tok in tokens:
-        for one in expand_range(tok):
+        for one in expand_token(tok):
             host = parse_host_token(one)
             # The host name is what keeps one machine's files apart from
             # another's, so two hosts answering to one name would collect

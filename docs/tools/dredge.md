@@ -918,7 +918,7 @@ not carry and nothing will bring back.
 | `-c, --cmd CMD` | a bash command to run on each host; its output is the artifact |
 | `-t, --tag NAME` | label this run's artifacts so several runs can share a directory |
 | `--suffix EXT` | put EXT on the end of every file the run creates; a bare word gains a dot |
-| `-S, --server TOKEN` | servers, repeatable; ranges expand (`web[01-40]`) |
+| `-S, --server TOKEN` | servers, repeatable, each `name[=addr[:port]]`; ranges expand (`web[01-40]`). A range on both sides of the `=` pairs up in order, as [`agree`](agree.md#host-lists) reads it: `app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, and sides that come to different counts are refused (exit 2). A range in the name alone is every name at the one address, each collected under its own name |
 | `--servers FILE` | a server list — [`reachable`](reachable.md)'s output works, its comments included |
 | `-d, --dir DIR` | where collected files land (default: a `dredge-<timestamp>` of this run's own) |
 | `--head N` / `--tail N` | only that many lines, cut on the far side |

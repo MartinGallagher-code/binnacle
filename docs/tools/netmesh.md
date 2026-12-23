@@ -82,9 +82,15 @@ untouched, so **only one clock is ever read**. No PTP, no NTP assumptions.
 actually arrived, independently. That is the difference between a sick
 sender and a sick receiver, and it is simply not available from `ping`.
 
-**It measures the data plane.** ICMP is handled by the router control plane
-— exactly the path that gets rate-limited and deprioritised — so it
-systematically lies about what application traffic sees.
+**It is sorted as application traffic is.** A `ping` to a host is forwarded
+in the data plane like any other packet: only a ping addressed to a router
+itself is answered by that router's control plane, which rate-limits and
+deprioritises it. What sets ICMP apart on the way through is that it has no
+ports. A device that sorts traffic by port (a queueing policy, a rate
+limiter, a firewall, the hash that picks a LAG or ECMP member) may queue,
+limit, drop or route it by a rule of its own, so `ping` can describe a path
+that application traffic is not getting. A UDP probe has ports, and is
+sorted as a UDP flow is.
 
 ### One-way delay is deliberately not reported
 
@@ -402,6 +408,30 @@ on its own box, and uses the numeric form from then on — replies are
 attributed by source address, so the resolution has to happen where the
 packets are. A name that does not resolve on the agent's box is a visible
 per-row note (`cannot resolve ...`) with nothing sent, never silence.
+
+## Exit status
+
+| Code | Meaning |
+|---|---|
+| `0` | the verb did what it was asked on every host |
+| `1` | it did not: a host that could not be reached, deployed to, collected from, stopped or cleaned, reports with nothing in them, or a `selftest` that failed |
+| `2` | usage error, or a mesh file that cannot be used |
+| `130` | interrupted (Ctrl-C) |
+
+A summary that names sick links still exits 0: the report is the answer,
+and the status says only whether netmesh could do what it was asked.
+
+An interrupt is not the same thing to every verb. `selftest` stops the two
+agents it started, removes its temporary directory and exits 130. `check`
+and `run`, interrupted while they are probing, finish rather than abandon
+the run: `check` prints `interrupted` and cleans every host; `run` prints
+`interrupted -- summarizing what we have`, summarizes what was measured and
+stops the agents. Each then exits 0 or 1 by the table above, not 130, so a
+script cannot tell a `check` or `run` that was cut short from one that ran
+its full `--for` by the status alone. Interrupted at any other moment
+(while deploying, say, or a second time while they tidy up) they exit 130
+like every other verb, with nothing more stopped: `netmesh clean` is what
+puts that right.
 
 ## Leaves nothing behind
 

@@ -51,6 +51,20 @@ Options:
   --sys-root DIR     read /sys from here           (DURING_SYS)
   --no-color         plain output (also honours NO_COLOR)
 
+Exit status
+  The wrapped command's own, 128+N if signal N killed it: `during -- make`
+  fails exactly when make does.  With no command (--seconds,
+  --from-samples):
+  0    the report was made, whatever it found
+  1    nothing was sampled: the window was stopped before one interval
+  With --exit-code, when the command succeeded or there was none:
+  0    nothing worse than info    10  a warning    20  critical
+  Always:
+  2    usage error, a DURING_ variable that cannot be read as what it
+       sets, a file that could not be read or written, or a command that
+       could not be run
+  130  interrupted
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/during.html
 """
 
@@ -66,7 +80,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "during.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -1088,6 +1102,8 @@ def analyse(samples, meta=None):
         # reader to benchmark its phases separately, one line under a
         # verdict that named that bottleneck. Going idle for a moment is
         # not the limit moving; the limit moving is a different limit.
+        # There is no minimum share: one sample in a second bound state
+        # is enough, and the finding prints the shares so it can be read.
         f["bound.changed"] = len(set(s for s in states if s != FREE)) > 1
 
     key = pick_key_metric(samples)
@@ -1526,7 +1542,10 @@ def _steal():
 @rule("SHIFTED", "the limit moved", ("bound.changed",),
       "A run that is CPU-bound early and I/O-bound late has no single "
       "answer, and any average over it describes a machine that never "
-      "existed.")
+      "existed.  One sample in a second bound state is enough to fire "
+      "this: there is no minimum share, so a run that was 99% cpu with "
+      "one io-bound sample is reported too.  Read the shares in the "
+      "finding before calling it two phases.")
 def _shifted():
     def level(f):
         return INFO if f["bound.changed"] else None
@@ -1744,13 +1763,13 @@ def _window_limited():
     def say(f):
         rmem, bdp = f["net.rmem_max_kb"], f["net.bdp_kb"]
         ceiling = rmem * 1024 * 8 / (float(f["net.rtt_ms"]) / 1000.0) / 1e6
-        return ("rmem_max %.0f kB against a %.0f kB bandwidth-delay product: "
+        return ("rmem_max %.0f KiB against a %.0f KiB bandwidth-delay product: "
                 "one flow tops out near %.0f Mbit/s" % (rmem, bdp, ceiling))
 
     def fix(f):
         return ("This run could not have reached line rate on a single flow "
                 "no matter what the network did.  Either raise "
-                "net.ipv4.tcp_rmem's third value past %.0f kB, or use "
+                "net.ipv4.tcp_rmem's third value past %.0f KiB, or use "
                 "parallel streams and read the aggregate -- but do not "
                 "record this run's number as what the path can carry."
                 % f["net.bdp_kb"])

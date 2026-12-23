@@ -46,6 +46,19 @@ no loss.  Reports from an older agent carry none and are cut by each
 host's clock, as before; the summary says so.  The forward/return split
 still lines rows up by their stamps (`skew` checks the clocks).
 
+Exit status
+  0    the verb did what it was asked on every host; a summary that names
+       sick links is still 0, since the report is the answer
+  1    it did not: a host that could not be reached, deployed to,
+       collected from, stopped or cleaned, reports with nothing in them,
+       or a selftest that failed
+  2    usage error, or a mesh file that cannot be used
+  130  interrupted (Ctrl-C); selftest stops its two agents first
+  check and run, interrupted while probing, finish rather than abandon the
+  run: check cleans every host, run summarizes what was measured and stops
+  the agents, and each then exits 0 or 1 as above, not 130.  Interrupted
+  at any other moment they exit 130 like the rest, with nothing stopped.
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/netmesh.html
 """
 
@@ -69,7 +82,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -4928,6 +4941,7 @@ def cmd_selftest(args):
     probing work on this kernel" before anyone tries a real fleet.
     """
     workdir = tempfile.mkdtemp(prefix="netmesh-selftest-")
+    procs = []
     try:
         p1, p2 = args.port, args.port + 1
         cfg = {"size": str(DEFAULT_SIZE), "port": str(p1), "pps": "50",
@@ -4941,7 +4955,6 @@ def cmd_selftest(args):
         write_mesh(mesh_path, hosts, addrs, ports, set(), rate, cfg)
 
         secs = args.for_secs
-        procs = []
         for h in hosts:
             d = os.path.join(workdir, h)
             os.makedirs(d, exist_ok=True)
@@ -5005,7 +5018,43 @@ def cmd_selftest(args):
             "all work here." % PROG)
         return 0
     finally:
+        # Before the directory goes: an agent still running here is one
+        # this run did not see out -- a Ctrl-C, or a second agent that
+        # would not start -- and nothing else will ever stop it.
+        _stop_selftest_agents(procs)
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _stop_selftest_agents(procs):
+    """Stop the agents selftest started and has not seen exit.
+
+    A Ctrl-C at a terminal reaches the agents as well, since they share
+    its process group, and they stop themselves.  A SIGINT sent to this
+    process alone (`kill -INT`, a supervisor, `timeout -s INT`) reaches
+    nobody else, and the agents used to probe on until their --duration
+    ran out, into a directory that had been removed under them.  SIGTERM
+    first, which an agent answers by writing its last interval and
+    leaving; SIGKILL for one that has not gone a few seconds later.
+    """
+    live = [p for p in procs if p.poll() is None]
+    for p in live:
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5.0
+    for p in live:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+            except OSError:
+                pass
+            p.wait()
+    for p in procs:
+        if p.stdout is not None:
+            p.stdout.close()
 
 
 # ---------------------------------------------------------------------------

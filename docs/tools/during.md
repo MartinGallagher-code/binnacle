@@ -122,7 +122,7 @@ and stays a footnote under the bottleneck.
 | `CLOCK_DRIFT` | clock ≥ 7% lower by the end | the run averages two different machines |
 | `BURST_EXHAUSTED` | throughput collapses, utilisation stays pinned | a credit budget ran out, not a busier device |
 | `STEAL` | ≥ 3% steal across the run | not repeatable by anyone, including you |
-| `SHIFTED` | the binding state changed during the run | there is no single bottleneck to report |
+| `SHIFTED` | samples in two or more bound states; one sample in a second state is enough, there is no minimum share | there is no single bottleneck to report, unless the shares it prints say otherwise |
 | `BASELINE_DRIFT` | `--baseline` differs by ≥ 10%, or hit a different ceiling | the two runs are different experiments |
 
 ## The timeline is a fixed width
@@ -207,8 +207,11 @@ agree script ./during.py --servers prod.txt --fleet-csv -- --seconds 60 --csv
 ## What it needs, and what it guarantees
 
 - **Sampling reads `/proc` and `/sys` only**: no root, no packages, no
-  agent, nothing left behind. Without root nothing is lost except
-  per-process I/O.
+  agent, nothing left behind. Nothing is lost without root: the only
+  per-process file read is `/proc/<pid>/stat`, which any user can read,
+  and no per-process I/O is sampled at all. (The one exception is not
+  about root as such: where `/proc` is mounted with `hidepid`, other
+  users' processes are hidden from you, and `INTRUDER` cannot see them.)
 - **A fact that could not be measured is blank, never 0**, and any rule
   that needed it is reported as skipped with the reason (`--all` lists
   them).
@@ -316,10 +319,11 @@ during --rtt-ms 40 -- ./bench.sh    # ...and goes in here
 ```
 
 Without it the rule **skips and says so**, naming the flag and `netmesh`,
-rather than assuming a number. A 10 Gbit link at 40 ms is a ~49 MB
-bandwidth-delay product; the common 6 MB `tcp_rmem` ceiling caps one flow
-near 1.2 Gbit/s, and a test that reports 1.2 Gbit/s as "what the path can
-carry" is wrong by a factor of eight.
+rather than assuming a number. A 10 Gbit link at 40 ms is a 50 MB
+bandwidth-delay product, which the finding prints as 48828 KiB (its
+figures are bytes divided by 1,024); the common 6 MiB `tcp_rmem` ceiling
+(6144 KiB) caps one flow near 1.26 Gbit/s, and a test that reports that as
+"what the path can carry" is wrong by a factor of eight.
 
 ### Traffic that was not yours
 

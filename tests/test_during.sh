@@ -804,6 +804,13 @@ t_a_window_limited_run_measured_the_buffer() {
     out="$(du_ --from-samples "$TEST_TMPDIR/run.csv" --rtt-ms 40)"
     assert_contains "$out" "the receive window capped it"
     assert_contains "$out" "Mbit/s"
+    # The figures are bytes over 1,024 and were labelled kB.  The numbers
+    # and the column they come from keep their names; the unit is KiB.
+    assert_contains "$out" "rmem_max 6144 KiB against a 48828 KiB"
+    assert_contains "$out" "past 48828 KiB"
+    assert_not_contains "$out" " kB"
+    assert_contains "$(du_ --from-samples "$TEST_TMPDIR/run.csv" \
+        --rtt-ms 40 --json)" '"net.bdp_kb": 48828.125'
     # Trust outranks attribution: this has to be the verdict, not the
     # bottleneck the run appeared to have.
     verdict="$(printf '%s' "$out" | grep -A3 VERDICT | head -4)"
@@ -836,6 +843,48 @@ t_the_receive_path_columns_survive_a_round_trip() {
     assert_contains "$out" "net_cc"
 }
 
+
+t_help_says_what_the_exit_statuses_are() {
+    # The option's line gave 0, 10 and 20; nothing said what a usage
+    # error, a signalled command or an interrupt exits with.
+    local out rc
+    out="$(du_ --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "128+N if signal N killed it"
+    assert_contains "$out" "10  a warning    20  critical"
+    assert_contains "$out" "  2    usage error"
+    assert_contains "$out" "  130  interrupted"
+    rc=0
+    du_ --no-such-flag >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 2
+}
+
+t_one_sample_in_a_second_bound_state_is_the_limit_moving() {
+    # There is no minimum share: 99 cpu-bound samples and one io-bound
+    # one fire SHIFTED.  The rule's own text has to say so, because the
+    # finding sits beside a verdict that names one bottleneck.
+    cd "$TEST_TMPDIR"
+    "$PY" - "$DU" > one.csv <<'EOF'
+import csv, importlib.util, sys
+spec = importlib.util.spec_from_file_location("du", sys.argv[1])
+du = importlib.util.module_from_spec(spec); spec.loader.exec_module(du)
+w = csv.DictWriter(sys.stdout, fieldnames=du.SAMPLE_FIELDS, restval="",
+                   lineterminator="\n")
+w.writeheader()
+for i in range(100):
+    row = {"host": "box", "ts": 1000 + i, "elapsed_s": i, "cpu_cores": 8,
+           "cpu_busy_pct": "95.0"}
+    if i == 50:
+        row["disk_util_pct"] = "97.0"
+    w.writerow(row)
+EOF
+    out="$(du_ --from-samples one.csv)"
+    assert_contains "$out" "the limit moved: cpu 99%, io 1%"
+    out="$(du_ --explain SHIFTED | tr '\n' ' ')"
+    assert_contains "$out" "One sample in a second bound state is enough"
+    assert_contains "$out" "no minimum share"
+    assert_contains "$(du_ --rules | tr '\n' ' ' | tr -s ' ')" "no minimum share"
+}
 
 run_test "the benchmark is not an interloper"  t_the_benchmark_itself_is_not_an_interloper
 run_test "burst exhaustion is not a busy disk" t_burst_exhaustion_is_not_just_a_busy_disk
@@ -891,4 +940,6 @@ run_test "the window is what samples span"    t_the_window_is_what_the_samples_s
 run_test "found no one is not sampling off"   t_process_sampling_that_found_no_one_is_not_off
 run_test "a long warmup leads the verdict"    t_a_long_warmup_is_a_reason_not_to_trust_the_number
 run_test "--min-severity keeps the verdict"   t_min_severity_hides_findings_not_the_verdict
+run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
+run_test "one stray sample is the limit moving" t_one_sample_in_a_second_bound_state_is_the_limit_moving
 finish

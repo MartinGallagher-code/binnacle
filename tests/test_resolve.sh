@@ -579,10 +579,26 @@ t_small_times_and_long_titles_read_cleanly() {
     assert_contains "$out" "why-slow                               (is it the box?)"
 }
 
+t_help_says_what_the_exit_statuses_are() {
+    # --exit-code's line said "default: always 0", and nothing said what
+    # a usage error or an interrupt exits with.
+    local out rc
+    out="$(rs --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  10   with --exit-code: the worst finding is a warning"
+    assert_contains "$out" "  20   with --exit-code: the worst finding is critical"
+    assert_contains "$out" "  2    usage error"
+    assert_contains "$out" "  130  interrupted"
+    rc=0
+    rs --no-such-flag >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 2
+}
+
 run_test "--server replaces RESOLVE_SERVERS"  t_a_server_flag_replaces_the_environment_list
 run_test "a bad env value is refused by name" t_a_bad_environment_value_is_refused_by_name
 run_test "a report file leaves the report"    t_a_report_file_leaves_the_report_on_stdout
 run_test "a short name walks the search list" t_a_short_name_is_tried_with_the_search_list
 run_test "the search walk asks every type"    t_the_search_walk_asks_every_type
 run_test "small times, long titles read well" t_small_times_and_long_titles_read_cleanly
+run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
 finish

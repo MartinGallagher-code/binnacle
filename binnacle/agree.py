@@ -21,6 +21,8 @@ Options:
                       for stdin                            (AGREE_SERVERS)
   -S, --server a,b,c  servers inline, repeatable.  Either flag replaces
                       AGREE_SERVERS; it never adds to it
+                      app[01-02]=10.0.0.[1-2] pairs up in order, name
+                      with address; sides of different counts are refused
   --jobs N            hosts contacted at once                 (AGREE_JOBS)
   --timeout S         per-host command timeout, seconds; a command past
                       it is stopped on the host too         (AGREE_TIMEOUT)
@@ -64,8 +66,8 @@ Options:
 Normalization (outputs almost never match byte for byte):
   --loose             trim + squeeze-ws + mask-times + mask-hosts + numbers
   --strict            nothing at all: byte-exact comparison
-  --fleet-csv         mask-hosts + mask-times: what grouping the CSV these
-                      tools emit needs, since every row begins host,ts
+  --fleet-csv         mask-hosts + mask-times: what grouping a findings
+                      CSV whose rows begin host,ts needs (why-slow's, say)
   --trim              drop trailing whitespace                (on by default)
   --no-trim           keep trailing whitespace
   --no-strip-ansi     keep ANSI escapes instead of stripping them
@@ -73,8 +75,10 @@ Normalization (outputs almost never match byte for byte):
   --sort-lines        order does not matter (rpm -qa, ls, ip addr)
   --ignore-case       case does not matter
   --drop-empty        drop blank lines
-  --mask-hosts        replace each host's own name/address with %HOST%
-  --mask-times        replace timestamps with <TS>
+  --mask-hosts        replace each host's name, its first label and its
+                      address, as this list has them, with %HOST%, anywhere
+  --mask-times        replace timestamps with <TS>, anywhere: ISO, syslog,
+                      dmesg, HH:MM:SS, and any ten-digit number from 1e9
   --mask-numbers      replace every number with #
   --scrub RE          replace matches with %X%, repeatable
   --grep RE           keep only matching lines
@@ -87,6 +91,14 @@ watch (`agree watch` alone prints the whole of it):
                       reads them back
   --probes FILE / --probe NAME=CMD / --skip NAME / --no-defaults
                       change the probe set (record and probes only)
+
+Exit status (run, script and doctor; `agree watch` prints its own)
+  0   every host answered and they all agree; hosts, help and --dry-run
+  1   they do not all agree, or a host was left nothing to compare
+  2   usage error, or an output file that could not be written
+  3   a host failed, a --pull brought nothing back or a pushed directory
+      could not be removed; it outranks 1
+  130 interrupted
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/agree.html
 """
@@ -108,7 +120,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "agree.py"
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
@@ -393,6 +405,32 @@ def expand_range(spec):
     return out
 
 
+def expand_token(tok):
+    """Every host one token stands for, as name[=addr[:port]] tokens.
+
+    A range on both sides of the = pairs up in order, as `netmesh gen`
+    reads it: app[01-02]=10.20.1.[1-2] is app01=10.20.1.1 and
+    app02=10.20.1.2.  Expanding the token as one string gave every name
+    with every address instead, and whoever read the result then kept the
+    first address for each name: two names, one machine, compared with
+    itself and found to agree.  So the two sides must come to the same
+    count, and a token where they do not is refused by name.  A range in
+    the name alone is every name at the one address written.
+    """
+    if "=" not in tok:
+        return expand_range(tok)
+    name, addr = tok.split("=", 1)
+    names, addrs = expand_range(name), expand_range(addr)
+    if len(addrs) == 1:
+        return ["%s=%s" % (n, addrs[0]) for n in names]
+    if len(names) != len(addrs):
+        die("range in %r gives %s and %s: a range on both sides of = "
+            "pairs up in order, so the two must come to the same count"
+            % (tok, "1 name" if len(names) == 1 else "%d names" % len(names),
+               "%d addresses" % len(addrs)))
+    return ["%s=%s" % pair for pair in zip(names, addrs)]
+
+
 def split_commas(spec):
     """Split on commas that are outside [brackets].
 
@@ -565,7 +603,7 @@ def collect_hosts(args):
 
     expanded = []
     for tok in tokens:
-        expanded.extend(expand_range(tok))
+        expanded.extend(expand_token(tok))
 
     hosts, seen = [], set()
     for tok in expanded:
@@ -2706,12 +2744,16 @@ def apply_presets(args):
         die("--strict and --fleet-csv contradict each other: one turns every "
             "normalization off, the other turns two on")
     if args.fleet_csv:
-        # Every tool here emits CSV beginning host,ts -- both per-host by
-        # construction, so without these two no host can ever agree with
-        # another and the fleet grouping is impossible.  A preset rather
-        # than a default because the normalizations are still disclosed
-        # with the result, and a reader has to see that the host column
-        # was masked to get there.
+        # The findings CSV of why-slow, plumb, resolve, skew, during and
+        # reckon begins host,ts -- both per-host by construction, so
+        # without these two no host can ever agree with another and the
+        # fleet grouping is impossible.  Neither mask knows about columns
+        # (see normalize): the host's name as this list has it becomes
+        # %HOST% wherever it stands, and so does anything shaped like a
+        # timestamp, a ten-digit number beginning with 1 included.  A
+        # preset rather than a default because the normalizations are
+        # still disclosed with the result, and a reader has to see that
+        # masking was what got the grouping.
         args.mask_hosts = True
         args.mask_times = True
     if args.strict:

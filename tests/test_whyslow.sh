@@ -638,6 +638,22 @@ t_kernel_thermal_lines_are_judged() {
     assert_not_contains "$out" "THERMAL_EVENTS"
 }
 
+t_help_says_what_the_exit_statuses_are() {
+    # --exit-code's line said "default: always 0", and nothing said what
+    # a usage error or an interrupt exits with.
+    local out rc
+    out="$(ws --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  10   with --exit-code: the worst finding is a warning"
+    assert_contains "$out" "  20   with --exit-code: the worst finding is critical"
+    assert_contains "$out" "  2    usage error"
+    assert_contains "$out" "  130  interrupted"
+    assert_contains "$out" "255 is ssh's own failure"
+    rc=0
+    ws --no-such-flag >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 2
+}
+
 run_test "a bad env value is refused by name" t_a_bad_environment_value_is_refused_by_name
 run_test "a report file leaves the report"    t_a_report_file_leaves_the_report_on_stdout
 run_test "over --ssh it is still why-slow"    t_over_ssh_it_is_still_called_why_slow
@@ -647,4 +663,5 @@ run_test "a cause leads a worse symptom"      t_a_cause_leads_a_more_severe_symp
 run_test "the verdict keeps its acronyms"     t_the_generic_verdict_keeps_its_acronyms
 run_test "a long title keeps out of detail"   t_a_long_title_keeps_out_of_its_detail
 run_test "kernel thermal lines are judged"    t_kernel_thermal_lines_are_judged
+run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
 finish

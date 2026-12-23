@@ -557,6 +557,21 @@ t_an_unreadable_process_table_is_not_no_daemon() {
     assert_contains "$out" "NO_SYNC_DAEMON,CRITICAL"
 }
 
+t_help_says_what_the_exit_statuses_are() {
+    # --exit-code's line said "default: always 0", and nothing said what
+    # a usage error or an interrupt exits with.
+    local out rc
+    out="$(sk --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  10   with --exit-code: the worst finding is a warning"
+    assert_contains "$out" "  20   with --exit-code: the worst finding is critical"
+    assert_contains "$out" "  2    usage error"
+    assert_contains "$out" "  130  interrupted"
+    rc=0
+    sk --no-such-flag >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 2
+}
+
 run_test "--server replaces SKEW_SERVERS"       t_a_server_flag_replaces_the_environment_list
 run_test "a bad env value is refused by name"   t_a_bad_environment_value_is_refused_by_name
 run_test "a report file leaves the report"      t_a_report_file_leaves_the_report_on_stdout
@@ -566,4 +581,5 @@ run_test "timesyncd drop-ins and built-ins"     t_timesyncd_drop_ins_and_built_i
 run_test "chrony sourcedir and confdir count"   t_chrony_sources_in_sourcedir_and_confdir_count
 run_test "a big offset says how long it takes"  t_a_big_offset_says_how_long_chronyd_takes
 run_test "an unreadable /proc is not no daemon" t_an_unreadable_process_table_is_not_no_daemon
+run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
 finish
