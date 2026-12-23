@@ -38,6 +38,7 @@ MUST_REFUSE = {
     ("agree", "--max-output"), ("agree", "--timeout"), ("agree", "--field"),
     ("agree", "--head"), ("agree", "--tail"), ("agree", "--max-diff-lines"),
     ("dredge", "--head"), ("dredge", "--tail"), ("dredge", "--jobs"),
+    ("during", "--interval"),
     ("dredge", "--max-files"), ("dredge", "--timeout"),
     ("logtriage", "--split"),
     ("muster", "--stale-lock"),
@@ -56,7 +57,6 @@ MUST_REFUSE = {
 ZERO_IS_MEANINGFUL = {
     ("dredge", "--max-bytes"): "0 is documented as no ceiling",
     ("dredge", "--passes"): "0 is documented as until stopped",
-    ("during", "--interval"): "0 means a single snapshot, not a rate",
     ("during", "--seconds"): "0 means no window; a command was given instead",
     ("during", "--settle"): "0 means do not wait before sampling",
     ("during", "--rtt-ms"): "a measurement passed in, not a setting",
@@ -126,6 +126,7 @@ VERB_BASE = {
                                 "--dir", TMP],
     ("netmesh", "--for"): ["run", "--mesh", _MESH],
     ("netmesh", "--jobs"): ["status", "--mesh", _MESH],
+    ("during", "--interval"): ["--seconds", "0.3"],
 }
 
 MODULE = {"why-slow": "why_slow"}

@@ -112,6 +112,14 @@ r-numbered racks; different letters at the two ends (`rack[a01-b02]`) are not
 one range and are refused. A plural kind is accepted where the singular
 exists, so `racks[1-3]` and `rack[1-3]` are the same question.
 
+Brackets that do not pair, `rack[1-2`, and brackets with nothing between
+them, `rack[]`, are refused by name with exit status 2, as
+[`agree`](agree.md#host-lists) refuses them in a host list (the refusal
+calls the term a host token, in the words used there). Read as a name, the
+half-written range found nothing, and in a comma list the other terms
+answered without it. An attribute selector (`model=...`) is not judged this
+way: its value can hold anything.
+
 The word in front of a bracket is a kind only when the layout has that kind.
 When it does not, the selector is a **range of names**, the way every other
 tool here reads a bracket: against the sample floor, which has no kind called

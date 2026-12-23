@@ -395,8 +395,9 @@ since every probe would arrive where nothing is listening.
 letters. A range on both sides of the `=` pairs up in order,
 `node[1-2]=10.0.0.[1-2]`, and sides that come to different counts are
 refused in the sentence the other three use. Brackets that do not pair,
-`node[1-2]=10.0.0.[1-2`, are refused by name. All of these exit 2 before
-anything is written.
+`node[1-2]=10.0.0.[1-2`, are refused by name, and so are brackets with
+nothing between them, `node[]`. All of these exit 2 before anything is
+written, as does a host listed twice.
 
 One token is read differently here, on purpose. A range in the name alone,
 `vip[1-2]=10.20.1.9`, is every name at the one address to the other three
@@ -441,6 +442,7 @@ per-row note (`cannot resolve ...`) with nothing sent, never silence.
 | `0` | the verb did what it was asked on every host |
 | `1` | it did not: a host that could not be reached, deployed to, collected from, stopped or cleaned, reports with nothing in them, or a `selftest` that failed |
 | `2` | usage error, or a mesh file that cannot be used |
+| `129` | `selftest`, `check` or `run` ended by SIGHUP |
 | `130` | interrupted (Ctrl-C) |
 | `143` | `selftest`, `check` or `run` ended by SIGTERM |
 
@@ -452,23 +454,59 @@ agents it started, removes its temporary directory and exits 130. `check`
 and `run`, interrupted while they are probing, finish rather than abandon
 the run: `check` prints `interrupted` and cleans every host; `run` prints
 `interrupted -- summarizing what we have`, stops the command it was given
-after `--` if that is still running (SIGTERM, then SIGKILL five seconds
-later), summarizes what was measured and stops the agents. Each then exits
-0 or 1 by the table above, not 130, so a script cannot tell a `check` or
-`run` that was cut short from one that ran its full `--for` by the status
-alone. A `run` interrupted before any agent has written its first interval
-has nothing to summarize: it says so, stops the agents and exits 1.
-Interrupted at any other moment (while deploying, say, or a second time
-while they tidy up) they exit 130 like every other verb, with nothing more
-stopped: `netmesh clean` is what puts that right.
+after `--` if that is still running, summarizes what was measured and stops
+the agents. Each then exits 0 or 1 by the table above, not 130, so a script
+cannot tell a `check` or `run` that was cut short from one that ran its
+full `--for` by the status alone. A `run` interrupted before any agent has
+written its first interval has nothing to summarize: it says so, stops the
+agents and exits 1.
+
+Interrupted earlier, while they are still deploying to the hosts or
+starting the agents, both tidy up and then exit 130. `check` cleans the
+hosts it had reached, exactly as it does at its end, and removes its
+temporary mesh from this machine. `run` prints `interrupted -- stopping the
+agents already started` and stops them; the directories stay on the hosts,
+as they do after any `run`. Either waits first for the ssh and scp commands
+it was in the middle of, so that it knows what they did. What can still be
+left is a directory on a host whose ssh was itself cut off part way, which
+a Ctrl-C at a terminal can do, since it reaches ssh as well: run the same
+`check` again, which uses that directory and removes it at its end, or
+write the mesh `check` no longer has and clean with it:
+
+```bash
+netmesh gen HOST HOST... --mesh /tmp/mesh.csv
+netmesh clean --mesh /tmp/mesh.csv        # with the --remote-dir, --user and
+                                          # --include-self the check was given
+```
+
+A second interrupt, while either verb is tidying up, ends it at once with
+status 130 and nothing more stopped; `netmesh clean` is what puts that
+right too.
 
 SIGTERM, which is what `timeout`, `kill` and most supervisors send, is an
 interrupt to `selftest`, `check` and `run`: each does exactly what it does
-about a Ctrl-C, and where that ends in 130 it prints `terminated` and exits
-143 instead. The other verbs start nothing of their own to stop and are
-simply ended by it. The command after `--` is stopped by its process id
-alone: if it is a shell script that started other things, stopping them is
-the script's business.
+about a Ctrl-C, says `terminated` where it would have said `interrupted`,
+and where that ends in 130 exits 143 instead. SIGHUP, which a closed
+terminal or a dropped ssh session sends, is treated the same way: `hung up`
+and 129. With the terminal gone there is nowhere to print to, and the hosts
+are tidied all the same. A SIGHUP that was being ignored when netmesh
+started stays ignored, so `nohup netmesh run ...` outlives its terminal as
+it was asked to. The other verbs start nothing of their own to stop and are
+simply ended by either signal.
+
+The command after `--` is stopped with SIGTERM, and with SIGKILL five
+seconds later if it has not gone; so is every process descended from it,
+which netmesh finds in `/proc` before it stops the command, so a script
+given as the command does not leave the load it started running. Two things
+escape that: a process that had already lost its parent by then (a job a
+script put in the background, when a terminal's Ctrl-C has ended the script
+first, or one that made itself a daemon), and anything at all on a system
+with no `/proc`, where the command alone is stopped. The command is started
+as it always was, in netmesh's own process group and at its terminal, so a
+Ctrl-C typed there reaches it directly and a `sudo` or `ssh` in it can
+still ask for a password. The SIGTERM follows the interrupt at once: a
+command that prints a summary of its own when interrupted has to do it on
+SIGTERM as well.
 
 ## Leaves nothing behind
 
@@ -487,6 +525,14 @@ agent is started there. `clean` checks on the host that the path is not
 symlink, and that it holds the mark, a plain file holding a netmesh id; it
 stops the agent either way, and removes the directory only when every check
 holds. A refusal names the host and the reason, and `clean` exits 1.
+
+With `--include-self` the hosts that are this machine each get a directory
+of their own one level below `--remote-dir`, named after the host, since
+several of them may be the same machine. `clean` removes those, and then
+`--remote-dir` itself if a deploy of netmesh's made it and nothing else is
+left in it. One that was there before netmesh came, or that holds anything
+else by then, is left as it is. Directories above `--remote-dir` that had
+to be made to hold it are left as well, here and on the hosts.
 
 A directory left by a netmesh from before these marks (0.9.0 and earlier
 — `run` leaves one on every host) has no mark, so `start` and `clean` both

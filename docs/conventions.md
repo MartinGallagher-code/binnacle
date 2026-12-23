@@ -126,6 +126,12 @@ whose output is made to be piped on (`binnacle`, `dredge`, `logtriage`,
 `manifest`, `muster`, `reckon`) also end quietly, with status 0, when the
 reader stops reading (`| head`).
 
+SIGTERM and SIGHUP are not a Ctrl-C, and most of the tools are simply ended
+by them. Two answer them, having something of their own to stop:
+`netmesh`'s `selftest`, `check` and `run` tidy up as they do for a Ctrl-C
+and exit 143 or 129 where that would have been 130, and a `dredge --daemon`
+asked to stop by SIGINT or SIGTERM finishes the pass in hand and exits 0.
+
 ## Standard library only, no imports between modules
 
 Each tool is a complete standalone program. This is not tidiness — it is a

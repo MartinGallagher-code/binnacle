@@ -222,7 +222,11 @@ sharing.
 The host name is the only thing keeping one machine's files from another's, so
 a list naming one host twice is **refused** rather than collected twice into
 the same place — the second would overwrite the first silently, and only for
-the files they had in common.
+the files they had in common. That holds for a host written twice the same
+way too: `-S web01,web01` exits 2. [`agree`](agree.md#host-lists) reads the
+same list differently, and on purpose: there a second identical mention is
+dropped, since it changes nothing about what is compared, and only a name at
+two addresses is refused.
 
 Two remote paths from one host can still want the same local name — `a~b/c`
 and `a/b/c` both fold to `a~b~c`. The second is refused and named rather than
@@ -918,7 +922,7 @@ not carry and nothing will bring back.
 | `-c, --cmd CMD` | a bash command to run on each host; its output is the artifact |
 | `-t, --tag NAME` | label this run's artifacts so several runs can share a directory |
 | `--suffix EXT` | put EXT on the end of every file the run creates; a bare word gains a dot |
-| `-S, --server TOKEN` | servers, repeatable, each `name[=addr[:port]]`; ranges expand (`web[01-40]`). A range on both sides of the `=` pairs up in order, as [`agree`](agree.md#host-lists) reads it: `app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, and sides that come to different counts are refused (exit 2). A range in the name alone is every name at the one address, each collected under its own name (`netmesh gen` [refuses that](netmesh.md#the-host-list-gen-reads)). A range may carry letters in front of its numbers when both ends carry the same ones (`rack[a01-a04]`). Brackets that do not pair (`app[1-2]=10.20.1.[1-2`) are refused by name, exit 2, as is a name given twice |
+| `-S, --server TOKEN` | servers, repeatable, each `name[=addr[:port]]`; ranges expand (`web[01-40]`). A range on both sides of the `=` pairs up in order, as [`agree`](agree.md#host-lists) reads it: `app[01-02]=10.20.1.[1-2]` is `app01=10.20.1.1` and `app02=10.20.1.2`, and sides that come to different counts are refused (exit 2). A range in the name alone is every name at the one address, each collected under its own name (`netmesh gen` [refuses that](netmesh.md#the-host-list-gen-reads)). A range may carry letters in front of its numbers when both ends carry the same ones (`rack[a01-a04]`). Brackets that do not pair (`app[1-2]=10.20.1.[1-2`) or hold nothing (`app[]`) are refused by name, exit 2, as is a name given twice, identical or not |
 | `--servers FILE` | a server list — [`reachable`](reachable.md)'s output works, its comments included |
 | `-d, --dir DIR` | where collected files land (default: a `dredge-<timestamp>` of this run's own) |
 | `--head N` / `--tail N` | only that many lines, cut on the far side |

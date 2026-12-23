@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
-"""netmesh.py -- measure round-trip time, jitter, loss and path MTU between machines.
+"""netmesh.py -- measure round-trip time, jitter, loss and path MTU between hosts.
 
 Usage: netmesh.py check HOST [HOST...]     one-shot: probe, report, clean up
        netmesh.py gen [--servers FILE]     write mesh.csv for repeatable runs
        netmesh.py start | status | stop | clean
        netmesh.py summarize [--grid DIR]   collect reports and diagnose
        netmesh.py run --for SECONDS        start, hold, summarize, stop
-       netmesh.py paths [--worst N]        where does a sick pair's route diverge?
+       netmesh.py paths [--worst N]        where a sick pair's route diverges
        netmesh.py doctor                   can this fleet run netmesh at all?
        netmesh.py selftest                 prove it works on this machine alone
        netmesh.py help                     every flag of every verb
@@ -21,9 +21,11 @@ Common options (each also has an environment variable):
                                                  default /var/tmp/netmesh);
                        netmesh deploys only into one it made, and
                        `clean` removes only that
-  --python PATH        remote interpreter       (NETMESH_PYTHON, default python3)
+  --python PATH        remote interpreter       (NETMESH_PYTHON,
+                                                 default python3)
   --ssh CMD/--scp CMD  transports               (NETMESH_SSH, NETMESH_SCP)
-  --reports DIR        where reports land       (NETMESH_REPORTS, default reports)
+  --reports DIR        where reports land       (NETMESH_REPORTS,
+                                                 default reports)
   --for SECONDS        how long to probe        (check/run, default 30)
   --pps N              probes per second/pair   (NETMESH_PPS, default 10)
   --size N             probe payload bytes      (NETMESH_SIZE, default 64)
@@ -53,14 +55,20 @@ Exit status
        collected from, stopped or cleaned, reports with nothing in them,
        or a selftest that failed
   2    usage error, or a mesh file that cannot be used
+  129  selftest, check or run ended by SIGHUP (a closed terminal, a
+       dropped ssh session), which they treat as an interrupt unless it
+       was being ignored (nohup); any other verb is simply killed by one
   130  interrupted (Ctrl-C); selftest stops its two agents first
   143  selftest, check or run ended by SIGTERM, which they treat as an
        interrupt; any other verb is simply killed by one
   check and run, interrupted while probing, finish rather than abandon the
   run: check cleans every host, run stops the command it was given after
-  `--`, summarizes what was measured and stops the agents, and each then
-  exits 0 or 1 as above, not 130 or 143.  Interrupted at any other moment
-  they exit 130, or 143 after a SIGTERM, with nothing stopped.
+  `--` and what that started, summarizes what was measured and stops the
+  agents, and each then exits 0 or 1 as above, not 129, 130 or 143.
+  Interrupted while deploying or starting, check cleans the hosts it had
+  reached, run stops the agents it had started, and they exit 130 (143
+  after a SIGTERM, 129 after a SIGHUP).  Interrupted again while tidying
+  up they exit the same way with nothing more stopped.
 
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/netmesh.html
 """
@@ -85,7 +93,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -337,12 +345,20 @@ class _WriteGuard(object):
 # ahead of it made the output unparseable as JSON -- so the report and the
 # progress lines go to stderr instead (set in _main).
 _LOG_STREAM = [None]
+# Set once a SIGHUP has been taken: the terminal the progress lines went
+# to may be gone, and a line that cannot be written must not be what stops
+# the hosts being tidied.
+_HUNG_UP = [False]
 
 
 def log(msg):
     stream = _LOG_STREAM[0] or sys.stdout
-    stream.write("%s\n" % msg)
-    stream.flush()
+    try:
+        stream.write("%s\n" % msg)
+        stream.flush()
+    except (OSError, ValueError):
+        if not _HUNG_UP[0]:
+            raise
 
 
 def plural(n, word, many=None):
@@ -847,6 +863,9 @@ def check_brackets(tok):
     if depth:
         die("bad brackets in host token %r: every [ needs its own ] before "
             "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 def expand_tokens(tokens):
@@ -2194,7 +2213,7 @@ def guarded_rm(rdir):
             refuse("its %s is not netmesh's" % SENTINEL))
 
 
-def _kill_block(rdir):
+def _kill_block(rdir, by_name=True):
     """Shell that stops the agent and leaves $status set.  Falls through in
     every case -- `clean` appends the removal to it, so it must never exit
     early.
@@ -2203,7 +2222,14 @@ def _kill_block(rdir):
     for, and only it -- and what it started -- killed if it will not go, so
     a host running two meshes out of different --remote-dirs keeps the
     other one probing.  The match on the name, which finds every netmesh
-    agent on the box, is used only when the pid file is lost."""
+    agent on the box, is used only when the pid file is lost or names a
+    process that has gone -- and then only for the agents running out of
+    this directory (an agent is started in its own, so /proc/PID/cwd says
+    whose it is): the others are another mesh's, and a mesh whose agent
+    ended by itself used to take theirs with it.  Only a host with no
+    /proc still stops every agent the name finds.  The name is not used at
+    all with `by_name` false, for a host where this run is known to have
+    started no agent: there is no pid file of its own to have lost."""
     return """
 d=%(d)s
 status=not-deployed
@@ -2216,6 +2242,20 @@ if [ -d "$d" ]; then
         kill -TERM "$pid" 2>/dev/null
         status=stopped
         how=pid
+    elif [ -d /proc/self ]; then
+        here=$(cd -P "$d" 2>/dev/null && pwd -P)
+        mine=""
+        for p in $(%(pgrep)s 2>/dev/null); do
+            if [ -n "$here" ] &&
+               [ "$(cd -P "/proc/$p/cwd" 2>/dev/null && pwd -P)" = "$here" ]; then
+                mine="$mine $p"
+            fi
+        done
+        if [ -n "$mine" ]; then
+            kill -TERM $mine 2>/dev/null
+            status=stopped
+            how=mine
+        fi
     elif %(pgrep)s >/dev/null 2>&1; then
         %(term)s 2>/dev/null
         status=stopped
@@ -2232,6 +2272,23 @@ if [ -d "$d" ]; then
             pkill -KILL -P "$pid" >/dev/null 2>&1
             kill -KILL "$pid" >/dev/null 2>&1
         fi
+    elif [ "$how" = mine ]; then
+        i=0
+        while [ $i -lt 20 ]; do
+            left=""
+            for p in $mine; do
+                if kill -0 "$p" 2>/dev/null; then left="$left $p"; fi
+            done
+            [ -n "$left" ] || break
+            sleep 0.5
+            i=$((i+1))
+        done
+        for p in $mine; do
+            if kill -0 "$p" 2>/dev/null; then
+                pkill -KILL -P "$p" >/dev/null 2>&1
+                kill -KILL "$p" >/dev/null 2>&1
+            fi
+        done
     elif [ "$how" = any ]; then
         i=0
         while [ $i -lt 20 ]; do
@@ -2243,8 +2300,16 @@ if [ -d "$d" ]; then
     fi
     rm -f "$d/%(pid)s"
 fi
-""" % {"d": shlex.quote(rdir), "pid": PID_NAME, "pgrep": PGREP,
+""" % {"d": shlex.quote(rdir), "pid": PID_NAME,
+       "pgrep": PGREP if by_name else "false",
        "term": PKILL % "TERM", "kill": PKILL % "KILL"}
+
+
+def _by_name(fleet, host):
+    """Whether stopping `host` may fall back on the agent's name.  Not on
+    a host that `check` or `run`, stopped while deploying or starting, had
+    not yet asked to start an agent (see _start)."""
+    return host not in (getattr(fleet, "not_started", None) or ())
 
 
 # ---------------------------------------------------------------------------
@@ -2352,15 +2417,48 @@ def cmd_start(args, mesh=None, fleet=None):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# Written beside SENTINEL in a local host's directory (--include-self) by
+# the deploy that found --remote-dir itself missing and so made it: the
+# per-host directories sit one level below it there, and `clean` may take
+# the empty parent away only when netmesh made that as well.
+PARENT_MARK = ".netmesh-made-parent"
+
+
+def _made_parent(fleet):
+    """Whether a deploy of netmesh's made --remote-dir itself, the parent
+    of the local hosts' directories.  Asked before `clean` removes them,
+    and the answer with them."""
+    if fleet.dry_run or not fleet.include_self:
+        return False
+    for host in fleet.agent_hosts():
+        if fleet.is_local_host(host) and os.path.isfile(
+                os.path.join(fleet.dir_for(host), PARENT_MARK)):
+            return True
+    return False
+
+
 def _start(args, fleet, src, flags, staged):
     deployed = set()
+    # The hosts whose directory is this deploy's to use, whether or not the
+    # copies after it worked: what an interrupt part way has to tidy.
+    claimed = set()
 
     def deploy(host):
         said = []
+        makes_parent = (fleet.is_local_host(host) and not fleet.dry_run
+                        and not os.path.lexists(fleet.dir))
         rc, out = fleet.sh(host, claim_script(fleet.dir_for(host),
                                               fleet.run_id))
         if rc != 0:
             return rc, out or "could not make %s" % fleet.dir_for(host)
+        claimed.add(host)
+        if makes_parent:
+            try:
+                with open(os.path.join(fleet.dir_for(host), PARENT_MARK),
+                          "w"):
+                    pass
+            except (IOError, OSError):
+                pass    # the parent is then left, as one netmesh never made
         said.append(out)
         rc, out = fleet.push(host, [src], os.path.basename(src))
         if rc != 0:
@@ -2374,15 +2472,27 @@ def _start(args, fleet, src, flags, staged):
         # A dry run's "output" is the three commands it did not run.
         return 0, "\n".join(said) if fleet.dry_run else "deployed"
 
-    failed = fleet.each(deploy, label="deploy", quiet=True,
-                        hosts=fleet.agent_hosts())
+    try:
+        failed = fleet.each(deploy, label="deploy", quiet=True,
+                            hosts=fleet.agent_hosts())
+    except KeyboardInterrupt:
+        # each() has waited for the hosts it was in the middle of, so this
+        # is every directory the deploy made or took over before it was
+        # stopped: check and run tidy exactly those.  No agent has been
+        # started on any of them.
+        fleet.deployed = set(claimed)
+        fleet.not_started = set(claimed)
+        raise
     fleet.deployed = set(deployed)
     if failed and not args.keep_going:
         die("deploy failed on %d hosts; nothing started" % failed, 1)
 
+    asked = set()
+
     def start(host):
         # Refuse to stack a second agent: two of them on one box would
         # interleave rows in the same report and the numbers would be junk.
+        asked.add(host)
         d = fleet.dir_for(host)
         script = """
 d=%(d)s
@@ -2413,7 +2523,12 @@ echo started
     # a directory netmesh did not make -- must not have an agent started,
     # or a report cleared, in that directory all the same.
     ready = fleet.ours()
-    failed = fleet.each(start, label="start", quiet=True, hosts=ready)
+    try:
+        failed = fleet.each(start, label="start", quiet=True, hosts=ready)
+    except KeyboardInterrupt:
+        # The hosts the start never got to hold no agent of this run's.
+        fleet.not_started = set(ready) - asked
+        raise
     if fleet.dry_run:
         # Nothing ran, so nothing is running: "2/2 agents running" after a
         # dry run told the reader the opposite of what had happened.
@@ -2454,7 +2569,8 @@ def cmd_stop(args, mesh=None, fleet=None):
     fleet = fleet or Fleet(mesh, args)
 
     def stop(host):
-        return fleet.sh(host, _kill_block(fleet.dir_for(host))
+        return fleet.sh(host, _kill_block(fleet.dir_for(host),
+                                          _by_name(fleet, host))
                         + '\necho "$status"\n')
 
     # A stop that could not reach a host leaves an agent running there,
@@ -2470,14 +2586,26 @@ def cmd_clean(args, mesh=None, fleet=None):
     def clean(host):
         # The agent is stopped whatever the directory turns out to be; the
         # directory goes only if the guard, on the host, finds it netmesh's.
-        script = _kill_block(fleet.dir_for(host)) + """
+        script = _kill_block(fleet.dir_for(host),
+                             _by_name(fleet, host)) + """
 %s || { echo "$status, not removed"; exit 3; }
 echo "$status cleaned"
 """ % guarded_rm(fleet.dir_for(host))
         return fleet.sh(host, script)
 
+    made_parent = _made_parent(fleet)
     # Same for clean: the remote directory is still there.
-    return 1 if fleet.each(clean, label="clean", quiet=args.quiet) else 0
+    failed = fleet.each(clean, label="clean", quiet=args.quiet)
+    if made_parent:
+        # --include-self: the local hosts' directories were one level
+        # below --remote-dir, which a deploy of netmesh's made.  rmdir, so
+        # it goes only if nothing is left in it: another mesh's hosts, a
+        # directory that was refused, somebody's file.
+        try:
+            os.rmdir(fleet.dir)
+        except OSError:
+            pass
+    return 1 if failed else 0
 
 
 def cmd_collect(args, mesh=None, fleet=None, quiet=False):
@@ -4443,6 +4571,7 @@ def _emit_json(measured, med, jit, sent, recv, black, trim=None):
 # Verbs: run / check
 # ---------------------------------------------------------------------------
 
+EXIT_HUNG_UP = 129          # 128 + SIGHUP
 EXIT_INTERRUPTED = 130      # 128 + SIGINT
 EXIT_TERMINATED = 143       # 128 + SIGTERM
 
@@ -4454,42 +4583,164 @@ class _Terminated(KeyboardInterrupt):
     does about a SIGTERM as well; a class of its own, so that main() can
     say which it was and exit 143 rather than 130.
     """
+    word = "terminated"
+    status = EXIT_TERMINATED
 
 
-def _sigterm_as_interrupt():
-    """Have a SIGTERM tidy up as a Ctrl-C does, for the verbs with
-    something of their own to stop: selftest, check and run.
+class _HungUp(_Terminated):
+    """A SIGHUP, likewise: the terminal was closed, or the ssh session
+    netmesh was run in dropped.  Exit 129."""
+    word = "hung up"
+    status = EXIT_HUNG_UP
 
-    With no handler a SIGTERM ended the process there and then, which is
-    what `timeout`, `kill` and a supervisor send first: selftest's agents
+
+def _stop_word(exc):
+    """What a verb says it was stopped by: `interrupted` for a Ctrl-C,
+    `terminated` for a SIGTERM, `hung up` for a SIGHUP."""
+    return getattr(exc, "word", "interrupted")
+
+
+def _signals_as_interrupt():
+    """Have a SIGTERM and a SIGHUP tidy up as a Ctrl-C does, for the verbs
+    with something of their own to stop: selftest, check and run.
+
+    With no handler either ended the process there and then.  SIGTERM is
+    what `timeout`, `kill` and a supervisor send first, SIGHUP what a
+    closed terminal or a dropped ssh session sends: selftest's agents
     probed on, check cleaned no host, run stopped no agent.
+
+    A SIGHUP that was being ignored when netmesh started stays ignored:
+    that is `nohup netmesh ...`, asking for exactly this run to outlive
+    its terminal.
     """
-    def _raise(_signum, _frame):
+    def _term(_signum, _frame):
         raise _Terminated()
 
+    # Asked now, while the terminal is there to answer: one that has hung
+    # up no longer says it is a terminal.
+    terminals = []
+    for fd in (1, 2):
+        try:
+            if os.isatty(fd):
+                terminals.append(fd)
+        except OSError:
+            pass
+
+    def _hup(_signum, _frame):
+        _HUNG_UP[0] = True
+        # A terminal that has gone takes no more writes, and Python turns
+        # the failed flush at exit into status 120 over our own.  Output
+        # that goes to a file or a pipe is left where it is.
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            for fd in terminals:
+                os.dup2(null, fd)
+            os.close(null)
+        except OSError:
+            pass
+        raise _HungUp()
+
+    for name, handler in (("SIGTERM", _term), ("SIGHUP", _hup)):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            if name == "SIGHUP" and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
+            signal.signal(sig, handler)
+        except (OSError, ValueError, RuntimeError):
+            # Not the main thread, or no such signal here: the default
+            # handler stays, and the signal ends the run as it always did.
+            pass
+
+
+def _proc_stat(pid):
+    """(parent pid, start time, state) of a process, from /proc/PID/stat,
+    or None if it has gone or there is no /proc to ask."""
     try:
-        signal.signal(signal.SIGTERM, _raise)
-    except (OSError, ValueError, RuntimeError):
-        # Not the main thread, or no such signal here: the default
-        # handler stays, and a SIGTERM ends the run as it always did.
-        pass
+        with io.open("/proc/%d/stat" % pid, "rb") as f:
+            data = f.read().decode("ascii", "replace")
+    except (IOError, OSError):
+        return None
+    # The command name, in brackets, may itself hold spaces and brackets:
+    # the fields that matter come after the last one.
+    rest = data[data.rfind(")") + 1:].split()
+    try:
+        return int(rest[1]), rest[19], rest[0]
+    except (IndexError, ValueError):
+        return None
+
+
+def _descendants(pid):
+    """Every process descended from `pid` and still running, nearest
+    first, each as (pid, start time): the start time is what tells a
+    process from a later one given the same number.  Empty where there is
+    no /proc."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    children = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        stat = _proc_stat(int(name))
+        if stat is None or stat[2] == "Z":
+            continue
+        children.setdefault(stat[0], []).append((int(name), stat[1]))
+    found, queue = [], [pid]
+    while queue:
+        for item in children.get(queue.pop(0), ()):
+            found.append(item)
+            queue.append(item[0])
+    return found
+
+
+def _still_running(procs):
+    """Those of `procs`, (pid, start time) pairs, that are the same
+    processes still: not gone, not a zombie, not a pid used again."""
+    live = []
+    for pid, started in procs:
+        stat = _proc_stat(pid)
+        if stat is not None and stat[1] == started and stat[2] != "Z":
+            live.append((pid, started))
+    return live
+
+
+def _signal_procs(procs, sig):
+    for pid, _started in _still_running(procs):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
 
 
 def _stop_load(child):
-    """Stop the command `run -- CMD` started, if it has not finished.
+    """Stop the command `run -- CMD` started, if it has not finished, and
+    what it started.
 
     A Ctrl-C at a terminal reaches CMD as well, since it shares the
     process group.  A signal sent to this process alone (`kill -INT`, a
     supervisor) reaches nobody else, and CMD used to run on after `run`
     had summarized, stopped the agents and gone.  SIGTERM first; SIGKILL
     for one that has not gone a few seconds later.
+
+    CMD is often a script, and stopping the shell left the load it had
+    started running.  So the processes descended from CMD are found, in
+    /proc, before CMD is told to stop -- once it has gone they are
+    nobody's children -- and are sent the same two signals.  CMD keeps
+    netmesh's process group and terminal: a group or session of its own
+    would take a Ctrl-C, and a sudo or ssh prompt, away from it.
     """
     if child is None or child.poll() is not None:
         return
+    below = _descendants(child.pid)
     try:
         child.terminate()
     except OSError:
         pass
+    _signal_procs(below, signal.SIGTERM)
+    deadline = time.monotonic() + 5.0
     try:
         child.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
@@ -4498,10 +4749,13 @@ def _stop_load(child):
         except OSError:
             pass
         child.wait()
+    while _still_running(below) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    _signal_procs(below, signal.SIGKILL)
 
 
 def cmd_run(args, mesh=None, fleet=None):
-    _sigterm_as_interrupt()
+    _signals_as_interrupt()
     mesh = mesh or load_mesh(args.mesh)
     fleet = fleet or Fleet(mesh, args)
     load_cmd = [c for c in (getattr(args, "cmd", None) or []) if c != "--"]
@@ -4514,7 +4768,20 @@ def cmd_run(args, mesh=None, fleet=None):
         args.duration = args.duration or 0.0
     else:
         args.duration = args.duration or args.for_secs
-    rc = cmd_start(args, mesh, fleet)
+    # Nothing is this run's until the deploy says so: an interrupt before
+    # it has reached a host must not stop another run's agents there.
+    fleet.deployed = set()
+    try:
+        rc = cmd_start(args, mesh, fleet)
+    except KeyboardInterrupt as exc:
+        # Stopped while deploying or starting.  The agents already started
+        # run until `stop` says so under `-- CMD` or --baseline, and there
+        # is nothing measured to summarize: stop them, and leave by the
+        # signal as before.
+        log("[%s] %s -- stopping the agents already started"
+            % (PROG, _stop_word(exc)))
+        cmd_stop(args, mesh, fleet)
+        raise
     if rc and not args.keep_going:
         return rc
 
@@ -4564,8 +4831,8 @@ def cmd_run(args, mesh=None, fleet=None):
         else:
             log("[%s] probing for %s" % (PROG, fmt_secs(args.for_secs)))
             time.sleep(args.for_secs + 1.0)
-    except KeyboardInterrupt:
-        log("[%s] interrupted -- summarizing what we have" % PROG)
+    except KeyboardInterrupt as exc:
+        log("[%s] %s -- summarizing what we have" % (PROG, _stop_word(exc)))
         # The load first: left running, it would outlive this run and
         # load the path under whatever is measured next.
         _stop_load(child)
@@ -4579,10 +4846,12 @@ def cmd_run(args, mesh=None, fleet=None):
     # a hardcoded 0.
     try:
         summarised = cmd_summarize(args, mesh, fleet)
-    except SystemExit:
+    except (SystemExit, OSError):
         # Nothing to summarize (an interrupt before the first interval
         # was written, say) is no reason to leave the agents probing:
         # under `-- CMD` or --baseline they run until they are stopped.
+        # Nor is a summary that could not be written, to a terminal that
+        # has gone or a disk that is full.
         cmd_stop(args, mesh, fleet)
         raise
     stopped = cmd_stop(args, mesh, fleet)
@@ -4591,11 +4860,21 @@ def cmd_run(args, mesh=None, fleet=None):
 
 def cmd_check(args):
     """The headline: probe a handful of hosts and clean up after itself."""
-    _sigterm_as_interrupt()
+    _signals_as_interrupt()
     tokens = expand_tokens(list(args.hosts))
     if len(tokens) < 2 and not args.include_self:
         die("check needs at least two hosts (or one plus --include-self)")
     workdir = tempfile.mkdtemp(prefix="netmesh-")
+    try:
+        return _check(args, tokens, workdir)
+    finally:
+        # Whatever ended it -- a host list that makes no mesh, an interrupt
+        # while deploying -- the mesh and the reports check made for itself
+        # go with it.  --reports DIR and --keep-mesh PATH are elsewhere.
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _check(args, tokens, workdir):
     args.mesh = os.path.join(workdir, MESH_NAME)
     args.reports_temp = not args.reports_given
     args.reports = args.reports if args.reports_given else \
@@ -4616,8 +4895,15 @@ def cmd_check(args):
 
     args.duration = args.for_secs + 5.0
     args.keep_going = True
-    rc = cmd_start(args, mesh, fleet)
+    # Nothing is this run's until the deploy says so: whatever stops the
+    # start before it has reached a host, the clean below touches none.
+    fleet.deployed = set()
+    rc = 0
+    probing = False
+    cut_short = None
     try:
+        rc = cmd_start(args, mesh, fleet)
+        probing = True
         if not fleet.deployed and not fleet.dry_run:
             # every host refused or failed: nothing is probing, and there
             # is nothing of this run's to summarize
@@ -4632,8 +4918,13 @@ def cmd_check(args):
             log("[%s] probing for %s" % (PROG, fmt_secs(args.for_secs)))
             time.sleep(args.for_secs + 1.0)
         rc = cmd_summarize(args, mesh, fleet) or rc
-    except KeyboardInterrupt:
-        log("[%s] interrupted" % PROG)
+    except KeyboardInterrupt as exc:
+        log("[%s] %s" % (PROG, _stop_word(exc)))
+        if not probing:
+            # Stopped while deploying or starting: the hosts it had
+            # reached are cleaned like any other, and it then leaves by
+            # the signal, as it did when it cleaned nothing.
+            cut_short = exc
     finally:
         args.quiet = True
         # Agents and remote directories left behind on a host are worth a
@@ -4643,10 +4934,8 @@ def cmd_check(args):
             shutil.copy(args.mesh, args.keep_mesh)
             log("[%s] mesh kept at %s (re-run it with: %s run --mesh %s)"
                 % (PROG, args.keep_mesh, PROG, args.keep_mesh))
-        if not args.reports_given:
-            shutil.rmtree(workdir, ignore_errors=True)
-        else:
-            os.path.isdir(workdir) and shutil.rmtree(workdir, ignore_errors=True)
+    if cut_short is not None:
+        raise cut_short
     return rc
 
 
@@ -5055,7 +5344,7 @@ def cmd_selftest(args):
     This answers "is my Python OK, can I open a UDP socket here, does PMTU
     probing work on this kernel" before anyone tries a real fleet.
     """
-    _sigterm_as_interrupt()
+    _signals_as_interrupt()
     workdir = tempfile.mkdtemp(prefix="netmesh-selftest-")
     procs = []
     try:
@@ -5286,7 +5575,7 @@ def build_parser():
                        "This is free software: you are free to change and redistribute it.\n"
                        "There is no warranty, to the extent permitted by law."
                    ) % (PROG, VERSION))
-    sub = p.add_subparsers(dest="cmd")
+    sub = p.add_subparsers(dest="cmd", metavar="VERB")
 
     c = sub.add_parser("check", help="one-shot: probe a few hosts and clean up")
     c.add_argument("hosts", nargs="*", metavar="HOST")
@@ -5471,9 +5760,12 @@ def main(argv=None):
     block, so a Ctrl-C has to end the run here rather than in a traceback."""
     try:
         return _main(argv)
-    except _Terminated:
-        sys.stderr.write("\nterminated\n")
-        return EXIT_TERMINATED
+    except _Terminated as exc:
+        try:
+            sys.stderr.write("\n%s\n" % exc.word)
+        except (OSError, ValueError):
+            pass    # a SIGHUP: there may be no terminal left to tell
+        return exc.status
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
         return EXIT_INTERRUPTED

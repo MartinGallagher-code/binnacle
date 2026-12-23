@@ -322,6 +322,19 @@ t_brackets_that_do_not_pair_are_refused() {
         assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
         assert_no_file "$TEST_TMPDIR/h.txt.bak"
     done
+    # Nor is a range read with nothing between its brackets: app[] was
+    # probed as a host of that name.
+    for spec in 'app[]' 'app[]=10.20.1.1'; do
+        printf 'web01\n%s\n' "$spec" > "$TEST_TMPDIR/h.txt"
+        cp "$TEST_TMPDIR/h.txt" "$TEST_TMPDIR/orig.txt"
+        set +e
+        out="$(re "$TEST_TMPDIR/h.txt" -i 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "empty brackets in host token '$spec'"
+        assert_eq "$(cat "$TEST_TMPDIR/h.txt")" "$(cat "$TEST_TMPDIR/orig.txt")"
+        assert_no_file "$TEST_TMPDIR/h.txt.bak"
+    done
     # A bracket in a comment is nobody's range.
     printf 'web01  # see [the note\n# and ] this one\n' > "$TEST_TMPDIR/c.txt"
     out="$(re "$TEST_TMPDIR/c.txt" --dry-run)"

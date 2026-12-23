@@ -57,7 +57,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"
@@ -271,6 +271,28 @@ def expand_range(spec):
     for it in items:
         out.extend(expand_range(before + it + after))
     return out
+
+
+# canonical copy: binnacle/agree.py check_brackets.
+def check_brackets(tok):
+    """Refuse an item whose brackets do not pair, or hold nothing: a
+    range is only read between a [ and its ], so `web]1-2[` and `web[]`
+    would go into the pool as items of those names, for somebody to
+    take and find no such machine."""
+    depth = 0
+    for ch in tok:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if depth not in (0, 1):
+            break
+    if depth:
+        die("bad brackets in host token %r: every [ needs its own ] before "
+            "the next one opens, as in node[01-24]" % tok)
+    if "[]" in tok:
+        die("empty brackets in host token %r: a range needs something "
+            "between [ and ], as in node[01-24]" % tok)
 
 
 # ---------------------------------------------------------------------------
@@ -712,11 +734,11 @@ def cmd_add(args):
     for source in args.source:
         not_the_pool(source, args, "that source")
         if source == "-":
-            names.extend(names_in(sys.stdin.read()))
+            names.extend(names_in(sys.stdin.read(), True))
         elif os.path.isfile(source):
             try:
                 with io.open(source, encoding="utf-8", errors="replace") as fh:
-                    names.extend(names_in(fh.read()))
+                    names.extend(names_in(fh.read(), True))
             except OSError as exc:
                 die("cannot read %s: %s" % (source, exc))
         elif os.path.isdir(source):
@@ -727,7 +749,7 @@ def cmd_add(args):
             # "./hosts.tzt", which is the kind of thing found weeks later.
             if os.sep in source or source.endswith((".txt", ".csv", ".lst")):
                 die("no such file: %s" % source)
-            names.extend(names_in(source))
+            names.extend(names_in(source, True))
 
     for name in names:
         if BAD_ITEM_RE.search(name):
@@ -763,7 +785,7 @@ def cmd_add(args):
 COMMENT_RE = re.compile(r"(?:^|\s)#")
 
 
-def names_in(text):
+def names_in(text, adding=False):
     """Every item named in TEXT, however it was delimited.
 
     A newline, a space and a comma all separate one item from the next,
@@ -777,6 +799,12 @@ def names_in(text):
     range -- but a space inside a range would be cut by the whitespace
     split first, and the leftover would otherwise become a literal item
     named `web[01-04,`.  That is refused rather than added.
+
+    ADDING is `muster add`: what goes into the pool is held to the
+    pairing the host-list tools hold a host to, so `web]1-2[` and
+    `web[]` are refused there instead of becoming items of those
+    names.  A ticket or --item only names what a pool already holds,
+    and a name it does not hold is reported as unknown as it is.
     """
     out = []
     for line in text.splitlines():
@@ -788,6 +816,8 @@ def names_in(text):
                 if spec.count("[") != spec.count("]"):
                     die("unbalanced [ ] in %r -- a range cannot contain "
                         "spaces" % spec)
+                if adding:
+                    check_brackets(spec)
                 out.extend(expand_range(spec))
     return out
 

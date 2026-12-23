@@ -153,6 +153,13 @@ benchmark used more than 0.5% of a core records `top_cpu_pct` 0 and no
 name; `--no-procs` leaves both blank, and only then does `--all` say no
 process was sampled.
 
+A third column, `procs_hidden`, says whether that search could see
+everybody: `1` where the `/proc` sampled hid other users' processes (below),
+`0` where it did not, blank where nothing looked (`--no-procs`) or the
+mount could not be identified. It is carried in every row, so
+`--from-samples` reaches the same conclusion as the live run did. A series
+written before the column existed has none, and is read as it always was.
+
 ## Steady state
 
 Warmup is found by comparing each sample against the median of the run's
@@ -209,11 +216,20 @@ agree script ./during.py --servers prod.txt --fleet-csv -- --seconds 60 --csv
 - **Sampling reads `/proc` and `/sys` only**: no root, no packages, no
   agent, nothing left behind. Nothing is lost without root: the only
   per-process file read is `/proc/<pid>/stat`, which any user can read,
-  and no per-process I/O is sampled at all. (The one exception is not
-  about root as such: where `/proc` is mounted with `hidepid=2`, another
-  user's processes are not listed for you at all, so `INTRUDER` passes
-  without naming one and is not reported as skipped. Run as root there,
-  or as a user the mount's `gid=` exempts, if the interloper matters.)
+  and no per-process I/O is sampled at all. The one exception is not
+  about root as such: where `/proc` is mounted with `hidepid` (`1`, `2` or
+  `4`), another user's processes cannot be read by you, or are not listed
+  at all. `during` reads how the `/proc` it samples is mounted, and on such
+  a mount a run that found nobody is not a pass: `INTRUDER` is reported as
+  skipped, with that reason (`--all`, and `skipped` in `--json`). One of
+  your own processes that stands out is still a finding.
+  Run as root there, or as a user the mount's `gid=` exempts, if the
+  interloper matters. What counts as exempt is the kernel's own list: a
+  member of the mount's `gid=` group (group 0 when the mount names none),
+  a process that can read another user's process, or one holding
+  `CAP_SYS_PTRACE` that can read pid 1. Anyone else is told the rule was
+  skipped, including the one case where that is more caution than the
+  facts need: a `hidepid` mount on which every process really is yours.
 - **A fact that could not be measured is blank, never 0**, and any rule
   that needed it is reported as skipped with the reason (`--all` lists
   them).
@@ -247,12 +263,19 @@ worth reading in a run that did not complete.
 
 With no command to speak for (`--seconds`), the status is `0` once the
 report is made, whatever it found, and `1` when nothing was sampled:
-`--settle` at least as long as the window, a `^C` before the first sample,
-or an `--interval` so small that no two snapshots were 20 ms apart, below
-which the counters have not moved enough to make a rate from. The message on stderr says so. A wrapped
-command that left nothing to sample still exits with its own status.
+`--settle` at least as long as the window, or a `^C` before the first
+sample or inside `--settle`. The message on stderr names the one it was,
+and what to change. A wrapped command that left nothing to sample (it
+finished before the first sample was due, or inside `--settle`) still
+exits with its own status, under the same message.
 `--from-samples` with a `--settle` that leaves nothing is a usage error,
 `2`.
+
+An `--interval` (or `DURING_INTERVAL`) under 0.02 is a usage error too,
+`2`, before anything is run: two snapshots less than 20 ms apart have
+counters that have not moved enough to make a rate from, so such a run
+could only ever sample nothing. `--from-samples`, `--rules` and
+`--explain` measure nothing and do not look at it.
 
 A command killed by a signal reports `128 + N`, the same as a shell would.
 `Popen` gives `-N` for those, and passing that through hands the shell
