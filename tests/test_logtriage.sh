@@ -643,6 +643,22 @@ t_a_window_that_misses_the_log_says_why() {
     assert_contains "$out" "clock"
 }
 
+t_help_says_what_the_exit_statuses_are() {
+    # 1 for a log with no records in it was in the manual and not here.
+    local out rc
+    out="$(lt --help)"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  1    no log records"
+    assert_contains "$out" "  2    usage error"
+    assert_contains "$out" "  130  interrupted"
+    rc=0
+    : | lt >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 1
+    rc=0
+    lt --no-such-flag >/dev/null 2>&1 || rc=$?
+    assert_status "$rc" 2
+}
+
 run_test "a java trace stays with its line"   t_a_java_trace_stays_with_its_error_line
 run_test "an impossible split time is refused" t_an_impossible_split_time_is_refused
 run_test "an output never goes over a log"    t_an_output_never_goes_over_a_log
@@ -661,4 +677,5 @@ run_test "a digest baseline is named"         t_a_saved_digest_baseline_is_named
 run_test "the report prints beside a file"    t_the_report_still_prints_beside_a_written_file
 run_test "a bad env number is named"          t_a_bad_environment_number_is_refused_by_name
 run_test "a window that misses says why"      t_a_window_that_misses_the_log_says_why
+run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
 finish

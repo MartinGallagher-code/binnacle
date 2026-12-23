@@ -233,5 +233,8 @@ Each variable stands in for its flag; the flag, when given, replaces it.
 | `MUSTER_LOCK_TIMEOUT` | `--lock-timeout` | `30` seconds |
 | `MUSTER_STALE_LOCK` | `--stale-lock` | `120` seconds |
 
-A value that is not a number (or, for `MUSTER_LEASE`, not a duration) is
-refused by name, with exit status 2, before anything else runs.
+A value that is not a number is refused by name, with exit status 2,
+before anything else runs, `--help` included. `MUSTER_LEASE` is the
+exception: only `take` reads it, so one that is not a duration is refused
+by name, with exit status 2, by a `take` that gives no `--lease`, and
+passes every other verb unread.

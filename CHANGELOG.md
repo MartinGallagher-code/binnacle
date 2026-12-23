@@ -4,6 +4,68 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-23
+
+shared_tools BN-021 to BN-024: what a reading of the binnacle book against
+the tools turned up in the tools themselves. One wrong answer given in
+silence, one leak, and help and manual pages that said more than the code
+does.
+
+### Fixed
+
+- **`agree`, `reachable`, `dredge`: a host token with a range on both
+  sides of `=`**, such as `app[01-02]=10.20.1.[1-2]`, now pairs up in
+  order (`app01=10.20.1.1`, `app02=10.20.1.2`), as `netmesh gen` reads it.
+  `agree` used to send both names to the first address and report that
+  they agreed; `reachable` checked each name at each address; `dredge`
+  refused the token as a name given twice.
+- **`netmesh selftest` interrupted by a SIGINT sent to it alone** (`kill
+  -INT`, a supervisor) exited 130 and left its two agents probing until
+  their `--duration` ran out, in a directory already removed. It now stops
+  them first (SIGTERM, then SIGKILL after five seconds) and still exits
+  130. A Ctrl-C at a terminal already reached the agents.
+- **`agree --help` and the manual no longer say that every tool's CSV
+  begins `host,ts`**, or that `--fleet-csv` masks the host and ts columns:
+  they say what `--mask-hosts` and `--mask-times` replace, and where.
+  `docs/composing.md` says the same.
+- **`docs/tools/netmesh.md` said ICMP "is handled by the router control
+  plane".** That is true only of a ping addressed to the router. A ping to
+  a host is forwarded like any packet; what sets ICMP apart is having no
+  ports, so a device that sorts traffic by port may treat it by a rule of
+  its own.
+- **`docs/tools/during.md`**: nothing is lost without root, and no
+  per-process I/O is sampled; it had said per-process I/O was lost.
+- **`during --explain SHIFTED` and `--rules`** say that one sample in a
+  second bound state is enough: there is no minimum share. The rule is
+  unchanged.
+- **`docs/tools/muster.md`** said a `MUSTER_LEASE` that is not a duration
+  is refused before anything else runs. Only `take` reads it, and only a
+  `take` without `--lease` refuses it; the manual and `muster --help` now
+  say so. The behaviour is unchanged.
+
+### Changed
+
+- **`agree`, `reachable`, `dredge`: a token whose two sides expand to
+  different counts** (`app[01-03]=10.20.1.[1-2]`, or one name with a range
+  of addresses) is refused by name with exit status 2, before any host is
+  contacted. `agree` used to keep the first address for the name without
+  saying so.
+- **`during`: `WINDOW_LIMITED` prints its figures as KiB.** They are bytes
+  divided by 1,024 and were labelled kB. The numbers, the
+  `net_rmem_max_kb` column and the `net.rmem_max_kb` and `net.bdp_kb`
+  facts are unchanged.
+
+### Added
+
+- **An "Exit status" section in the `--help` of `why-slow`, `agree`,
+  `reachable`, `logtriage`, `netmesh`, `resolve`, `skew` and `during`**,
+  each taken from what the code exits with: usage errors (2), an
+  interrupt (130), and each tool's own. `netmesh`'s says that `check` and
+  `run`, interrupted while probing, tidy up and exit 0 or 1, not 130.
+  `docs/tools/logtriage.md` gains its status 1, a log with no records.
+- **`agree --help`, `reachable --help` and `dredge --help`** say how a
+  range on both sides of `=` is read.
+
 ## [0.15.1] - 2026-12-17
 
 shared_tools ST-049: the private board's link is out of `CLAUDE.md`.
@@ -3150,6 +3212,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.16.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.13.1...v0.14.0

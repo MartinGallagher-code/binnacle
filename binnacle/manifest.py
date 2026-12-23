@@ -41,7 +41,7 @@ import os
 import re
 import sys
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "manifest.py"
 
 DEFAULT_ROLE = "server"

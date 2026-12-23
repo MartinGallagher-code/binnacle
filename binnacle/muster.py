@@ -17,7 +17,8 @@ Usage: muster add hosts.txt                 put items in the pool
 Options:
       --pool FILE     the pool to work in          (MUSTER_POOL,
                       default muster.csv here)
-      --lease DUR     how long a take holds for    (MUSTER_LEASE, default 1h)
+      --lease DUR     how long a take holds for    (MUSTER_LEASE, which
+                      only take reads; default 1h)
       --as WHO        holder name to record        (MUSTER_AS,
                       default user@host:pid; without it, release --item
                       takes any of this user@host's holds as yours)
@@ -55,7 +56,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"

@@ -314,6 +314,15 @@ for. A flag on the command line replaces the variable's value. A value that
 is not a number (or, for `LOGTRIAGE_WEIGHTS`, not `k=v` pairs) is refused by
 name, with exit status 2 -- `--help` included.
 
+## Exit codes
+
+`0` when the report was made, whatever it found: there is no `--exit-code`
+here, because a ranking has no severity to answer with. `1` when there were
+no log records to rank: the input was empty, or none of it fell inside
+`--since`/`--until`. `2` for a usage error, a file that could not be read
+or written, or a run on a terminal with no input, which prints the help.
+`130` when interrupted.
+
 ## See also
 
 - [`why-slow`](why-slow.md) — the machine's state now, rather than its history

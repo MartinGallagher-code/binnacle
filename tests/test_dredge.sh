@@ -128,6 +128,52 @@ t_two_hosts_of_one_name_are_refused() {
     assert_contains "$out" "named twice"
 }
 
+t_a_range_on_both_sides_pairs_up_in_order() {
+    # app[01-02]=10.20.1.[1-2] is two hosts, each name at its own address.
+    # Expanded as one string it was each name at each address, which
+    # stopped the run as a name given twice.
+    install_fake_ssh
+    for n in 1 2; do
+        fake_host "10.20.1.$n"
+        mkdir -p "$FAKE_ROOT/10.20.1.$n/logs"
+        printf 'hello from machine %s\n' "$n" > "$FAKE_ROOT/10.20.1.$n/logs/app.log"
+    done
+    cd "$TEST_TMPDIR"
+    dr logs/app.log -S 'app[01-02]=10.20.1.[1-2]' -d out --quiet
+    assert_status $? 0
+    assert_eq "$(cat "out/app01~logs~app.log")" "hello from machine 1"
+    assert_eq "$(cat "out/app02~logs~app.log")" "hello from machine 2"
+    # From a file too.
+    printf 'app[01-02]=10.20.1.[1-2]  # the pair\n' > fleet.txt
+    dr logs/app.log --servers fleet.txt -d out2 --quiet
+    assert_status $? 0
+    assert_eq "$(cat "out2/app02~logs~app.log")" "hello from machine 2"
+    # A range in the name alone is every name at the one address written,
+    # each collected under its own name.
+    dr logs/app.log -S 'vip[1-2]=10.20.1.1' -d out3 --quiet
+    assert_status $? 0
+    assert_eq "$(cat "out3/vip1~logs~app.log")" "hello from machine 1"
+    assert_eq "$(cat "out3/vip2~logs~app.log")" "hello from machine 1"
+}
+
+t_a_range_on_both_sides_of_different_lengths_is_refused() {
+    # Refused by name, exit 2, before any host is contacted.
+    seed
+    cd "$TEST_TMPDIR"
+    for spec in 'app[01-03]=10.20.1.[1-2]' 'app=10.20.1.[1-2]'; do
+        set +e
+        out="$(dr logs/app.log -S "$spec" -d out 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "range in '$spec'"
+        assert_contains "$out" "same count"
+    done
+    assert_eq "$(ssh_calls)" "0"
+    out="$("$PY" "$DR" --help)"
+    assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
+    assert_contains "$out" "pairs up in order"
+}
+
 # --- only the part you need ------------------------------------------------
 
 t_tail_brings_back_only_the_end() {
@@ -1838,6 +1884,8 @@ run_test "a directory comes back as names"     t_a_directory_comes_back_as_named
 run_test "a run gets a directory of its own"   t_a_run_gets_a_directory_of_its_own
 run_test "the name carries host and path"      t_the_name_carries_the_host_and_the_path
 run_test "two hosts of one name are refused"   t_two_hosts_of_one_name_are_refused
+run_test "a range on both sides pairs up"     t_a_range_on_both_sides_pairs_up_in_order
+run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
 run_test "tail brings back only the end"       t_tail_brings_back_only_the_end
 run_test "head brings back only the start"     t_head_brings_back_only_the_start
 run_test "head and tail are opposite ends"     t_head_and_tail_are_opposite_ends

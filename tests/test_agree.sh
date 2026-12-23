@@ -50,6 +50,66 @@ t_ranges_expand() {
     assert_contains "$out" "rackb-n3"
 }
 
+t_a_range_on_both_sides_pairs_up_in_order() {
+    # Expanded as one string, app[01-02]=10.20.1.[1-2] was each name at
+    # each address, and the first address won for both names: two names,
+    # one machine, compared with itself and found to agree.
+    out="$("$PY" "$AG" hosts -S 'app[01-02]=10.20.1.[1-2]')"
+    assert_eq "$out" "$(printf 'app01=10.20.1.1\napp02=10.20.1.2')"
+    # A port rides along, and so does a second range on each side.
+    out="$("$PY" "$AG" hosts -S 'app[1-2]=10.20.1.[1-2]:2222')"
+    assert_eq "$out" "$(printf 'app1=10.20.1.1:2222\napp2=10.20.1.2:2222')"
+    out="$("$PY" "$AG" hosts -S 'r[a-b]n[1-2]=10.0.[1-2].[1-2]')"
+    assert_eq "$out" "$(printf 'ran1=10.0.1.1\nran2=10.0.1.2\nrbn1=10.0.2.1\nrbn2=10.0.2.2')"
+    # From a file as well, and what it prints reads back as the same list.
+    printf 'app[01-02]=10.20.1.[1-2]  # the pair\n' > "$TEST_TMPDIR/hosts.txt"
+    out="$("$PY" "$AG" hosts --servers "$TEST_TMPDIR/hosts.txt")"
+    assert_eq "$out" "$(printf 'app01=10.20.1.1\napp02=10.20.1.2')"
+    assert_eq "$("$PY" "$AG" hosts -S "$(echo "$out" | paste -sd, -)")" "$out"
+    # A range in the name alone is every name at the one address written.
+    out="$("$PY" "$AG" hosts -S 'vip[1-2]=10.20.1.9')"
+    assert_eq "$out" "$(printf 'vip1=10.20.1.9\nvip2=10.20.1.9')"
+    # The run goes to both machines, and they are told apart.
+    install_fake_ssh
+    fake_host 10.20.1.1; echo "kernel 5.14" > "$FAKE_ROOT/10.20.1.1/answer"
+    fake_host 10.20.1.2; echo "kernel 6.1" > "$FAKE_ROOT/10.20.1.2/answer"
+    set +e
+    out="$(ag -S 'app[01-02]=10.20.1.[1-2]' --quiet -- cat answer)"; rc=$?
+    set -e
+    assert_status $rc 1
+    assert_contains "$out" "app01"
+    assert_contains "$out" "app02"
+    assert_eq "$(grep -c '^ssh 10.20.1.1 ' "$FAKE_SSH_LOG")" "1"
+    assert_eq "$(grep -c '^ssh 10.20.1.2 ' "$FAKE_SSH_LOG")" "1"
+}
+
+t_a_range_on_both_sides_of_different_lengths_is_refused() {
+    # Nothing to pair the third name with, and no address to guess: the
+    # token is refused by name before any host is contacted.
+    install_fake_ssh
+    for spec in 'app[01-03]=10.20.1.[1-2]' 'app[01-02]=10.20.1.[1-3]' \
+                'app=10.20.1.[1-2]'; do
+        for verb in hosts run; do
+            set +e
+            out="$(ag_verb "$verb" -S "$spec" -- true 2>&1)"; rc=$?
+            set -e
+            assert_status $rc 2
+            assert_contains "$out" "range in '$spec'"
+            assert_contains "$out" "same count"
+        done
+    done
+    assert_eq "$(ssh_calls)" "0"
+}
+
+t_help_says_how_a_range_pairs_and_how_it_exits() {
+    out="$("$PY" "$AG" --help)"
+    assert_contains "$out" "app[01-02]=10.0.0.[1-2]"
+    assert_contains "$out" "pairs up in order"
+    assert_contains "$out" "Exit status"
+    assert_contains "$out" "  3   a host failed"
+    assert_contains "$out" "  130 interrupted"
+}
+
 t_host_file_comments_and_order() {
     printf '# a comment\nnode02\n\nnode01  # trailing\nnode02\n' \
         > "$TEST_TMPDIR/hosts.txt"
@@ -1149,6 +1209,9 @@ t_a_variable_that_is_not_a_number_is_refused_by_name() {
 echo "agree"
 run_test "top-level flags survive defaulting"  t_top_level_flags_survive_verb_defaulting
 run_test "ranges expand"                       t_ranges_expand
+run_test "a range on both sides pairs up"      t_a_range_on_both_sides_pairs_up_in_order
+run_test "unequal sides of a range are refused" t_a_range_on_both_sides_of_different_lengths_is_refused
+run_test "--help has pairing and exit status"  t_help_says_how_a_range_pairs_and_how_it_exits
 run_test "host file: comments, order, dedup"   t_host_file_comments_and_order
 run_test "the old --hosts is gone"             t_the_old_hosts_spelling_is_gone
 run_test "the old -H is gone too"              t_the_old_inline_spelling_is_gone

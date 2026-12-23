@@ -45,6 +45,15 @@ Options:
   --no-exec          never run a subprocess
   --no-color         plain output (also honours NO_COLOR)
 
+Exit status
+  0    the report was made, whatever it found; with --exit-code, nothing
+       worse than info
+  10   with --exit-code: the worst finding is a warning
+  20   with --exit-code: the worst finding is critical
+  2    usage error, a SKEW_ variable that cannot be read as what it sets,
+       or a file that could not be read or written
+  130  interrupted
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/skew.html
 """
 
@@ -61,7 +70,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "skew.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"

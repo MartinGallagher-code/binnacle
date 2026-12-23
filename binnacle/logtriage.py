@@ -51,6 +51,15 @@ Options:
 A time with Z or an offset is read as written, one without as local time
 here.  A flag replaces its environment variable; it does not add to it.
 
+Exit status
+  0    the report was made, whatever it found
+  1    no log records: the input was empty, or none of it fell inside
+       --since/--until
+  2    usage error, a LOGTRIAGE_ variable that is not a number, a file
+       that could not be read or written, or no input on a terminal
+       (the help prints)
+  130  interrupted
+
 Full manual: https://binnacle.readthedocs.io/en/latest/tools/logtriage.html
 """
 
@@ -70,7 +79,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 PROG = os.path.basename(sys.argv[0]) or "logtriage.py"
 
 MAX_BUCKETS = 4096

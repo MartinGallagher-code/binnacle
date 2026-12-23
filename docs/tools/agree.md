@@ -182,9 +182,16 @@ documented, because it matters:
 2. `--vgrep RE` drop lines, then `--grep RE` keep lines
 3. `--head N` / `--tail N`
 4. `--field N`
-5. `--mask-hosts` — each host's own name and address → `%HOST%`
-6. `--mask-times` — timestamps → `<TS>`, including bare epoch
-   seconds, which is what every binnacle tool stamps its CSV with
+5. `--mask-hosts` — each host's own name and address → `%HOST%`,
+   wherever one stands as a whole word in a line: the name and the address
+   the host list gives it, and the first label of the name. It is not a
+   column that is masked, and a host that calls itself something the list
+   does not (the list holds addresses, or an alias) is not masked at all
+6. `--mask-times` — timestamps → `<TS>`, wherever they stand in a line:
+   ISO, syslog, access-log and dmesg stamps, a bare `HH:MM:SS`, and any
+   whole number from 1000000000 to 1999999999, read as epoch seconds
+   (2001 to 2033), which is what the findings CSV of these tools is
+   stamped with. A ten-digit count in that range is masked with them
 7. `--scrub RE` (repeatable) → `%X%`
 8. `--mask-numbers` — every number → `#`
 9. `--ignore-case`
@@ -193,13 +200,16 @@ documented, because it matters:
 12. `--drop-empty`
 13. `--sort-lines`
 
-`--fleet-csv` is the preset for grouping the CSV these tools emit: exactly
-`--mask-hosts --mask-times`, because every one of them writes rows beginning
-`host,ts` and both columns are per-host by construction. It is a preset
-rather than a default because the normalizations are still disclosed with
-the result — a reader has to be able to see that the host column was masked
-to get the grouping. It contradicts `--strict`, and says so rather than
-silently picking one.
+`--fleet-csv` is the preset for grouping the findings CSV these tools emit:
+exactly `--mask-hosts --mask-times` and nothing else, because `why-slow`,
+`plumb`, `resolve`, `skew`, `during` and `reckon` write rows beginning
+`host,ts` and both columns are per-host by construction. Neither mask knows
+about columns: each replaces what it matches anywhere in a row, as above, so
+the `host` column is masked only where it holds the name the list has for
+that host. It is a preset rather than a default because the normalizations
+are still disclosed with the result — a reader has to be able to see that
+masking was what got the grouping. It contradicts `--strict`, and says so
+rather than silently picking one.
 
 Two presets: `--loose` (trim + squeeze-ws + mask-times + mask-hosts +
 mask-numbers) and `--strict` (nothing at all, byte-exact).
@@ -330,6 +340,28 @@ agree -S 'rack[a-c]-node[01-04]' -- uptime   # cartesian
 Ranges are worth the code: every real fleet is named this way, and typing
 the list out by hand is exactly how a host gets left off the check. Commas
 inside brackets belong to the range — `node[1,3]` is one spec, not two.
+
+A range on both sides of the `=` pairs up in order, as
+[`netmesh gen`](netmesh.md) reads it:
+
+```bash
+agree hosts -S 'app[01-02]=10.20.1.[1-2]'
+```
+
+```text
+app01=10.20.1.1
+app02=10.20.1.2
+```
+
+The two sides must come to the same count. `app[01-03]=10.20.1.[1-2]` is
+three names and two addresses, and is refused by name with exit status 2
+before any host is contacted, as is one name with a range of addresses.
+(Read as one string, the token used to be every name at every address, of
+which the first address was kept for each name: two names for one machine,
+compared with itself and found to agree.) A range in the name alone,
+`vip[1-2]=10.20.1.9`, is every name at the one address written.
+[`reachable`](reachable.md) and [`dredge`](dredge.md) read a list the same
+way.
 
 `AGREE_SERVERS` is the fleet when the command line names none. `--servers`
 or `-S` **replaces** it, never adds to it, and `watch check` goes to the
@@ -613,10 +645,12 @@ refused if it is anything else, and named with when it was taken.
 |---|---|
 | `0` | unanimous, everything succeeded |
 | `1` | divergence: more than one successful group, **or** nothing left to compare (see below) |
-| `3` | at least one host failed — outranks divergence |
-| `2` | usage error |
+| `3` | at least one host failed (unreachable, timed out, past `--max-output`, a non-zero exit), a `--pull` brought nothing back, or a pushed directory could not be removed — outranks divergence |
+| `2` | usage error, or an output file that could not be written |
+| `130` | interrupted |
 
-Directly usable from cron. `--quiet` only turns off the progress meter on
+`agree hosts`, `agree help` and a `--dry-run` exit `0`. `agree --help`
+lists the same statuses. Directly usable from cron. `--quiet` only turns off the progress meter on
 stderr: the report, the files and the exit status are the same with it.
 
 ## Environment
