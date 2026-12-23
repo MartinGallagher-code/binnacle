@@ -307,6 +307,31 @@ EOF
     assert_status $? 0
 }
 
+t_no_help_line_is_wider_than_80_columns() {
+    # The length check above reads the docstring; this one reads what
+    # --help prints, because the usage block on top of it is argparse's and
+    # is wrapped to the terminal: COLUMNS pins that to 80, the width the
+    # page is written for.  Each tool is asked under both of its names, the
+    # file's and the installed command's, since the usage line's
+    # continuation indent is as wide as the name.
+    local name cmd as wide
+    mkdir -p "$TEST_TMPDIR/installed"
+    for name in why_slow agree logtriage netmesh reachable resolve during \
+                skew binnacle muster manifest dredge rig reckon plumb; do
+        cmd="$TEST_TMPDIR/installed/${name//_/-}"
+        ln -s "$BINNACLE_DIR/$name.py" "$cmd"
+        for as in "$BINNACLE_DIR/$name.py" "$cmd"; do
+            out="$(COLUMNS=80 "$PY" "$as" --help 2>&1)" \
+                || fail "$(basename "$as") --help did not exit 0"
+            # A page that printed nothing would pass a width check.
+            assert_contains "$out" "Full manual: https://"
+            wide="$(printf '%s\n' "$out" | awk -v n="$(basename "$as")" \
+                'length($0) > 80 { printf "%s --help, %d columns: %s\n", n, length($0), $0 }')"
+            assert_eq "$wide" ""
+        done
+    done
+}
+
 t_a_stray_utf8_byte_does_not_lose_the_run() {
     # The floor this package targets is RHEL 8: Python 3.6, often LANG=C,
     # where stdout is ASCII.  One UTF-8 name in a log, a process table, a
@@ -600,6 +625,8 @@ VERBATIM = [
     ("check_brackets", "agree.py", "reachable.py"),
     ("check_brackets", "agree.py", "dredge.py"),
     ("check_brackets", "agree.py", "netmesh.py"),
+    ("check_brackets", "agree.py", "muster.py"),
+    ("check_brackets", "agree.py", "manifest.py"),
     ("expand_token", "agree.py", "reachable.py"),
     ("expand_token", "agree.py", "dredge.py"),
     ("split_commas", "agree.py", "dredge.py"),
@@ -799,6 +826,7 @@ run_test "--fleet-csv is the two flags"         t_fleet_csv_is_the_two_flags_and
 run_test "the tools share one csv header"       t_the_diagnostic_tools_share_one_csv_header
 run_test "every flag appears in --help"         t_every_flag_appears_in_its_tools_help
 run_test "--help is short and links the manual" t_help_is_a_reference_card_not_the_manual
+run_test "no --help line is over 80 columns"   t_no_help_line_is_wider_than_80_columns
 run_test "declared copies have not drifted"     t_declared_copies_have_not_drifted
 run_test "every declared version agrees"        t_every_declared_version_agrees
 run_test "a stray utf8 byte is survivable"      t_a_stray_utf8_byte_does_not_lose_the_run

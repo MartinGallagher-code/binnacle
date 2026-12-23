@@ -79,7 +79,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.17.1"
+VERSION = "0.18.1"
 PROG = os.path.basename(sys.argv[0]) or "logtriage.py"
 
 MAX_BUCKETS = 4096

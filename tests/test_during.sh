@@ -195,10 +195,18 @@ t_an_interrupt_reports_without_waiting_for_the_command() {
     # hostage for as long as it liked.
     # Not the du_ helper: backgrounding a shell function makes $! the
     # subshell, and the signal would go there instead of to the tool.
-    "$PY" "$DU" --interval 0.2 -- sh -c 'trap "" INT; sleep 20' \
+    # shellcheck disable=SC2016  # $1 is the inner sh's, not ours
+    local started_then_sleep='trap "" INT; : > "$1"; exec sleep 20'
+    # The command says when it has been started, so the signal cannot land
+    # on an interpreter still coming up, however slow the machine; the
+    # second after that is five sampling intervals, for the report to have
+    # samples in it.
+    "$PY" "$DU" --interval 0.2 -- \
+        sh -c "$started_then_sleep" sh "$TEST_TMPDIR/cmd-started" \
         > "$TEST_TMPDIR/int.out" 2>&1 &
     local pid=$!
-    sleep 1.2
+    wait_for_file "$TEST_TMPDIR/cmd-started" || { kill -9 "$pid" 2>/dev/null; return 1; }
+    sleep 1
     kill -INT "$pid" 2>/dev/null
     # Bounded wait: the grace period is 2s, so 6 is generous and a hang
     # fails the case instead of stalling the suite.
@@ -222,7 +230,11 @@ t_an_interrupt_reports_without_waiting_for_the_command() {
     assert_contains "$out" "interrupted"
     # The command was not killed, so the report says where it went.
     assert_contains "$out" "still running as pid"
-    pkill -f 'trap "" INT; sleep 20' 2>/dev/null || true
+    # Stopped by the pid the report gives, not by its name: another run of
+    # this suite on the same machine has a command of the same name.
+    left="$(printf '%s\n' "$out" | sed -n 's/.*still running as pid \([0-9][0-9]*\).*/\1/p' | head -1)"
+    [ -n "$left" ] || fail "the report does not say which pid"
+    kill -9 "$left" 2>/dev/null || true
 }
 
 t_a_signalled_command_reports_what_a_shell_would() {
@@ -321,7 +333,74 @@ t_a_window_shorter_than_one_interval_says_so() {
     out="$(du_ --interval 5 -- sh -c 'exit 0' 2>&1)"; rc=$?
     set -e
     assert_contains "$out" "shorter than one"
+    # The message names this cause and no other.
+    assert_contains "$out" "the first sample was due at 5s"
+    assert_contains "$out" "lower --interval"
+    assert_not_contains "$out" "--settle"
+    assert_not_contains "$out" "interrupted"
     assert_status $rc 0
+}
+
+t_a_settle_that_swallows_the_window_is_named_as_the_cause() {
+    # The one message used to blame the interval and say to lower it,
+    # whatever had happened: with --settle longer than the run, lowering
+    # --interval changes nothing.
+    local out rc
+    set +e
+    out="$(du_ --interval 0.2 --settle 5 -- sh -c 'sleep 0.6' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 0
+    assert_contains "$out" "nothing was sampled: --settle 5 swallowed the window"
+    assert_contains "$out" "Shorten --settle, or give the benchmark longer"
+    assert_not_contains "$out" "lower --interval"
+    # A command gone before the first sample, inside --settle: still the
+    # settle, because no interval would have been kept.
+    set +e
+    out="$(du_ --interval 5 --settle 9 -- sh -c 'exit 0' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 0
+    assert_contains "$out" "--settle 9 swallowed the window"
+}
+
+t_an_interval_under_the_floor_is_a_usage_error() {
+    # Two snapshots under 20 ms apart are dropped, so an --interval under
+    # that ran the whole window, sampled nothing and exited 1 with advice
+    # to lower --interval further.
+    local out rc v
+    cd "$TEST_TMPDIR"
+    for v in 0 0.019 -1 nan inf; do
+        set +e
+        out="$(du_ --seconds 0.3 --interval "$v" 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "--interval"
+        assert_contains "$out" "0.02"
+        assert_not_contains "$out" "Traceback"
+    done
+    assert_contains "$(du_ --seconds 0.3 --interval 0 2>&1 || true)" \
+        "--interval 0 is under the floor: the least is 0.02 (20 ms)"
+    # Refused before the command is started, not after it has run.
+    set +e
+    out="$(du_ --interval 0 -- sh -c 'touch ran' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_no_file ran
+    # The environment's default is held to the same floor.
+    set +e
+    out="$(DURING_INTERVAL=0.001 "$PY" "$DU" --seconds 0.3 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "under the floor"
+    # The floor itself is accepted, and samples.
+    out="$(du_ --seconds 0.4 --interval 0.02 --no-procs --quiet)"
+    assert_contains "$out" "VERDICT"
+    # Nothing is sampled with --from-samples, --rules or --explain, so
+    # the interval is not looked at there.
+    during_samples s.csv 30
+    out="$(du_ --from-samples s.csv --interval 0 --quiet)"
+    assert_contains "$out" "VERDICT"
+    assert_contains "$(DURING_INTERVAL=0 "$PY" "$DU" --rules)" "NOT_BOUND"
+    assert_contains "$(du_ --help)" "seconds between samples, 0.02 at the least"
 }
 
 t_a_short_window_still_reports_a_command_that_failed() {
@@ -338,15 +417,18 @@ t_a_short_window_still_reports_a_command_that_failed() {
 t_a_window_with_nothing_sampled_and_no_command_exits_1() {
     # With no command there is no status to pass through, so a window
     # that left no sample is the one case that exits 1. --help names the
-    # ways to get there, and each is produced here: a --settle that
-    # swallows the window, and an interrupt before the first sample. An
+    # ways to get there, each is produced here, and the message names the
+    # one it was: a --settle that swallows the window, an interrupt
+    # before the first sample, and an interrupt inside --settle. An
     # interrupt after samples exist ends the window and reports, exit 0.
     local out rc
     set +e
     out="$(du_ --seconds 0.4 --interval 0.2 --settle 5 2>&1)"; rc=$?
     set -e
     assert_status $rc 1
-    assert_contains "$out" "nothing was sampled"
+    assert_contains "$out" "nothing was sampled: --settle 5 swallowed the window"
+    assert_contains "$out" "Shorten --settle, or give the window longer"
+    assert_not_contains "$out" "lower --interval"
     assert_not_contains "$out" "VERDICT"
     # --exit-code has no finding to speak for either.
     set +e
@@ -355,33 +437,315 @@ t_a_window_with_nothing_sampled_and_no_command_exits_1() {
     set -e
     assert_status $rc 1
     # The signal comes from Python: a bash background job starts with
-    # SIGINT ignored.
-    out="$("$PY" - "$DU" <<'EOF'
-import signal, subprocess, sys, time
+    # SIGINT ignored. Nothing here sleeps and hopes: /proc/stat is a FIFO,
+    # which the sampler opens once per snapshot and only after its SIGINT
+    # handler is in place, so a writer that got through has counted one
+    # snapshot exactly, however slow the machine is.
+    mkdir -p "$TEST_TMPDIR/proc"
+    printf 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n' \
+        > "$TEST_TMPDIR/proc/meminfo"
+    mkfifo "$TEST_TMPDIR/proc/stat"
+    out="$("$PY" - "$DU" "$TEST_TMPDIR/proc" <<'EOF'
+import errno, os, signal, subprocess, sys, time
 
-def run(interval, wait):
+FIFO = os.path.join(sys.argv[2], "stat")
+STAT = (b"cpu  100 0 20 500 5 0 2 10 0 0\ncpu0 100 0 20 500 5 0 2 10 0 0\n"
+        b"ctxt 100\nprocesses 5\nprocs_running 1\nprocs_blocked 0\n")
+
+
+def reader(end):
+    """A write end, once the sampler has the FIFO open; None at `end`."""
+    while time.time() < end:
+        try:
+            return os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+        time.sleep(0.01)
+    return None
+
+
+def snapshots(n, end):
+    """Feed n snapshots, each a separate open by the sampler."""
+    for _ in range(n):
+        fd = reader(end)
+        if fd is None:
+            return False
+        os.write(fd, STAT)
+        os.close(fd)
+        # ...and wait for that reader to go before counting another.
+        while time.time() < end:
+            try:
+                os.close(os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                break
+            time.sleep(0.005)
+    return True
+
+
+def run(snaps, *flags):
     p = subprocess.Popen([sys.executable, sys.argv[1], "--seconds", "60",
-                          "--interval", interval, "--no-procs"],
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    time.sleep(wait)
-    p.send_signal(signal.SIGINT)
-    try:
-        out, err = p.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
+                          "--no-procs", "--proc-root", sys.argv[2],
+                          "--sys-root", os.path.join(sys.argv[2], "nosys")]
+                         + list(flags),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    end = time.time() + 30
+    if not snapshots(snaps, end):
         p.kill()
-        return "never", ""
-    return p.returncode, (out + err).decode("utf-8", "replace")
+        return "never read /proc/stat", p.communicate()[0].decode()
+    p.send_signal(signal.SIGINT)
+    # A snapshot already under way when the signal lands still has to be
+    # fed, or it would wait on the FIFO for good.
+    while p.poll() is None and time.time() < end:
+        try:
+            fd = os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, STAT)
+            os.close(fd)
+        except OSError:
+            pass
+        time.sleep(0.01)
+    if p.poll() is None:
+        p.kill()
+        return "never", p.communicate()[0].decode()
+    return p.returncode, p.communicate()[0].decode("utf-8", "replace")
 
-rc, said = run("30", 1.5)
-print("before=%s %s" % (rc, "nothing was sampled" in said))
-rc, said = run("0.2", 2.0)
+rc, said = run(1, "--interval", "30")
+print("before=%s %s" % (rc, "nothing was sampled: interrupted" in said
+                        and "before the first sample" in said
+                        and "--interval is 30s" in said
+                        and "--settle" not in said), said)
+rc, said = run(3, "--interval", "0.2", "--settle", "50")
+print("settling=%s %s" % (rc, "nothing was sampled: interrupted" in said
+                          and "inside the --settle 50" in said
+                          and "lower --interval" not in said), said)
+rc, said = run(3, "--interval", "0.2")
 print("after=%s %s" % (rc, "VERDICT" in said and "interrupted" in said))
 EOF
 )"
     assert_contains "$out" "before=1 True"
+    assert_contains "$out" "settling=1 True"
     assert_contains "$out" "after=0 True"
     out="$(du_ --help)"
-    assert_contains "$out" "  1    nothing was sampled: --settle, Ctrl-C or an --interval under"
+    assert_contains "$out" "  1    nothing was sampled: --settle swallowed the window, or Ctrl-C"
+    assert_contains "$out" "  2    usage error (an --interval under 0.02 is one)"
+}
+
+# A /proc for --proc-root that says how it is mounted, as a real one does
+# in self/mountinfo, with one process in it: this user's own, and idle.
+#   hidden_proc DIR OPTIONS [CAPEFF]
+hidden_proc() {
+    local root="$1" opts="$2" cap="${3:-0000000000000000}"
+    mkdir -p "$root/self" "$root/4242"
+    printf 'cpu  100 0 20 500 5 0 2 10 0 0\ncpu0 100 0 20 500 5 0 2 10 0 0\nctxt 100\nprocesses 5\nprocs_running 1\nprocs_blocked 0\n' \
+        > "$root/stat"
+    printf 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\n' > "$root/meminfo"
+    printf '4242 (mine) S 1 4242 4242 0 -1 4194304 10 0 0 0 7 3 0 0 20 0 1 0 100 1000 10\n' \
+        > "$root/4242/stat"
+    printf 'Name:\tpython3\nCapEff:\t%s\n' "$cap" > "$root/self/status"
+    printf '22 1 0:21 / /proc rw,nosuid - proc proc rw\n83 57 0:42 / %s rw,relatime - proc proc %s\n' \
+        "$(cd "$root" && pwd -P)" "$opts" > "$root/self/mountinfo"
+}
+
+# What the sampler makes of that mount: 1 hidden, 0 not, None unknown.
+hidden_says() {
+    "$PY" - "$DU" "$1" <<'EOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("du", sys.argv[1])
+du = importlib.util.module_from_spec(spec); spec.loader.exec_module(du)
+du.PROC = sys.argv[2]
+print(du.procs_hidden())
+EOF
+}
+
+t_a_proc_that_hides_other_users_is_not_a_clean_pass() {
+    # On a /proc mounted hidepid=2 another user's process is not listed at
+    # all. The sampler found nobody, wrote top_cpu_pct 0, and INTRUDER
+    # passed, on a run that could not have seen it if something had.
+    local p="$TEST_TMPDIR/proc" out
+    # A group this user is not in: the mount's gid= group is exempt.
+    hidden_proc "$p" "rw,gid=987654321,hidepid=invisible"
+    cd "$TEST_TMPDIR"
+    du_ --seconds 0.7 --interval 0.2 --proc-root "$p" --sys-root nosys \
+        --samples hid.csv --json hid.json --all --no-timeline > hid.txt
+    out="$(cat hid.txt)"
+    assert_contains "$out" "skipped   something else ran"
+    assert_contains "$out" "other users' processes could not be seen"
+    assert_contains "$out" "hidepid"
+    assert_eq "$("$PY" -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+why = [s["reason"] for s in d["skipped"] if s["rule_id"] == "INTRUDER"]
+print(len(why), "hidepid" in (why or [""])[0], d["summary"]["run.procs_hidden"],
+      [f["rule_id"] for f in d["findings"]].count("INTRUDER"))' hid.json)" \
+        "1 True True 0"
+    # The series carries the fact, so re-analysing it says the same.
+    assert_eq "$("$PY" -c '
+import csv, sys
+print(sorted(set(r["procs_hidden"] for r in csv.DictReader(open(sys.argv[1])))))' \
+        hid.csv)" "['1']"
+    out="$(du_ --from-samples hid.csv --all)"
+    assert_contains "$out" "skipped   something else ran"
+    assert_contains "$out" "hidepid"
+    # The same directory mounted without hidepid: sampled, nobody found,
+    # and that is a pass.
+    hidden_proc "$p" "rw"
+    du_ --seconds 0.7 --interval 0.2 --proc-root "$p" --sys-root nosys \
+        --samples seen.csv --json seen.json --quiet >/dev/null
+    assert_eq "$("$PY" -c '
+import csv, json, sys
+d = json.load(open(sys.argv[1]))
+print([s["rule_id"] for s in d["skipped"]].count("INTRUDER"),
+      d["summary"]["run.procs_hidden"],
+      sorted(set(r["procs_hidden"] for r in csv.DictReader(open(sys.argv[2])))))' \
+        seen.json seen.csv)" "0 False ['0']"
+    # --no-procs looks at no process, so it has nothing to say about the
+    # mount: the column is blank and the skip is the one it always was.
+    hidden_proc "$p" "rw,gid=987654321,hidepid=invisible"
+    du_ --seconds 0.7 --interval 0.2 --proc-root "$p" --sys-root nosys \
+        --no-procs --samples off.csv --all > off.txt
+    assert_contains "$(cat off.txt)" "no process was sampled"
+    assert_not_contains "$(cat off.txt)" "hidepid"
+}
+
+t_a_hidden_proc_still_names_one_of_your_own() {
+    # Hidden is not blind: this user's own processes are still listed, and
+    # one that stands out is still a finding. Only "found nobody" stops
+    # being a pass. A series from before the column existed has it blank,
+    # and reads as it always did.
+    cd "$TEST_TMPDIR"
+    "$PY" - "$DU" <<'EOF'
+import csv, importlib.util, sys
+spec = importlib.util.spec_from_file_location("du", sys.argv[1])
+du = importlib.util.module_from_spec(spec); spec.loader.exec_module(du)
+
+
+def series(path, hidden, busy):
+    with open(path, "w") as fh:
+        w = csv.DictWriter(fh, fieldnames=du.SAMPLE_FIELDS, restval="",
+                           lineterminator="\n")
+        w.writeheader()
+        for i in range(30):
+            row = {"host": "box", "ts": 1000 + i, "elapsed_s": i + 1,
+                   "cpu_busy_pct": "90.0", "cpu_max_core_pct": "95.0",
+                   "cpu_cores": 8, "top_cpu_pct": "0.000",
+                   "procs_hidden": hidden}
+            if busy and 15 <= i < 18:
+                row["top_comm"], row["top_cpu_pct"] = "backup", "70.000"
+            elif busy is None:
+                # Something of this user's, never enough to be a finding.
+                row["top_comm"], row["top_cpu_pct"] = "sshd", "3.000"
+            w.writerow(row)
+
+series("mine.csv", 1, True)
+series("quiet.csv", 1, None)
+series("open.csv", 0, None)
+series("old.csv", "", None)
+EOF
+    out="$(du_ --from-samples mine.csv --all)"
+    assert_contains "$out" "backup took 70% CPU"
+    assert_not_contains "$out" "skipped   something else ran"
+    out="$(du_ --from-samples quiet.csv --all)"
+    assert_contains "$out" "skipped   something else ran"
+    assert_contains "$out" "hidepid"
+    for f in open.csv old.csv; do
+        out="$(du_ --from-samples "$f" --all)"
+        assert_not_contains "$out" "skipped   something else ran"
+        assert_not_contains "$out" "hidepid"
+    done
+}
+
+t_hidden_is_read_from_the_mount_not_guessed_from_the_pid_list() {
+    # Every way this could cry wolf, or stay quiet, on one page. The
+    # fixture lists one process, this user's, and no pid 1: the ordinary
+    # look of a container that runs everything as one user, and of a
+    # hidepid mount seen from outside the exempt group.
+    local p="$TEST_TMPDIR/proc" full=000001ffffffffff
+    # Not a procfs this process can identify: nothing is claimed.
+    mkdir -p "$p"
+    assert_eq "$(hidden_says "$p")" "None"
+    # An ordinary mount, with or without the option spelt out.
+    hidden_proc "$p" "rw";                     assert_eq "$(hidden_says "$p")" "0"
+    hidden_proc "$p" "rw,hidepid=0";           assert_eq "$(hidden_says "$p")" "0"
+    hidden_proc "$p" "rw,hidepid=off";         assert_eq "$(hidden_says "$p")" "0"
+    # Each spelling of each level, as old kernels and new ones print them.
+    local mode
+    for mode in 1 2 4 noaccess invisible ptraceable; do
+        hidden_proc "$p" "rw,gid=987654321,hidepid=$mode"
+        assert_eq "$(hidden_says "$p")" "1"
+    done
+    # The mount's gid= group is exempt...
+    hidden_proc "$p" "rw,gid=$(id -g),hidepid=2"
+    assert_eq "$(hidden_says "$p")" "0"
+    # ...but not under hidepid=4, which asks only what could be ptraced.
+    hidden_proc "$p" "rw,gid=$(id -g),hidepid=4"
+    assert_eq "$(hidden_says "$p")" "1"
+    # CAP_SYS_PTRACE is exempt where it reaches pid 1, and proves nothing
+    # where it does not (a user namespace's capabilities stop at its edge).
+    hidden_proc "$p" "rw,gid=987654321,hidepid=2" "$full"
+    assert_eq "$(hidden_says "$p")" "1"
+    mkdir -p "$p/1"
+    printf '1 (init) S 0 1 1 0 -1 4194560 10 0 0 0 7 3 0 0 20 0 1 0 100 1000 10\n' \
+        > "$p/1/stat"
+    assert_eq "$(hidden_says "$p")" "0"
+    # A pid 1 that can be read, and is this user's, without the
+    # capability: a pid namespace of one's own, where "pid 1 is listed"
+    # says nothing about anybody else. Still hidden.
+    hidden_proc "$p" "rw,gid=987654321,hidepid=2"
+    assert_eq "$(hidden_says "$p")" "1"
+    # Some other procfs mounted hidepid is not this one.
+    printf '83 57 0:42 / /somewhere/else rw - proc proc rw,hidepid=2\n' \
+        > "$p/self/mountinfo"
+    assert_eq "$(hidden_says "$p")" "None"
+    # A mount point with a space in it is written with an octal escape.
+    local sp="$TEST_TMPDIR/a b"
+    hidden_proc "$sp" "rw,gid=987654321,hidepid=2"
+    "$PY" - "$sp/self/mountinfo" <<'EOF'
+import sys
+text = open(sys.argv[1]).read().replace("a b", "a\\040b")
+open(sys.argv[1], "w").write(text)
+EOF
+    assert_eq "$(hidden_says "$sp")" "1"
+}
+
+t_a_real_hidepid_mount_is_reported_and_an_ordinary_one_is_not() {
+    # The same question asked of the kernel rather than of a fixture: a
+    # second procfs mounted in a mount namespace of its own, read through
+    # --proc-root by a user with no capability and no group. Needs root
+    # and a kernel that lets it mount; anywhere else the fixtures above
+    # are the test.
+    local mnt="$TEST_TMPDIR/hp" sh="$TEST_TMPDIR/mounted.sh" out
+    local as=(setpriv --reuid 65534 --regid 65534 --clear-groups)
+    [ "$(id -u)" -eq 0 ] || return 0
+    command -v unshare >/dev/null || return 0
+    command -v setpriv >/dev/null || return 0
+    mkdir -p "$mnt"
+    chmod 755 "$TEST_TMPDIR" "$mnt"
+    # mounted.sh OPTIONS COMMAND...: mount it, then run the command on it.
+    cat > "$sh" <<EOF
+mount -t proc -o "\$1" proc "$mnt" || exit 9
+shift
+[ \$# -gt 0 ] || exit 0
+exec "\$@" --proc-root "$mnt" --seconds 0.7 --interval 0.2 --all --no-timeline
+EOF
+    unshare -m sh "$sh" hidepid=2 2>/dev/null || return 0
+    "${as[@]}" "$PY" "$DU" --version >/dev/null 2>&1 || return 0
+    "${as[@]}" test -x "$mnt" || return 0
+    out="$(unshare -m sh "$sh" hidepid=2 "${as[@]}" "$PY" "$DU")"
+    assert_contains "$out" "skipped   something else ran"
+    assert_contains "$out" "hidepid"
+    out="$(unshare -m sh "$sh" hidepid=1 "${as[@]}" "$PY" "$DU")"
+    assert_contains "$out" "skipped   something else ran"
+    # The same user, exempted by the mount's gid=, sees everybody.
+    out="$(unshare -m sh "$sh" hidepid=2,gid=65534 "${as[@]}" "$PY" "$DU")"
+    assert_not_contains "$out" "skipped   something else ran"
+    # Root is in group 0, which a mount with no gid= exempts.
+    out="$(unshare -m sh "$sh" hidepid=2 "$PY" "$DU")"
+    assert_not_contains "$out" "skipped   something else ran"
+    # And an ordinary mount hides nothing from anybody.
+    out="$(unshare -m sh "$sh" hidepid=0 "${as[@]}" "$PY" "$DU")"
+    assert_contains "$out" "VERDICT"
+    assert_not_contains "$out" "skipped   something else ran"
+    assert_not_contains "$out" "hidepid"
 }
 
 t_asking_for_neither_a_command_nor_a_window_is_a_usage_error() {
@@ -962,7 +1326,13 @@ run_test "a series with no hostname says ?"   t_a_series_without_a_hostname_says
 run_test "the series reads back in"            t_the_series_written_out_reads_back_in
 run_test "a too-short window says so"          t_a_window_shorter_than_one_interval_says_so
 run_test "a short window keeps the failure"    t_a_short_window_still_reports_a_command_that_failed
+run_test "a swallowing --settle is named"      t_a_settle_that_swallows_the_window_is_named_as_the_cause
+run_test "an interval under the floor: exit 2" t_an_interval_under_the_floor_is_a_usage_error
 run_test "nothing sampled, no command: exit 1" t_a_window_with_nothing_sampled_and_no_command_exits_1
+run_test "a /proc that hides is not a pass"    t_a_proc_that_hides_other_users_is_not_a_clean_pass
+run_test "a hidden /proc names your own"      t_a_hidden_proc_still_names_one_of_your_own
+run_test "hidden is read from the mount"      t_hidden_is_read_from_the_mount_not_guessed_from_the_pid_list
+run_test "a real hidepid mount, and a plain one" t_a_real_hidepid_mount_is_reported_and_an_ordinary_one_is_not
 run_test "neither command nor window errors"   t_asking_for_neither_a_command_nor_a_window_is_a_usage_error
 run_test "a foreign csv is refused"           t_a_foreign_csv_is_not_a_quiet_healthy_run
 run_test "softirq pinning is not an idle box"  t_a_box_pinned_in_softirq_is_not_an_idle_box

@@ -4,6 +4,7 @@
 #   run_test NAME BODY      run one case in a subshell with a fresh temp dir
 #   assert_eq/contains/not_contains/status/file_exists/no_file/between
 #   fail MSG                fail a case with a reason, for what no assert_ covers
+#   wait_for_file FILE [TEXT]   until FILE is there (and holds TEXT), or fail
 #   install_fake_ssh        an ssh+scp pair that run "remote" commands locally
 #                           (FAKE_SSH_DETACH=1: apart from the client, as
 #                           OpenSSH runs them)
@@ -153,6 +154,24 @@ import sys
 v, lo, hi = (float(x) for x in sys.argv[1:4])
 sys.exit(0 if lo <= v <= hi else 1)
 EOF
+}
+
+# wait_for_file FILE [TEXT] -- until FILE exists and, given TEXT, holds it;
+# fails after 30 s.  For a case that has to act once a tool has got
+# somewhere: it waits for a sign the tool gives -- a pid file, a line of
+# its log, a file a shim writes -- and never sleeps a guessed interval,
+# which a loaded machine outlasts.
+wait_for_file() {
+    local i=0
+    while [ "$i" -lt 300 ]; do
+        if [ -e "$1" ]; then
+            [ $# -lt 2 ] && return 0
+            grep -qF -- "$2" "$1" 2>/dev/null && return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    _fail "waited 30 s for ${2:+\"$2\" in }$1"
 }
 
 # -- fake ssh / scp ---------------------------------------------------------
@@ -951,7 +970,9 @@ EOF
 #     10:90      step change at the halfway point
 #     a,b,c      an explicit list, cycled to COUNT
 # Defaults describe an idle but healthy box, so a case states only the
-# series it is about.
+# series it is about.  The columns are the sampler's own, in its order;
+# procs_hidden is blank unless a case sets it, which is what the sampler
+# writes where it did not check.
 during_samples() {
     local path="$1" count="$2"; shift 2
     "$PY" - "$path" "$count" "$@" <<'EOF'
@@ -966,7 +987,7 @@ FIELDS = ["host", "ts", "elapsed_s", "cpu_busy_pct", "cpu_sys_pct",
           "cg_throttled_pct", "cpu_ghz", "softirq_max_core_pct",
           "softnet_drop_per_s", "time_squeeze_per_s",
           "net_rx_missed_per_s", "net_cc", "net_rmem_max_kb", "net_numa",
-          "top_comm", "top_cpu_pct"]
+          "top_comm", "top_cpu_pct", "procs_hidden"]
 base = {"host": "testbox", "ts": 1786741765, "cpu_busy_pct": 5.0,
         "cpu_sys_pct": 1.0, "cpu_iowait_pct": 0.2, "cpu_steal_pct": 0.0,
         "cpu_max_core_pct": 8.0, "cpu_cores": 8, "runnable": 1, "blocked": 0,

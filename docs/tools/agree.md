@@ -366,19 +366,43 @@ service names behind one address wants. [`reachable`](reachable.md) and
 that does not: there an address is a member of the mesh, and it
 [refuses the token](netmesh.md#the-host-list-gen-reads).
 
+`agree` takes it, and says what it has been handed. When two or more names
+in the list are one address, however each was written, one line on stderr
+names them before any host is contacted:
+
+```text
+[agree] 2 names are one address (10.20.1.9 is vip1, vip2): a machine answers once under each of its names, and agrees with itself
+```
+
+It is not a finding. The grouping and the exit status are what they were,
+and the line is in no report, CSV or JSON, so stdout still carries only the
+document it was asked for; `--quiet` does not silence it, and `agree hosts`
+says it too. Addresses are compared as written, with their ports, ignoring
+case: one address on two ports is two places, and two names that only DNS
+knows to be one machine are not caught, because nothing is looked up.
+
 A range may carry letters in front of its numbers, `rack[a01-a04]`, when
 both ends carry the same ones; `rack[a01-b04]` is not one range and is
 refused. Brackets that do not pair, `app[1-2]=10.0.0.[1-2`, are refused by
 name with exit status 2 as well, rather than read as text: the half-written
-range used to become the address of every host in the token.
+range used to become the address of every host in the token. So are brackets
+with nothing between them, `app[]`, which used to be a host of that name.
 
 A host written twice is one host: the second mention is dropped and the
 order is that of the first. A name written at two different addresses, or
 at one address on two ports, is not: `-S app01=10.0.0.1,app01=10.0.0.2` is
 refused by name with exit status 2, because one name is one machine in the
 report and keeping the first address, as `agree` once did, left the other
-machine out of the check without a word. ([`dredge`](dredge.md) refuses any
-name given twice, since the name is what keeps its files apart.)
+machine out of the check without a word.
+
+The other tools that read this list each have their own rule for a host
+written twice, and each for its own reason. Here a second identical mention
+changes nothing about what is compared, so it is dropped.
+[`dredge`](dredge.md#the-directory) refuses any name given twice,
+identical or not (`-S web01,web01` exits 2), since the name is what keeps
+one host's files apart from another's. [`reachable`](reachable.md) probes
+it once and keeps both lines, because the list it writes back is the list
+it was given, and `netmesh gen` refuses a host listed twice.
 
 `AGREE_SERVERS` is the fleet when the command line names none. `--servers`
 or `-S` **replaces** it, never adds to it, and `watch check` goes to the

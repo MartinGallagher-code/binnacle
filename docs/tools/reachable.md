@@ -182,11 +182,16 @@ is one member of the mesh). A range may carry letters in front of its
 numbers, `rack[a01-a04]`, when both ends carry the same ones. Brackets that
 do not pair, `app[1-2]=10.20.1.[1-2`, are refused by name with exit status
 2, before anything is probed or written, rather than probed as the address
-`10.20.1.[1-2`.
+`10.20.1.[1-2`. So are brackets with nothing between them, `app[]`, rather
+than probed as a host of that name.
 
 Every entry is probed and judged on its own line, so a name written at two
-addresses is two entries and two checks. [`agree`](agree.md#host-lists)
-refuses such a list, and [`dredge`](dredge.md) any name given twice.
+addresses is two entries and two checks. A host written twice the same way
+is probed once and counted once, and both of its lines are kept and given
+that one verdict: the list that comes out is the list that went in.
+[`agree`](agree.md#host-lists) refuses a name at two addresses and drops a
+second identical mention; [`dredge`](dredge.md) refuses any name given
+twice.
 
 ## Writing safely
 

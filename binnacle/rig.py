@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
-"""rig.py -- run a command with its settings kept in a file, asking for any left blank.
+"""rig.py -- run a command with settings kept in a file, asking for any left blank.
 
 Usage: rig app.conf -- mytool                mytool --jobs 20 --verbose
        rig app.conf -- ssh {host} uptime     a setting where {host} says
@@ -63,7 +63,7 @@ import shutil
 import subprocess
 import sys
 
-VERSION = "0.17.1"
+VERSION = "0.18.1"
 PROG = os.path.basename(sys.argv[0]) or "rig.py"
 
 # What a name may be: the dashes are optional and say how the flag is

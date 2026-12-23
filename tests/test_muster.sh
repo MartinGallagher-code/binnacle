@@ -96,6 +96,40 @@ t_a_space_inside_a_range_is_refused_not_half_expanded() {
     assert_no_file "muster.csv"
 }
 
+t_brackets_that_do_not_pair_or_hold_nothing_are_not_added() {
+    # As many [ as ] is not the same as paired: 'web]1-2[' went into the
+    # pool as an item of that name, 'a[1-2]]b[' as two, and 'web[]' as
+    # one.  Refused by name, exit 2, as the host-list tools refuse them.
+    cd "$TEST_TMPDIR"
+    for spec in 'web]1-2[' 'a[1-2]]b[' 'web[[1-2]]'; do
+        set +e
+        out="$(mu add "web01,$spec" 2>&1)"; rc=$?
+        set -e
+        assert_status $rc 2
+        assert_contains "$out" "bad brackets in host token '$spec'"
+    done
+    set +e
+    out="$(mu add 'web[]' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_contains "$out" "empty brackets in host token 'web[]'"
+    printf 'web01\nweb[]\n' > list.txt
+    set +e
+    out="$(mu add list.txt 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 2
+    assert_no_file "muster.csv"
+    # Brackets that pair are untouched: a range, and an address in its own.
+    mu add 'web[01-02]' '[::1]:22' >/dev/null 2>&1
+    assert_eq "$(mu list --state any | tail -n +2 | wc -l | tr -d ' ')" "3"
+    # A ticket or --item only names what the pool holds: a name it does
+    # not hold is unknown, exit 1, as any other is.
+    set +e
+    out="$(mu take --item 'web]1[' 2>&1)"; rc=$?
+    set -e
+    assert_status $rc 1
+}
+
 t_item_flags_take_a_delimited_list_too() {
     cd "$TEST_TMPDIR"
     mu add 'srv[01-06]' >/dev/null 2>&1
@@ -571,19 +605,49 @@ t_an_interrupt_exits_130_and_leaves_the_pool_alone() {
     # stderr, and neither the lock (which is not ours) nor the pool is
     # touched. --help has to list the status it exits with. The signal is
     # sent from Python because a bash background job starts with SIGINT
-    # ignored.
+    # ignored -- as does everything under one, this suite included when it
+    # is run in the background, so muster is started with the signal put
+    # back to its default.
+    #
+    # It is sent once muster is waiting, and muster waiting for a lock
+    # says nothing and writes nothing.  The one thing it does is sleep
+    # between tries, so its interpreter is given a time.sleep that leaves
+    # a file the first time it is called (a sitecustomize, on PYTHONPATH):
+    # the sign is muster's own first wait, not a guess at when it comes.
     cd "$TEST_TMPDIR"
     mu add 'web[01-02]' >/dev/null 2>&1
     printf 'someone-alive 00000000\n%s\n' "$(date +%s)" > muster.csv.lock
     cp muster.csv before.csv
     cp muster.csv.lock before.lock
-    out="$("$PY" - "$MU" <<'EOF'
-import signal, subprocess, sys, time
+    mkdir sign
+    cat > sign/sitecustomize.py <<'EOF'
+import os, time
 
+_sleep = time.sleep
+
+
+def _sleep_and_say(seconds):
+    with open(os.environ["MUSTER_WAITING"], "w"):
+        pass
+    _sleep(seconds)
+
+
+time.sleep = _sleep_and_say
+EOF
+    out="$("$PY" - "$MU" <<'EOF'
+import os, signal, subprocess, sys, time
+
+env = dict(os.environ, PYTHONPATH=os.path.abspath("sign"),
+           MUSTER_WAITING=os.path.abspath("waiting"))
 p = subprocess.Popen([sys.executable, sys.argv[1], "take", "1",
-                      "--lock-timeout", "60", "--stale-lock", "3600"],
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-time.sleep(1)
+                      "--lock-timeout", "120", "--stale-lock", "3600"],
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                     preexec_fn=lambda: signal.signal(signal.SIGINT,
+                                                      signal.SIG_DFL))
+deadline = time.time() + 60
+while not os.path.exists("waiting") and time.time() < deadline:
+    time.sleep(0.05)
+print("waiting=%d" % os.path.exists("waiting"))
 p.send_signal(signal.SIGINT)
 try:
     out, err = p.communicate(timeout=30)
@@ -595,6 +659,7 @@ except subprocess.TimeoutExpired:
     print("rc=never")
 EOF
 )"
+    assert_contains "$out" "waiting=1"
     assert_contains "$out" "rc=130"
     assert_contains "$out" "out=b''"
     assert_contains "$out" "interrupted"
@@ -793,6 +858,7 @@ run_test "a normal ticket path still works"  t_a_normal_ticket_path_still_works
 run_test "space, comma or newline delimits"  t_items_may_be_delimited_by_space_comma_or_newline
 run_test "a comma in a range is the range's" t_a_comma_inside_a_range_still_belongs_to_the_range
 run_test "a space in a range is refused"     t_a_space_inside_a_range_is_refused_not_half_expanded
+run_test "bad brackets are not added"        t_brackets_that_do_not_pair_or_hold_nothing_are_not_added
 run_test "--item takes a delimited list"     t_item_flags_take_a_delimited_list_too
 run_test "a malformed duration is refused"    t_a_malformed_duration_is_refused_not_a_traceback
 run_test "shared flags work before the verb" t_the_shared_flags_work_before_the_verb_too

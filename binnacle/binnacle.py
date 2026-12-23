@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Martin J. Gallagher
 """binnacle.py -- what is in this binnacle, and how to drive it.
 
-Usage: binnacle                    the instruments installed here, and their versions
+Usage: binnacle                    the installed instruments and their versions
        binnacle list               the same table
        binnacle help               every instrument's --help, in one page
        binnacle help TOOL          just that one
@@ -40,7 +40,7 @@ import io
 import os
 import sys
 
-VERSION = "0.17.1"
+VERSION = "0.18.1"
 PROG = os.path.basename(sys.argv[0]) or "binnacle.py"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
