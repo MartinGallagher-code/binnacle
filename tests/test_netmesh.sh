@@ -90,9 +90,23 @@ t_an_interrupted_selftest_stops_its_agents() {
 import os, signal, subprocess, sys, time
 
 def agents():
-    ps = subprocess.check_output(["ps", "-eo", "pid=,args="])
-    return [line for line in ps.decode("utf-8", "replace").splitlines()
-            if " agent --mesh " + os.environ["TEST_TMPDIR"] in line]
+    # /proc where there is one: a slim container has no ps.
+    want = " agent --mesh " + os.environ["TEST_TMPDIR"]
+    lines = []
+    if os.path.isdir("/proc/self"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    args = f.read().replace(b"\0", b" ")
+            except (IOError, OSError):
+                continue
+            lines.append(" " + args.decode("utf-8", "replace"))
+    else:
+        ps = subprocess.check_output(["ps", "-eo", "pid=,args="])
+        lines = ps.decode("utf-8", "replace").splitlines()
+    return [line for line in lines if want in line]
 
 p = subprocess.Popen([sys.executable, sys.argv[1], "selftest", "--for", "60",
                       "--port", "5414"],
