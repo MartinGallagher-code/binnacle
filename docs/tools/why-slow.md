@@ -103,7 +103,7 @@ ID` prints one.
 | `CPU_SATURATED` | load/core ≥ 1.5, busy ≥ 85%, iowait < 15% | real compute demand, not a queue behind something else |
 | `CPU_STEAL` | steal ≥ 5% | the hypervisor took your CPU; nothing in the guest can fix it |
 | `PSI_CPU` | `psi.cpu.some10` ≥ 20% | counts real contention, unlike load average |
-| `IO_STALL` | `psi.io.full10` ≥ 10% | *everything* stopped on I/O, not just one process |
+| `IO_STALL` | `psi.io.full10` ≥ 10% (critical), or `psi.io.some10` ≥ 20% (a warning) | *everything* stopped on I/O, not just one process |
 | `DISK_SATURATED` | util ≥ 90% and await ≥ 20 ms | a device at its physical limit |
 | `MEM_EXHAUSTED` | MemAvailable ≤ 10% | the honest memory figure, unlike "free" |
 | `SWAP_THRASH` | ≥ 1000 pg/s in+out | why *everything* is slow, including idle processes |

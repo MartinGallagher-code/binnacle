@@ -40,7 +40,7 @@ import io
 import os
 import sys
 
-VERSION = "0.18.0"
+VERSION = "0.18.1"
 PROG = os.path.basename(sys.argv[0]) or "binnacle.py"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
