@@ -346,6 +346,14 @@ loaded one can share a file.
 | `doctor` | ssh, the remote python, ping, tracepath, fd limits, and whether `--remote-dir` can be used |
 | `selftest` | two agents on loopback: no ssh, no second host, no privileges |
 
+`selftest` fails when a pair gets no replies, when its RTT is not one
+loopback could have, or when it loses more than 5% of its probes. It judges
+what `summarize` does, the report intervals both agents were running for, and
+says what it left out: one agent is always up a moment before the other, and
+the probes it sent into that moment are not loss. A run too short to have
+such an interval, a second or two, counts every probe, and says so when it
+fails.
+
 `--dry-run` prints every ssh and scp command a verb would run, one per line
 under the host it is for, and runs none of them. `start`, `check` and `run`
 then say that no agent was started rather than counting agents that are not

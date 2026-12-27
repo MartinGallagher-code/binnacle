@@ -93,7 +93,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.18.1"
+VERSION = "0.18.2"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -3171,6 +3171,23 @@ def window_rows(rows):
     return kept, trim
 
 
+def steady_pairs(rows):
+    """What summarize and selftest judge by: the pairs of the rows written
+    while every agent was running.
+
+    Returns (rows, trim, spans, build_pairs()): window_rows() of `rows`,
+    and host_spans() of the whole report.  A host with nothing left in the
+    window has no rx row in it either: its pairs have no forward/return
+    split, as for a host with no report, rather than every probe to it
+    read as lost on the way out.
+    """
+    spans = host_spans(rows)
+    rows, trim = window_rows(rows)
+    return rows, trim, spans, build_pairs(rows, dict(
+        (h, v) for h, v in spans.items()
+        if not trim or h not in trim["without"]))
+
+
 def trim_note(trim):
     """What window_rows left out, in words, or ''."""
     if not trim or trim["whole"]:
@@ -4137,14 +4154,7 @@ def cmd_summarize(args, mesh=None, fleet=None):
     # the longest report runs, by its own host's clock -- from one host's
     # first stamp to another's last would add however far apart their
     # clocks are -- and the notes under it say what was left out.
-    spans = host_spans(rows)
-    rows, trim = window_rows(rows)
-    # A host with nothing left in the window has no rx row in it either:
-    # its pairs have no forward/return split, as for a host with no report,
-    # rather than every probe to it read as lost on the way out.
-    pairs, hosts, cpu = build_pairs(rows, dict(
-        (h, v) for h, v in spans.items()
-        if not trim or h not in trim["without"]))
+    rows, trim, spans, (pairs, hosts, cpu) = steady_pairs(rows)
     if not pairs:
         die("reports contain no probe rows", 1)
 
@@ -5359,13 +5369,16 @@ def cmd_selftest(args):
         mesh_path = os.path.join(workdir, MESH_NAME)
         write_mesh(mesh_path, hosts, addrs, ports, set(), rate, cfg)
 
+        # Eight report intervals to the run, and none over a second: what
+        # is judged below is the intervals both agents were running for,
+        # and a run of two or three has none.
         secs = args.for_secs
         for h in hosts:
             d = os.path.join(workdir, h)
             os.makedirs(d, exist_ok=True)
             cmd = [sys.executable, _agent_source(), "agent",
                    "--mesh", mesh_path, "--host", h, "--dir", d,
-                   "--interval", "%g" % min(secs, 2.0),
+                   "--interval", "%g" % min(secs / 8.0, 1.0),
                    "--duration", "%g" % secs, "--bind", "127.0.0.1"]
             procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT,
@@ -5389,8 +5402,10 @@ def cmd_selftest(args):
             if os.path.exists(src):
                 shutil.copy(src, os.path.join(reports, "%s.csv" % h))
 
-        rows = read_reports(reports)
-        pairs, _, _ = build_pairs(rows)
+        # As summarize judges a fleet: one agent is always up before the
+        # other, by a fifth of a second on a busy machine, and every probe
+        # it sent into that gap is the start-up's and not loopback's.
+        _, trim, _, (pairs, _, _) = steady_pairs(read_reports(reports))
         measured = [p for p in pairs.values() if p.sent]
         problems = []
         if len(measured) < 2:
@@ -5412,10 +5427,16 @@ def cmd_selftest(args):
             log("  %s -> %s  p50 %-8s loss %.2f%%  mtu %s (%s)"
                 % (p.src, p.dst, fmt_us(_pair_p50(p)), p.loss_pct or 0.0,
                    p.path_mtu or "-", p.mtu_state or "not probed"))
+        if trim_note(trim):
+            log("  (%s)" % _wrap_text(trim_note(trim), 3))
         log("")
         if problems:
             for x in problems:
                 log("  FAIL  %s" % x)
+            if trim and trim["whole"]:
+                log("  The run was too short to leave out the seconds while "
+                    "the agents started")
+                log("  and stopped, so they are counted: try a longer --for.")
             log("")
             log("%s selftest: FAIL" % PROG)
             return 1
