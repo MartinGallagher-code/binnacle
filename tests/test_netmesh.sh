@@ -114,6 +114,129 @@ t_selftest_passes_on_loopback() {
     assert_contains "$out" "b -> a"
 }
 
+# selftest_with: `netmesh selftest ARGS...`, its two agents started through a
+# stand-in for the interpreter that can hold agent b back and can lose b's
+# packets.  selftest starts its agents itself, a moment apart, and how far
+# apart is the machine's to say: this says it.
+#   SELFTEST_LATE=SECS  b starts SECS after a has bound its port
+#   SELFTEST_DROP=N     every Nth datagram b sends is lost, all run long
+# Each agent's whole report is left in whole/<host>.csv, which selftest's
+# own directory, removed as it ends, cannot show.
+selftest_with() {
+    mkdir -p "$TEST_TMPDIR/whole"
+    cat > "$TEST_TMPDIR/standin.py" <<'EOF'
+import errno, os, runpy, shutil, socket, sys, time
+
+argv = sys.argv[1:]
+host = argv[argv.index("--host") + 1]
+late = float(os.environ.get("SELFTEST_LATE") or 0)
+drop = int(os.environ.get("SELFTEST_DROP") or 0)
+
+def a_is_up():
+    # Its port is taken: nothing an agent prints can be read from here.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", int(os.environ["SELFTEST_PORT"])))
+    except OSError as exc:
+        return exc.errno == errno.EADDRINUSE
+    finally:
+        s.close()
+    return False
+
+if host == "b" and late:
+    deadline = time.time() + 30
+    while not a_is_up() and time.time() < deadline:
+        time.sleep(0.02)
+    time.sleep(late)
+
+if host == "b" and drop:
+    real = socket.socket
+
+    class Lossy(real):
+        count = 0
+
+        def sendto(self, data, *rest):
+            Lossy.count += 1
+            if Lossy.count % drop == 0:
+                return len(data)
+            return real.sendto(self, data, *rest)
+    socket.socket = Lossy
+
+sys.argv = argv
+try:
+    runpy.run_path(argv[0], run_name="__main__")
+finally:
+    report = os.path.join(argv[argv.index("--dir") + 1], "report.csv")
+    if os.path.exists(report):
+        shutil.copy(report, os.path.join(os.environ["TEST_TMPDIR"], "whole",
+                                         host + ".csv"))
+EOF
+    # shellcheck disable=SC2016  # expanded by the stand-in, not here
+    printf '#!/bin/sh\nexec "$SELFTEST_PY" "$TEST_TMPDIR/standin.py" "$@"\n' \
+        > "$TEST_TMPDIR/standin"
+    chmod +x "$TEST_TMPDIR/standin"
+    SELFTEST_PY="$PY" "$PY" - "$NM" selftest "$@" <<'EOF'
+import os, runpy, sys
+
+sys.executable = os.path.join(os.environ["TEST_TMPDIR"], "standin")
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+EOF
+}
+
+# whole_loss SRC DST: the loss from SRC to DST over the whole of the reports
+# selftest_with left, start-up and stop included, as a percentage.
+whole_loss() {
+    "$PY" - "$TEST_TMPDIR/whole/$1.csv" "$2" <<'EOF'
+import csv, sys
+
+sent = recv = 0
+with open(sys.argv[1]) as f:
+    for r in csv.DictReader(f):
+        if r["dir"] == "tx" and r["peer"] == sys.argv[2] and not r["flow"]:
+            sent += int(r["sent"] or 0)
+            recv += int(r["recv"] or 0)
+print("%.2f" % (100.0 * (sent - recv) / sent if sent else -1))
+EOF
+}
+
+t_selftest_leaves_the_agents_start_out() {
+    # One agent is always up before the other.  Half a second apart, a
+    # tenth of a 4 s run is probes sent to an agent that was not there yet:
+    # selftest counted them, and failed a healthy machine that was only
+    # busy.  It judges what summarize does, the time both were running.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    out="$(SELFTEST_PORT="$nmport" SELFTEST_LATE=0.5 \
+        selftest_with --for 4 --port "$nmport" 2>&1)" \
+        || { printf '%s\n' "$out"; fail "selftest exited non-zero"; return 1; }
+    assert_contains "$out" "selftest: PASS"
+    assert_contains "$out" "a -> b"
+    assert_contains "$out" "b -> a"
+    assert_contains "$out" "measured while every agent was running"
+    # And the start-up loss was there to be left out: over a's whole
+    # report it is past the 5% selftest fails at.
+    assert_between "$(whole_loss a b)" 5.01 60
+}
+
+t_selftest_still_fails_on_loss_while_both_run() {
+    # Leaving the start out must not leave loss out: an agent that loses
+    # every fourth packet it sends, from its first to its last, loses them
+    # while both are running, and selftest says so.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    set +e
+    out="$(SELFTEST_PORT="$nmport" SELFTEST_LATE=0.5 SELFTEST_DROP=4 \
+        selftest_with --for 4 --port "$nmport" 2>&1)"; rc=$?
+    set -e
+    printf '%s\n' "$out"
+    assert_status $rc 1
+    assert_contains "$out" "lost"
+    assert_contains "$out" "on loopback"
+    assert_contains "$out" "selftest: FAIL"
+    assert_contains "$out" "measured while every agent was running"
+}
+
 t_an_interrupted_selftest_stops_its_agents() {
     # A SIGINT to selftest alone -- `kill -INT`, a supervisor, anything
     # but a terminal's Ctrl-C, which reaches the whole process group --
@@ -2751,6 +2874,8 @@ run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
 run_test "ping-only cannot originate"          t_ping_only_cannot_originate
 run_test "ipv6 refused, not misparsed"         t_ipv6_is_refused_clearly_not_misparsed
 run_test "selftest passes on loopback"         t_selftest_passes_on_loopback
+run_test "selftest leaves the agents' start out" t_selftest_leaves_the_agents_start_out
+run_test "selftest still fails on loss in the run" t_selftest_still_fails_on_loss_while_both_run
 run_test "interrupted selftest stops its agents" t_an_interrupted_selftest_stops_its_agents
 run_test "terminated selftest stops its agents" t_a_terminated_selftest_stops_its_agents
 run_test "terminated check cleans its hosts"   t_a_terminated_check_cleans_its_hosts

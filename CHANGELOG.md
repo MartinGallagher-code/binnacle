@@ -4,6 +4,27 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.2] - 2026-12-27
+
+shared_tools BN-036: `netmesh selftest` had failed once on a busy machine,
+with no cause found. The cause is below.
+
+### Fixed
+
+- **`netmesh selftest` no longer fails a healthy machine that is only
+  busy.** It counted the probes one agent sent before the other was up, so
+  a fifth of a second between the two starting was over its 5% limit. It
+  now judges what `summarize` does, the report intervals both agents were
+  running for, through the same code, and says what it left out.
+- **`netmesh selftest` on a run too short to leave the start and stop out
+  says so when it fails**, and suggests a longer `--for`.
+
+### Changed
+
+- **`netmesh selftest` runs its agents with a report every eighth of
+  `--for`**, and never more than a second, where it was every two seconds,
+  so that there are intervals with both agents up to judge.
+
 ## [0.18.1] - 2026-12-23
 
 Docs only; the tools are unchanged (shared_tools BN-033).
@@ -3368,6 +3389,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.18.2]: https://github.com/MartinGallagher-code/binnacle/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.16.0...v0.17.0
