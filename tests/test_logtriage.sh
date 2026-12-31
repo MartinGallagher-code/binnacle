@@ -281,6 +281,18 @@ t_mask_sizes_run_into_kb() {
     assert_contains "$out" "total-vm:<NUM><UNIT>, anon-rss:<NUM><UNIT> <NUM><UNIT> <NUM><UNIT>"
 }
 
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    printf 'Jan  7 04:00:00 web01 sshd[1]: error: x\n' > "$TEST_TMPDIR/w.log"
+    out="$(to_a_closed_pipe "$PY" "$LT" --version)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$LT" "$TEST_TMPDIR/w.log")"
+    assert_eq "$out" "status=0"
+}
+
 run_test "--csv swallowing the log is caught" t_csv_swallowing_the_log_is_diagnosed
 run_test "uuid masked before hex"             t_mask_order_uuid_before_hex
 run_test "timestamps masked before numbers"   t_mask_timestamps_before_numbers
@@ -678,4 +690,5 @@ run_test "the report prints beside a file"    t_the_report_still_prints_beside_a
 run_test "a bad env number is named"          t_a_bad_environment_number_is_refused_by_name
 run_test "a window that misses says why"      t_a_window_that_misses_the_log_says_why
 run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
 finish

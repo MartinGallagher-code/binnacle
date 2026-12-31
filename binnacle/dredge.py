@@ -123,7 +123,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-VERSION = "0.18.2"
+VERSION = "0.19.0"
 PROG = os.path.basename(sys.argv[0]) or "dredge.py"
 # What this tool is, as opposed to what it was invoked as: the state file
 # is stamped with it, so a copy running under another name still
@@ -225,6 +225,32 @@ def _stdio_safe():
                 errors="backslashreplace", line_buffering=True))
 
 
+def _reader_gone():
+    """Whatever was reading standard output has stopped (``| head``).
+
+    Nothing more can reach it, so stdout goes to /dev/null: what is still
+    buffered has somewhere to go, and the interpreter's own flush at exit
+    does not report the closed pipe a second time and exit 120 over it.
+    """
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _flush_stdout():
+    """Write out what standard output is still holding, so that a reader
+    who has gone is found by main() and not by the interpreter on its way
+    out.  Only that is raised: anything else wrong with stdout (a full
+    disk) is the interpreter's to report, as it was."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def die(msg, code=2):
     sys.stderr.write("%s: %s\n" % (PROG, msg))
     raise SystemExit(code)
@@ -233,6 +259,74 @@ def die(msg, code=2):
 def note(msg, quiet=False):
     if not quiet:
         sys.stderr.write("[%s] %s\n" % (PROG, msg))
+
+
+# Verbatim from the canonical copy: binnacle/why_slow.py.
+class _WriteGuard(object):
+    """Full disk, quota, missing directory: name the file and stop.
+
+    Wraps a block writing an output the user asked for by path.  Only
+    OSError becomes the message, and only when a path was really given,
+    so stdout keeps its ordinary pipe semantics.  A traceback here would
+    bury the one fact that matters: which file could not be written.
+
+    The block writes to ``target``: a temporary file beside the real one,
+    renamed over it only when the block finishes, so a write that fails
+    leaves the file that was there before as it was -- a half-written CSV
+    that parses is worse than none, and so is losing yesterday's.  The
+    mode and owner of a file being replaced are carried across.  With no
+    path, ``-`` or ``appending``, ``target`` is the path itself: stdout,
+    or a file whose earlier lines predate this run and are still good.
+    """
+
+    def __init__(self, path, appending=False):
+        self.path = path
+        self.appending = appending
+        self.target = path
+        self._real = None
+
+    def __enter__(self):
+        if self.path and self.path != "-" and not self.appending:
+            self._real = os.path.realpath(self.path)
+            head, tail = os.path.split(self._real)
+            # The temporary name keeps the real one's ending, so a writer
+            # that looks at it (".gz") behaves as it would on the real one.
+            self.target = os.path.join(head, ".%d.tmp.%s" % (os.getpid(), tail))
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        made = self._real is not None and os.path.lexists(self.target)
+        if made and exc_type is None:
+            try:
+                try:
+                    st = os.stat(self._real)
+                except OSError:
+                    st = None
+                if st is not None:
+                    os.chmod(self.target, st.st_mode & 0o7777)
+                    try:
+                        os.chown(self.target, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass    # not root: the mode is the half that leaks
+                os.replace(self.target, self._real)
+                return False
+            except OSError as e:
+                exc_type, exc = OSError, e
+        if made:
+            try:
+                os.unlink(self.target)
+            except OSError:
+                pass
+        if self.path and exc_type is not None and issubclass(exc_type, OSError):
+            if not made and not self.appending and self.path != "-":
+                # The block wrote the path itself, not ``target``: what it
+                # left there is the partial file.
+                try:
+                    os.unlink(self.path)
+                except OSError:
+                    pass
+            die("cannot write %s: %s" % (self.path, exc))
+        return False
 
 
 def _env(name, default=None):
@@ -2433,48 +2527,92 @@ CSV_FIELDS = ["host", "source", "local_path", "bytes", "outcome",
               "exit_status", "pass", "unchanged", "gap_bytes"]
 
 
+def check_table(path, appended):
+    """Refuse a table that cannot be written, before a host is contacted.
+
+    `--csv /no/such/dir/x.csv` used to be found out after the whole fleet
+    had answered, and as a traceback.  Nothing is created here -- an
+    empty table that parses is worse than none -- so this asks what can
+    be asked without writing: that a file which will be added to takes
+    an append, and that the directory can hold a new file.  A disk that
+    fills later is still caught, where the rows are written.
+    """
+    if path in (None, "-"):
+        return
+    real = os.path.realpath(path)
+    if os.path.isdir(real):
+        die("cannot write %s: it is a directory" % path)
+    if appended and os.path.lexists(real):
+        try:
+            io.open(real, "a").close()
+        except (OSError, IOError) as exc:
+            die("cannot write %s: %s" % (path, exc))
+        return
+    parent = os.path.dirname(real) or "."
+    if not os.path.isdir(parent):
+        die("cannot write %s: no such directory: %s" % (path, parent))
+    if not os.access(parent, os.W_OK | os.X_OK):
+        die("cannot write %s: %s cannot be written to" % (path, parent))
+
+
+def _write_table(path, text, append):
+    """TEXT into the table at PATH, whole or not at all where it can be.
+
+    A table written fresh is written beside its place and moved in, as
+    every other output here is: a write that fails leaves the file that
+    was there before, and its mode and owner are kept.  A table added to
+    cannot be: it is the log of a collection, hours of earlier passes
+    that are still good, and it stays the one file a `tail -f` is
+    holding.  What a pass adds goes down in a single write, so the file
+    never ends part way through a pass the daemon is still in.  Either
+    way a path that cannot be written is one line and status 2.
+    """
+    if path in (None, "-"):
+        sys.stdout.write(text)
+        return
+    with _WriteGuard(path, appending=append) as wg:
+        with io.open(wg.target, "a" if append else "w", newline="",
+                     encoding="utf-8") as fh:
+            fh.write(text)
+
+
 def write_csv(results, args, path, append=False):
     """One row per file, per host, per pass.
 
     A daemon appends: the file is the log of the collection, and each
     pass adds its rows to the end of it rather than replacing what the
     last one wrote. The header goes down once, on the first pass.
+
+    The rows are made first and written in one piece: see _write_table.
     """
-    if path in (None, "-"):
-        fh = sys.stdout
-    else:
-        fh = io.open(path, "a" if append else "w", newline="",
-                     encoding="utf-8")
-    try:
-        w = csv.DictWriter(fh, fieldnames=CSV_FIELDS, lineterminator="\n")
-        if not append:
-            w.writeheader()
-        for r in results:
-            source = args.cmd if args.cmd else args.path
-            st = "" if r.exit_status is None else r.exit_status
-            # Keyed by the local name, because that is what the rows are
-            # keyed by -- the remote path is rebuilt into one here and is
-            # never read back off the far side.
-            holes = {}
-            for n, remote in r.gapped:
-                where = local_path(args, r.host, remote)
-                holes[where] = holes.get(where, 0) + n
-            row = {"host": r.host.name, "source": source,
-                   "outcome": r.outcome, "exit_status": st,
-                   "pass": args.passno or 1, "unchanged": r.unchanged,
-                   "gap_bytes": 0}
-            if not r.files:
-                row.update({"local_path": "", "bytes": 0,
-                            "gap_bytes": sum(holes.values())})
-                w.writerow(row)
-                continue
-            for p, n in r.files:
-                row.update({"local_path": p, "bytes": n,
-                            "gap_bytes": holes.pop(p, 0)})
-                w.writerow(row)
-    finally:
-        if fh is not sys.stdout:
-            fh.close()
+    rows = io.StringIO()
+    w = csv.DictWriter(rows, fieldnames=CSV_FIELDS, lineterminator="\n")
+    if not append:
+        w.writeheader()
+    for r in results:
+        source = args.cmd if args.cmd else args.path
+        st = "" if r.exit_status is None else r.exit_status
+        # Keyed by the local name, because that is what the rows are
+        # keyed by -- the remote path is rebuilt into one here and is
+        # never read back off the far side.
+        holes = {}
+        for n, remote in r.gapped:
+            where = local_path(args, r.host, remote)
+            holes[where] = holes.get(where, 0) + n
+        row = {"host": r.host.name, "source": source,
+               "outcome": r.outcome, "exit_status": st,
+               "pass": args.passno or 1, "unchanged": r.unchanged,
+               "gap_bytes": 0}
+        if not r.files:
+            row.update({"local_path": "", "bytes": 0,
+                        "gap_bytes": sum(holes.values())})
+            w.writerow(row)
+            continue
+        for p, n in r.files:
+            row.update({"local_path": p, "bytes": n,
+                        "gap_bytes": holes.pop(p, 0)})
+            w.writerow(row)
+    _write_table(path, rows.getvalue(), append)
 
 
 # ---------------------------------------------------------------------------
@@ -2730,22 +2868,11 @@ def write_tsv(results, args):
     if not rows:
         return 0
 
+    lines = [] if had_header else ["\t".join(header)]
+    lines.extend("\t".join(row) for row in rows)
+    _write_table(args.tsv, "\n".join(lines) + "\n", True)
     if args.tsv == "-":
-        fh, close = sys.stdout, False
-    else:
-        try:
-            fh, close = io.open(args.tsv, "a", encoding="utf-8"), True
-        except (OSError, IOError) as exc:
-            raise LocalWriteError("cannot write %s: %s" % (args.tsv, exc))
-    try:
-        if not had_header:
-            fh.write("\t".join(header) + "\n")
-        for row in rows:
-            fh.write("\t".join(row) + "\n")
-        fh.flush()
-    finally:
-        if close:
-            fh.close()
+        sys.stdout.flush()
     return len(rows)
 
 
@@ -3235,8 +3362,7 @@ def _append_table(path, data, header_once=True):
         text = lines[1] if len(lines) > 1 else ""
     if not text:
         return
-    with io.open(path, "a", encoding="utf-8") as fh:
-        fh.write(text)
+    _write_table(path, text, True)
 
 
 def run_relay(args, hosts, relay):
@@ -3668,6 +3794,12 @@ def _main(argv=None):
         sys.stdout.write("# on each, over ssh:\n%s" % cmd)
         return 0
 
+    # After the dry run, which writes nothing, and before the first host.
+    # A --tsv is always added to; a --csv is by a jump box's passes and
+    # by a daemon's after its first, which replaces what the name held.
+    check_table(args.csv, bool(args.relay or args.every))
+    check_table(args.tsv, True)
+
     if args.follow:
         # Read after the dry run, which contacts nothing and should not
         # refuse to run because somebody else is holding the marks.
@@ -3706,18 +3838,25 @@ def main(argv=None):
     block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
     to end the run here rather than in a traceback."""
     try:
-        return _main(argv)
+        try:
+            status = _main(argv)
+        except SystemExit:
+            # A refusal, or --help: its status stands, and a reader who
+            # has gone by then is no more to it than that.
+            try:
+                _flush_stdout()
+            except BrokenPipeError:
+                _reader_gone()
+            raise
+        # A report short enough to be in the buffer still: found here.
+        _flush_stdout()
+        return status
     except KeyboardInterrupt:
         progress_done()
         sys.stderr.write("\ninterrupted\n")
         return 130
     except BrokenPipeError:
-        # Nothing more can reach the reader.  stdout goes to /dev/null so
-        # the interpreter's own flush at exit does not complain as well.
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
+        _reader_gone()
         return 0
 
 

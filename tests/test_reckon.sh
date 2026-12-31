@@ -2008,6 +2008,17 @@ t_nothing_to_compare_still_says_why() {
     assert_contains "$(rk --help)" "the report still prints"
 }
 
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    out="$(to_a_closed_pipe "$PY" "$RK" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$RK" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "the fair share, worked by hand"       t_the_expectation_is_the_fair_share_worked_by_hand
 run_test "a limit is charged to the sender"     t_a_limit_is_charged_to_the_sending_side
 run_test "a target below the share is expected" t_a_target_below_the_share_is_the_expectation
@@ -2102,4 +2113,5 @@ run_test "no change is never -0.0"              t_no_change_is_never_minus_zero
 run_test "above the hardware leads the tables"  t_above_the_hardware_leads_the_tables
 run_test "--min-severity keeps the verdict"     t_min_severity_hides_findings_not_the_verdict
 run_test "nothing to compare says why"          t_nothing_to_compare_still_says_why
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
 finish

@@ -955,6 +955,15 @@ stdout is then that document's alone: the report is not printed, and the rows
 carry each host's outcome. Both on stdout at once is refused. Written to a
 file, they leave the report where it was.
 
+A table that cannot be written is refused before any host is contacted, with
+one line and status 2: a directory that is not there or cannot be written to,
+a path that is a directory, a table to add to that will not take it. A `--csv`
+is written beside its place and moved in when it is whole, so a write that
+fails later (a full disk) leaves the table that was there before; that too is
+one line and status 2. A table that is added to (`--tsv` always, `--csv` from
+a daemon's second pass on, either through `--relay`) stays the same file, with
+each pass's rows added in one write.
+
 Most options have an environment variable that sets their default, so a
 systemd unit or a shell profile can carry them: `DREDGE_DIR`, `DREDGE_SUFFIX`,
 `DREDGE_EVERY`, `DREDGE_STATE`, `DREDGE_MAX_BYTES`, `DREDGE_MAX_FILES`,
@@ -977,7 +986,7 @@ of a `--cmd` run that does not `--follow`, and is left alone by a `PATH` run.
 |---|---|
 | `0` | every host answered, everything asked for came back, and any command exited zero |
 | `1` | a host failed, a path was missing, a command exited non-zero, a ceiling was hit (`OVERSIZE`, `TRUNCATED`), a name collided, or nothing was collected |
-| `2` | usage error |
+| `2` | usage error, or a `--csv` or `--tsv` that cannot be written |
 | `130` | interrupted (Ctrl-C). A `--daemon` asked to stop is the exception: it finishes the pass in hand and exits 0 |
 
 Exit 1 on an empty collection is deliberate: a script that fans out to gather

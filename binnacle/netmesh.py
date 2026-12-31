@@ -93,7 +93,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.18.2"
+VERSION = "0.19.0"
 PROG = os.path.basename(sys.argv[0]) or "netmesh.py"
 
 # ---------------------------------------------------------------------------
@@ -265,6 +265,32 @@ def _stdio_safe():
                 errors="backslashreplace", line_buffering=True))
 
 
+def _reader_gone():
+    """Whatever was reading standard output has stopped (``| head``).
+
+    Nothing more can reach it, so stdout goes to /dev/null: what is still
+    buffered has somewhere to go, and the interpreter's own flush at exit
+    does not report the closed pipe a second time and exit 120 over it.
+    """
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _flush_stdout():
+    """Write out what standard output is still holding, so that a reader
+    who has gone is found by main() and not by the interpreter on its way
+    out.  Only that is raised: anything else wrong with stdout (a full
+    disk) is the interpreter's to report, as it was."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def die(msg, code=2):
     """Exit with a usage-style status (2), as argparse does -- so a bad mesh
     file is never mistaken for a run that merely found problems (1)."""
@@ -349,6 +375,8 @@ _LOG_STREAM = [None]
 # to may be gone, and a line that cannot be written must not be what stops
 # the hosts being tidied.
 _HUNG_UP = [False]
+# Set once standard output has been found closed, for the same reason.
+_READER_GONE = [False]
 
 
 def log(msg):
@@ -356,6 +384,19 @@ def log(msg):
     try:
         stream.write("%s\n" % msg)
         stream.flush()
+    except BrokenPipeError:
+        if _HUNG_UP[0] or _READER_GONE[0]:
+            return
+        if stream is not sys.stdout:
+            raise
+        # Whatever was reading the progress has gone (`| head`).  The
+        # lines after this one go nowhere, quietly, and the verb is
+        # stopped as a Ctrl-C would stop it -- so `check` still cleans
+        # the hosts it reached and `run` still stops its agents -- and
+        # main() ends the run with status 0.
+        _READER_GONE[0] = True
+        _reader_gone()
+        raise _ReaderGone()
     except (OSError, ValueError):
         if not _HUNG_UP[0]:
             raise
@@ -777,7 +818,15 @@ def read_servers(path):
     `manifest floor.dc 'room[1]' | netmesh gen --servers -` works.  One or
     more tokens per line; '#' starts a comment."""
     if path == "-":
-        text = sys.stdin.read()
+        # A pipe can carry a byte order mark too (`type hosts.txt | ssh
+        # box netmesh gen --servers -`), and it was read as part of the
+        # first host's name.  Decoded here as a file is, so a stray byte
+        # costs a character and never the run.
+        raw = getattr(sys.stdin, "buffer", None)
+        if raw is not None:
+            text = raw.read().decode("utf-8-sig", "replace")
+        else:
+            text = sys.stdin.read().lstrip("\ufeff")
         name = "stdin"
     else:
         if not os.path.isfile(path):
@@ -4604,6 +4653,14 @@ class _HungUp(_Terminated):
     status = EXIT_HUNG_UP
 
 
+class _ReaderGone(_Terminated):
+    """Standard output closed while a verb was at work: no signal, but
+    stopped and tidied up after like one.  Nobody is left to tell, and
+    it is not an error: exit 0, as every tool here does for `| head`."""
+    word = "the reader has gone"
+    status = 0
+
+
 def _stop_word(exc):
     """What a verb says it was stopped by: `interrupted` for a Ctrl-C,
     `terminated` for a SIGTERM, `hung up` for a SIGHUP."""
@@ -5778,9 +5835,26 @@ def _main(argv=None):
 def main(argv=None):
     """The entry point for the installed command as well as for ``python3
     FILE``: the console script calls this directly, never the ``__main__``
-    block, so a Ctrl-C has to end the run here rather than in a traceback."""
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        return _main(argv)
+        try:
+            status = _main(argv)
+        except SystemExit:
+            # A refusal, or --help: its status stands, and a reader who
+            # has gone by then is no more to it than that.
+            try:
+                _flush_stdout()
+            except BrokenPipeError:
+                _reader_gone()
+            raise
+        # A report short enough to be in the buffer still: found here.
+        _flush_stdout()
+        # A verb that tidied up after a reader who left has a status of
+        # its own by now; the run still ends as every `| head` does.
+        return 0 if _READER_GONE[0] else status
+    except _ReaderGone:
+        return 0
     except _Terminated as exc:
         try:
             sys.stderr.write("\n%s\n" % exc.word)
@@ -5790,6 +5864,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
         return EXIT_INTERRUPTED
+    except BrokenPipeError:
+        _reader_gone()
+        return 0
 
 
 if __name__ == "__main__":

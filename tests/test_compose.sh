@@ -567,6 +567,53 @@ EOF
     assert_status $? 0
 }
 
+t_every_tool_survives_its_reader_leaving() {
+    # `TOOL | head` is how most of these get read, and nine of the
+    # fifteen answered a reader that had gone with a BrokenPipeError
+    # traceback and status 1; the other six did when the write failed
+    # and not when the answer was short enough to wait in the buffer,
+    # which Python then reported itself on its way out, with status 120.
+    # Every command, both ways: something of its own to say, and
+    # --version, each to a pipe nobody is reading.  Nothing on stderr,
+    # status 0.
+    cd "$TEST_TMPDIR"
+    printf 'web[01-40]\n' > hosts.txt
+    printf 'jobs=20\n' > app.conf
+    printf 'Jan  7 04:00:00 web01 sshd[1]: error: x\n' > w.log
+    printf 'dc T name="Test"\n  rack r[01..03]\n    node n[01..02]\n' > t.dc
+    "$PY" "$BINNACLE_DIR/muster.py" --pool p.csv add 'web[01-40]' --quiet
+    seen=0
+    while read -r tool rest; do
+        for how in "$rest" "--version"; do
+            # shellcheck disable=SC2086
+            out="$(to_a_closed_pipe "$PY" "$BINNACLE_DIR/$tool.py" $how)"
+            if [ "$out" != "status=0" ]; then
+                fail "$tool $how, to a reader that has gone: $out"
+            fi
+        done
+        seen=$((seen + 1))
+    done <<'EOF'
+agree help
+binnacle help
+dredge --help
+during --rules
+logtriage w.log
+manifest t.dc T --quiet
+muster --pool p.csv status
+netmesh help
+plumb --rules
+reachable hosts.txt --dry-run
+reckon --rules
+resolve --rules
+rig app.conf -n -- mytool
+skew --rules
+why_slow --rules
+EOF
+    # Every command there is, so a sixteenth cannot arrive unheld.
+    assert_eq "$seen" "$(find "$BINNACLE_DIR" -maxdepth 1 -name '*.py' \
+        ! -name '__init__.py' | wc -l | tr -d ' ')"
+}
+
 t_declared_copies_have_not_drifted() {
     # No module imports another -- each tool is scp'd to machines that have
     # never heard of this package -- so helpers are duplicated on purpose
@@ -586,6 +633,7 @@ VERBATIM = [
     ("read_vmstat", "why_slow.py", "during.py"),
     ("read_meminfo", "why_slow.py", "during.py"),
     ("read_pressure", "why_slow.py", "during.py"),
+    ("_whole_disk", "why_slow.py", "during.py"),
     ("_read", "why_slow.py", "resolve.py"),
     ("_read", "why_slow.py", "skew.py"),
     ("_read", "why_slow.py", "plumb.py"),
@@ -606,7 +654,37 @@ VERBATIM = [
     ("_stdio_safe", "why_slow.py", "rig.py"),
     ("_stdio_safe", "why_slow.py", "reckon.py"),
     ("_stdio_safe", "why_slow.py", "plumb.py"),
+    # What every main() does about a reader that has gone.
+    ("_reader_gone", "why_slow.py", "agree.py"),
+    ("_reader_gone", "why_slow.py", "binnacle.py"),
+    ("_reader_gone", "why_slow.py", "dredge.py"),
+    ("_reader_gone", "why_slow.py", "during.py"),
+    ("_reader_gone", "why_slow.py", "logtriage.py"),
+    ("_reader_gone", "why_slow.py", "manifest.py"),
+    ("_reader_gone", "why_slow.py", "muster.py"),
+    ("_reader_gone", "why_slow.py", "netmesh.py"),
+    ("_reader_gone", "why_slow.py", "plumb.py"),
+    ("_reader_gone", "why_slow.py", "reachable.py"),
+    ("_reader_gone", "why_slow.py", "reckon.py"),
+    ("_reader_gone", "why_slow.py", "resolve.py"),
+    ("_reader_gone", "why_slow.py", "rig.py"),
+    ("_reader_gone", "why_slow.py", "skew.py"),
+    ("_flush_stdout", "why_slow.py", "agree.py"),
+    ("_flush_stdout", "why_slow.py", "binnacle.py"),
+    ("_flush_stdout", "why_slow.py", "dredge.py"),
+    ("_flush_stdout", "why_slow.py", "during.py"),
+    ("_flush_stdout", "why_slow.py", "logtriage.py"),
+    ("_flush_stdout", "why_slow.py", "manifest.py"),
+    ("_flush_stdout", "why_slow.py", "muster.py"),
+    ("_flush_stdout", "why_slow.py", "netmesh.py"),
+    ("_flush_stdout", "why_slow.py", "plumb.py"),
+    ("_flush_stdout", "why_slow.py", "reachable.py"),
+    ("_flush_stdout", "why_slow.py", "reckon.py"),
+    ("_flush_stdout", "why_slow.py", "resolve.py"),
+    ("_flush_stdout", "why_slow.py", "rig.py"),
+    ("_flush_stdout", "why_slow.py", "skew.py"),
     ("_WriteGuard", "why_slow.py", "agree.py"),
+    ("_WriteGuard", "why_slow.py", "dredge.py"),
     ("_WriteGuard", "why_slow.py", "logtriage.py"),
     ("_WriteGuard", "why_slow.py", "netmesh.py"),
     ("_WriteGuard", "why_slow.py", "reachable.py"),
@@ -828,6 +906,7 @@ run_test "every flag appears in --help"         t_every_flag_appears_in_its_tool
 run_test "--help is short and links the manual" t_help_is_a_reference_card_not_the_manual
 run_test "no --help line is over 80 columns"   t_no_help_line_is_wider_than_80_columns
 run_test "declared copies have not drifted"     t_declared_copies_have_not_drifted
+run_test "every tool survives its reader leaving" t_every_tool_survives_its_reader_leaving
 run_test "every declared version agrees"        t_every_declared_version_agrees
 run_test "a stray utf8 byte is survivable"      t_a_stray_utf8_byte_does_not_lose_the_run
 run_test "an edited host file keeps its bytes"  t_an_edited_host_file_keeps_the_bytes_it_came_with

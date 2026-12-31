@@ -125,6 +125,13 @@ ID` prints one.
 | `GOVERNOR` | powersave while busy ≥ 30% | a free 20–30% |
 | `ENTROPY` | < 200 on kernels < 5.6 | presents *only* as slow TLS handshakes |
 
+The disks are the whole disks in `/proc/diskstats`. A partition is not
+counted (`sda1`, `nvme0n1p1`, `mmcblk0p1`: its I/O is its disk's over
+again), nor is a device built on other disks (device-mapper, md RAID: the
+disks under it are counted), nor a loop, ram or optical device. `/sys` says
+which is which where it has the device, and the name does where it has
+not, as in a tree read with `--proc-root`.
+
 ### Ceilings rather than rates
 
 Everything above measures how hard the box is working. These measure how

@@ -40,7 +40,7 @@ import io
 import os
 import sys
 
-VERSION = "0.18.2"
+VERSION = "0.19.0"
 PROG = os.path.basename(sys.argv[0]) or "binnacle.py"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,27 +74,45 @@ def _stdio_safe():
                 errors="backslashreplace", line_buffering=True))
 
 
+def _reader_gone():
+    """Whatever was reading standard output has stopped (``| head``).
+
+    Nothing more can reach it, so stdout goes to /dev/null: what is still
+    buffered has somewhere to go, and the interpreter's own flush at exit
+    does not report the closed pipe a second time and exit 120 over it.
+    """
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _flush_stdout():
+    """Write out what standard output is still holding, so that a reader
+    who has gone is found by main() and not by the interpreter on its way
+    out.  Only that is raised: anything else wrong with stdout (a full
+    disk) is the interpreter's to report, as it was."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def die(msg, code=2):
     sys.stderr.write("%s: %s\n" % (PROG, msg))
     raise SystemExit(code)
 
 
 def emit(text):
-    """Write a page, tolerating a reader that stopped reading.
+    """Write a page, and now rather than at exit.
 
-    `binnacle help | head` is the obvious way to read this.  The console
-    script calls main() directly, so the __main__ guard at the foot of
-    this file never sees the error and it has to be caught here.
+    `binnacle help | head` is the obvious way to read this, so a reader
+    that stops reading is ordinary: main() ends the run quietly for it.
     """
-    try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        try:
-            sys.stdout.close()
-        except Exception:
-            pass
-        raise SystemExit(0)
+    sys.stdout.write(text)
+    sys.stdout.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -564,17 +582,24 @@ def main(argv=None):
     block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
     to end the run here rather than in a traceback."""
     try:
-        return _main(argv)
+        try:
+            status = _main(argv)
+        except SystemExit:
+            # A refusal, or --help: its status stands, and a reader who
+            # has gone by then is no more to it than that.
+            try:
+                _flush_stdout()
+            except BrokenPipeError:
+                _reader_gone()
+            raise
+        # A report short enough to be in the buffer still: found here.
+        _flush_stdout()
+        return status
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
         return 130
     except BrokenPipeError:
-        # Nothing more can reach the reader.  stdout goes to /dev/null so
-        # the interpreter's own flush at exit does not complain as well.
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
+        _reader_gone()
         return 0
 
 

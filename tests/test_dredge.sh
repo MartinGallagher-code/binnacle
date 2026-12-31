@@ -1961,6 +1961,88 @@ EOF
     assert_contains "$got" "1d=86400"
 }
 
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    out="$(to_a_closed_pipe "$PY" "$DR" --version)"
+    assert_eq "$out" "status=0"
+    seed
+    cd "$TEST_TMPDIR"
+    out="$(to_a_closed_pipe "$PY" "$DR" --ssh "$FAKE_BIN/ssh" logs/app.log \
+             -S web01 -d out --quiet --csv)"
+    assert_eq "$out" "status=0"
+}
+
+t_a_table_that_cannot_be_written_is_refused_before_any_host() {
+    # `--csv /no/such/dir/x.csv` was opened once the fleet had answered:
+    # every host contacted, every file collected, then a FileNotFoundError
+    # traceback and status 1.  --tsv got as far as an exception of
+    # dredge's own, and nothing caught it.
+    seed
+    cd "$TEST_TMPDIR"
+    for how in "logs/app.log --csv" "--cmd true --tsv" \
+               "logs/app.log --every 1 --passes 2 --csv"; do
+        # shellcheck disable=SC2086
+        set -- $how
+        : > "$FAKE_SSH_LOG"
+        rc=0
+        out="$(dr "$@" "$TEST_TMPDIR/no/such/dir/x" -S web01 -d out \
+                 --quiet 2>&1)" || rc=$?
+        assert_status "$rc" 2
+        assert_not_contains "$out" "Traceback"
+        assert_contains "$out" "cannot write $TEST_TMPDIR/no/such/dir/x"
+        assert_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "1"
+        assert_eq "$(wc -c < "$FAKE_SSH_LOG" | tr -d ' ')" "0"
+        assert_no_file out
+    done
+    # A directory where the table should be, likewise.
+    mkdir isdir.csv
+    rc=0
+    out="$(dr logs/app.log --csv isdir.csv -S web01 -d out --quiet 2>&1)" \
+        || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "cannot write isdir.csv"
+    assert_eq "$(wc -c < "$FAKE_SSH_LOG" | tr -d ' ')" "0"
+    # A dry run writes no table, so it does not ask about one.
+    dr logs/app.log --csv "$TEST_TMPDIR/no/such/dir/x" -S web01 -d out \
+        --dry-run >/dev/null
+    assert_status $? 0
+}
+
+t_a_table_that_fails_part_way_leaves_the_one_before() {
+    # The table was opened for writing in its place, so a write that
+    # failed -- a full disk, a quota -- had already emptied yesterday's,
+    # and said so with a traceback.  It is written beside its place and
+    # moved in, as every other output is.  A file size limit of nothing
+    # stands in for the full disk.
+    seed
+    cd "$TEST_TMPDIR"
+    printf 'the old table\n' > c.csv
+    chmod 600 c.csv
+    rc=0
+    out="$( ulimit -f 0; dr --cmd 'echo a=1' -S web01 -d out --quiet \
+              --csv c.csv 2>&1 )" || rc=$?
+    assert_status "$rc" 2
+    assert_not_contains "$out" "Traceback"
+    assert_contains "$out" "cannot write c.csv"
+    assert_eq "$(cat c.csv)" "the old table"
+    assert_eq "$(find . -maxdepth 1 -name '.*tmp*' | wc -l | tr -d ' ')" "0"
+    # Written, it replaces the old one whole and keeps its mode.
+    dr logs/app.log -S web01 -d out2 --quiet --csv c.csv
+    assert_status $? 0
+    assert_contains "$(head -1 c.csv)" "host,source"
+    assert_not_contains "$(cat c.csv)" "the old table"
+    mode="$("$PY" -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' c.csv)"
+    assert_eq "$mode" "0o600"
+    # A daemon's later passes still add to the file its first one made.
+    dr logs/app.log -S web01 -d out3 --quiet --every 0.1 --passes 2 \
+        --csv c.csv
+    assert_eq "$(grep -c '^host,' c.csv)" "1"
+    assert_eq "$(grep -c '^web01,' c.csv)" "2"
+}
+
 run_test "a file comes back under its host"    t_a_file_comes_back_under_the_name_of_its_host
 run_test "a directory comes back as names"     t_a_directory_comes_back_as_named_files
 run_test "a run gets a directory of its own"   t_a_run_gets_a_directory_of_its_own
@@ -2254,4 +2336,7 @@ run_test "--max-bytes takes a size"           t_max_bytes_takes_a_size
 run_test "a table on stdout has it alone"     t_a_table_on_stdout_has_it_alone
 run_test "a bad env choice is named"          t_a_bad_parse_in_the_environment_is_refused_by_name
 run_test "a command cut by --head did not fail" t_a_command_cut_by_head_did_not_fail
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
+run_test "an unwritable table: refused first"   t_a_table_that_cannot_be_written_is_refused_before_any_host
+run_test "a failed table leaves the old one"    t_a_table_that_fails_part_way_leaves_the_one_before
 finish

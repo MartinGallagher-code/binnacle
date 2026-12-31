@@ -594,6 +594,18 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `reachable hosts.txt --dry-run | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    printf 'web[01-40]\n' > "$TEST_TMPDIR/hosts.txt"
+    out="$(to_a_closed_pipe "$PY" "$RE" "$TEST_TMPDIR/hosts.txt" --dry-run)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$RE" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "ipv6 entries are probed"             t_ipv6_entries_are_probed_not_mangled
 run_test "comments out only the failures"      t_comments_out_only_the_failures
 run_test "all reachable: exit 0, no change"    t_all_reachable_exits_zero_and_changes_nothing
@@ -627,4 +639,5 @@ run_test "a healed split range is put back"   t_a_split_range_is_put_back_when_i
 run_test "an empty list is a usage error"     t_an_empty_list_is_a_usage_error
 run_test "a non-numeric variable is refused"  t_a_variable_that_is_not_a_number_is_refused_by_name
 run_test "--csv FILE leaves the list"         t_a_csv_written_to_a_file_leaves_the_list_on_stdout
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

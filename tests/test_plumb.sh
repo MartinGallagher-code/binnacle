@@ -746,6 +746,17 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `plumb --rules | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    out="$(to_a_closed_pipe "$PY" "$PL" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$PL" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "agreement says so plainly"            t_agreement_says_so_plainly
 run_test "privileged + altered is tampering"    t_a_privileged_file_altered_in_memory_is_tampering
 run_test "older than boot blames the cache"     t_a_file_not_written_since_boot_puts_the_blame_on_the_cache
@@ -917,4 +928,5 @@ run_test "advice names the tool and the screen" t_the_advice_names_the_tool_and_
 run_test "one privileged bit is not hardware"   t_one_bit_in_a_privileged_file_is_not_put_down_to_hardware
 run_test "a small file emptied is page-shaped"  t_a_small_privileged_file_emptied_is_page_shaped
 run_test "whole pages say what else they fit"   t_whole_pages_of_other_data_say_what_else_they_fit
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

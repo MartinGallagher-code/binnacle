@@ -83,6 +83,13 @@ The order is `why-slow`'s argument again: a box that is paging also looks
 CPU-busy, and a box whose quota is exhausted looks idle, so causes are
 tested before the symptoms they produce.
 
+The device is the busiest whole disk in `/proc/diskstats`, one per sample.
+A partition is not counted (`sda1`, `nvme0n1p1`, `mmcblk0p1`: its I/O is its
+disk's over again), nor is a device built on other disks (device-mapper,
+md RAID: the disks under it are counted), nor a loop, ram or optical
+device. `/sys` says which is which where it has the device, and the name
+does where it has not, as in a tree read with `--proc-root`.
+
 ### `one core` earns its own state
 
 A single-threaded benchmark pins one core and leaves an eight-core box
@@ -297,6 +304,11 @@ been (`0`, the command's own, or `--exit-code`'s). `130` is a command that
 died of the same `^C`, one still running two seconds after it, or an
 interrupt that arrived outside the window, while the report was being
 worked out.
+
+A report nobody is reading (`during -- make bench | head -3`) changes
+nothing about the command: it has finished by then, and `during` exits with
+its status, quietly, `--exit-code` or not. With no command to speak for,
+that is 0.
 
 ## The receive path
 

@@ -103,7 +103,11 @@ the refusal names them.
 An output is written beside the file it replaces and renamed over it when
 it is complete. A run that fails part way (a full disk, a quota, Ctrl-C)
 leaves the previous file whole, and a rerun keeps the file's mode and owner
-and writes through a symlink rather than replacing it.
+and writes through a symlink rather than replacing it. A file that is added
+to rather than replaced (`dredge`'s `--tsv`, and its `--csv` under
+`--daemon` after the first pass) keeps its earlier rows where they are, and
+each addition goes down in one write. Either way a path that cannot be
+written is one line naming it and status 2, never a traceback.
 
 ## What is printed is not what is counted
 
@@ -121,10 +125,18 @@ JSON follow as well. Only `--top` shapes the report alone there.
 ## Ctrl-C is a stop, not a crash
 
 An interrupted tool says `interrupted` and exits 130, the shell's own status
-for SIGINT, whether it was installed or is run as `python3 FILE`. The tools
-whose output is made to be piped on (`binnacle`, `dredge`, `logtriage`,
-`manifest`, `muster`, `reckon`) also end quietly, with status 0, when the
-reader stops reading (`| head`).
+for SIGINT, whether it was installed or is run as `python3 FILE`.
+
+A reader that stops reading (`| head`, `| grep -q`) is not an error either.
+Every tool ends quietly then, with nothing on stderr and status 0, whether
+the write that found the pipe closed was the tool's own or the one Python
+makes on its way out. That holds under `--exit-code` too: 0 there says the
+reader left, not that nothing was found, so a script that wants the
+severity reads the status of a run it let finish. Three things are kept
+from it. A refusal keeps its status 2. `during` exits with the status of
+the command it wrapped, which has finished by the time the report is
+written. And a `netmesh` verb with agents running is stopped as a Ctrl-C
+stops it, so the hosts are tidied before it exits 0.
 
 SIGTERM and SIGHUP are not a Ctrl-C, and most of the tools are simply ended
 by them. Two answer them, having something of their own to stop:
@@ -211,6 +223,10 @@ names its codec instead of taking what the locale offers:
   away instead of glued to the first token; an undecodable byte costs one
   character, never the finding it appeared in. Subprocess output is decoded
   the same way, and the stdin paths strip a leading BOM themselves.
+  `muster` is stricter about one thing: a ticket and a list of items are
+  names and nothing else, so a byte that is not UTF-8 in a name is refused
+  by file and line rather than swapped for a character that would make it
+  the name of something else. In a comment it costs nothing, as anywhere.
 * **Writes encode plain UTF-8** — a UTF-8 read round-trips, so a comment in
   a file `reachable` rewrites comes back as the bytes it arrived as, and
   nothing here ever emits a BOM.

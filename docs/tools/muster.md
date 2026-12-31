@@ -197,6 +197,13 @@ refusal calls the item a host token, in the words the host-list tools use.
 Everything else is fine: a name may hold dots, colons, slashes or non-ASCII, so
 hostnames, paths and ticket numbers all work.
 
+A ticket and a list of items are read as UTF-8, on standard input too. A byte
+order mark at the head of one, which Notepad adds, is dropped. A byte that is
+not UTF-8 is refused where it is in a name, with exit status 2 and the file
+and line, before the pool is touched: with the byte swapped for a placeholder
+the name would be one the pool does not hold, or one nobody wrote. In a
+comment it costs nothing.
+
 ## Verbs
 
 | Verb | What it does |
@@ -215,7 +222,7 @@ hostnames, paths and ticket numbers all work.
 |---|---|
 | `0` | nothing wrong |
 | `1` | something worth seeing: a conflict, an unknown item, a stuck item, a take that took nothing |
-| `2` | usage error, or the pool could not be locked |
+| `2` | usage error, a ticket or list with a name that is not UTF-8, or the pool could not be locked |
 | `130` | interrupted (Ctrl-C): a run stopped while it waited for the pool lock leaves that lock, and the pool, as they were |
 
 `muster status` exiting 1 on a stuck item makes it usable as a cron check.
