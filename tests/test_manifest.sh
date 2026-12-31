@@ -595,6 +595,20 @@ t_a_role_selector_says_which_role_counts() {
 }
 
 echo "manifest"
+
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    write_layout
+    out="$(to_a_closed_pipe "$PY" "$MF" --version)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$MF" "$TEST_TMPDIR/dc.dc" 'rack[1-3]' \
+             --quiet)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "a container means everything under" t_a_container_selector_means_everything_under_it
 run_test "selectors AND together"             t_selectors_and_together
 run_test "commas in one selector are OR"      t_commas_inside_one_selector_are_or
@@ -641,4 +655,5 @@ run_test "a range may carry letters"          t_a_range_may_carry_letters
 run_test "a layout given first wins"          t_a_layout_given_first_wins_over_the_environment
 run_test "--count says why it is zero"        t_count_says_why_it_is_zero
 run_test "role= says which role counts"       t_a_role_selector_says_which_role_counts
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
 finish

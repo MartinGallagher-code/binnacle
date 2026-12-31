@@ -379,6 +379,17 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `skew --rules | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    out="$(to_a_closed_pipe "$PY" "$SK" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$SK" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "a correct clock says so"              t_a_correct_clock_says_so
 run_test "no source outranks the drift"         t_no_source_outranks_the_drift_it_causes
 run_test "unreadable config is not no sources"  t_an_unreadable_config_is_not_a_box_without_sources
@@ -588,4 +599,5 @@ run_test "chrony sourcedir and confdir count"   t_chrony_sources_in_sourcedir_an
 run_test "a big offset says how long it takes"  t_a_big_offset_says_how_long_chronyd_takes
 run_test "an unreadable /proc is not no daemon" t_an_unreadable_process_table_is_not_no_daemon
 run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

@@ -71,7 +71,7 @@ import sys
 import time
 from collections import namedtuple
 
-VERSION = "0.18.2"
+VERSION = "0.19.0"
 PROG = os.path.basename(sys.argv[0]) or "skew.py"
 
 CRITICAL, WARN, INFO = "CRITICAL", "WARN", "INFO"
@@ -132,6 +132,32 @@ def _stdio_safe():
             setattr(sys, name, io.TextIOWrapper(
                 stream.buffer, encoding=stream.encoding,
                 errors="backslashreplace", line_buffering=True))
+
+
+def _reader_gone():
+    """Whatever was reading standard output has stopped (``| head``).
+
+    Nothing more can reach it, so stdout goes to /dev/null: what is still
+    buffered has somewhere to go, and the interpreter's own flush at exit
+    does not report the closed pipe a second time and exit 120 over it.
+    """
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _flush_stdout():
+    """Write out what standard output is still holding, so that a reader
+    who has gone is found by main() and not by the interpreter on its way
+    out.  Only that is raised: anything else wrong with stdout (a full
+    disk) is the interpreter's to report, as it was."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def die(msg, code=2):
@@ -1752,12 +1778,28 @@ def _main(argv=None):
 def main(argv=None):
     """The entry point for the installed command as well as for ``python3
     FILE``: the console script calls this directly, never the ``__main__``
-    block, so a Ctrl-C has to end the run here rather than in a traceback."""
+    block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
+    to end the run here rather than in a traceback."""
     try:
-        return _main(argv)
+        try:
+            status = _main(argv)
+        except SystemExit:
+            # A refusal, or --help: its status stands, and a reader who
+            # has gone by then is no more to it than that.
+            try:
+                _flush_stdout()
+            except BrokenPipeError:
+                _reader_gone()
+            raise
+        # A report short enough to be in the buffer still: found here.
+        _flush_stdout()
+        return status
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
         return 130
+    except BrokenPipeError:
+        _reader_gone()
+        return 0
 
 
 if __name__ == "__main__":

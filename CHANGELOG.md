@@ -4,6 +4,69 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-31
+
+shared_tools BN-039 and BN-041: faults found while the reference book was
+read against this source. In each of the first group, the user's mistake
+or an ordinary event ended in a Python traceback.
+
+### Fixed
+
+- **Every tool ends quietly, with status 0, when whatever was reading its
+  output stops** (`| head`). `agree`, `during`, `netmesh`, `plumb`,
+  `reachable`, `resolve`, `rig`, `skew` and `why-slow` ended in a
+  `BrokenPipeError` traceback and status 1. `binnacle`, `dredge`,
+  `logtriage`, `manifest`, `muster` and `reckon` already ended quietly, but
+  not for an answer short enough to fit Python's buffer: that ended in
+  "Exception ignored ... BrokenPipeError" and status 120.
+- **`during` exits with the wrapped command's status when its report has
+  no reader.**
+- **`netmesh check` and `run` whose output is closed while agents are
+  probing clean up as they do for a Ctrl-C.** They used to leave the
+  agents and the remote directory behind.
+- **`dredge --csv` or `--tsv` to a path that cannot be written is refused
+  before any host is contacted**, with one line and status 2. It was a
+  traceback after the whole fleet had answered.
+- **`dredge --csv` is written beside its place and moved in**, so a write
+  that fails leaves the previous table; it used to empty it first.
+- **`muster` drops a byte order mark from a ticket and from `add`'s
+  source**, file or standard input. In a ticket it turned the header
+  comment into six unknown items; in a source it became part of the first
+  name.
+- **`muster` refuses a ticket or source with a byte that is not UTF-8 in
+  an item name**, by file and line, with status 2. A ticket was a
+  `UnicodeDecodeError` traceback, `add -` a `UnicodeEncodeError` one.
+- **`netmesh gen --servers -` drops a byte order mark from standard
+  input**, and no longer fails on a byte that is not UTF-8 there.
+- **`during` and `why-slow` no longer count an NVMe or MMC partition**
+  (`nvme0n1p1`, `mmcblk0p1`) as a disk beside its own disk, **and no longer
+  leave out an NVMe namespace numbered 10 or more** (`nvme0n10`), which was
+  taken for a partition of `nvme0n1`. Either could put the wrong device,
+  or none, in the busiest-disk figure.
+
+### Changed
+
+- **With `--exit-code`, a tool whose reader has gone exits 0**, not the
+  severity: the status would otherwise depend on whether the report fitted
+  the pipe's buffer.
+- **`netmesh` treats a reader that has gone as a Ctrl-C**: it tidies up and
+  exits 0, so `netmesh start | head -1` stops where it had got to.
+- **`muster add FILE` refuses a file with a non-UTF-8 byte in an item
+  name**; it used to store the name with the byte replaced. A stray byte
+  in a comment is still harmless.
+- **A `dredge --daemon` whose table stops being writable ends with one
+  line and status 2** (was a traceback, status 1). A table that is added
+  to, `--tsv` always and `--csv` from a daemon's second pass or through
+  `--relay`, stays one file, each pass's rows in one write.
+- **`during` and `why-slow` ask `/sys` which devices in `/proc/diskstats`
+  are whole disks** (`class/block/NAME/partition` and `slaves`), and fall
+  back on the name where `/sys` has no such device, as under
+  `--proc-root`.
+- **md RAID arrays, and anything `/sys` shows as built on other devices,
+  are no longer counted as disks**, as device-mapper volumes already were
+  not: the disks under them are. NVMe multipath path devices
+  (`nvme0c0n1`) are not counted either.
+
 ## [0.18.2] - 2026-12-27
 
 shared_tools BN-036: `netmesh selftest` had failed once on a busy machine,
@@ -3389,6 +3452,7 @@ Bugs found while writing the test suite, before any release:
   the flag it sets. The atomic write meant the host list came through
   untouched rather than half-rewritten.
 
+[0.19.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/MartinGallagher-code/binnacle/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/MartinGallagher-code/binnacle/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/MartinGallagher-code/binnacle/compare/v0.17.0...v0.18.0

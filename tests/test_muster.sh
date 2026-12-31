@@ -853,6 +853,102 @@ t_take_by_name_is_all_or_nothing() {
 
 
 echo "muster"
+
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    out="$(to_a_closed_pipe "$PY" "$MU" --version)"
+    assert_eq "$out" "status=0"
+    cd "$TEST_TMPDIR"
+    mu --pool p.csv add 'web[01-03]' --quiet
+    out="$(to_a_closed_pipe "$PY" "$MU" --pool p.csv take 2 --quiet)"
+    assert_eq "$out" "status=0"
+}
+
+t_a_byte_order_mark_is_not_part_of_a_name() {
+    # Notepad puts one at the head of a file.  In `add`'s SOURCE it
+    # became the first character of the first item; in a ticket it hid
+    # the first line's `#`, so "# muster ticket -- 2 item(s)" was read as
+    # six items nobody had heard of.
+    cd "$TEST_TMPDIR"
+    printf '\xef\xbb\xbfweb01\r\nweb02\r\n' > src.txt
+    mu --pool p.csv add src.txt --quiet
+    assert_eq "$(sed -n 2p p.csv | cut -d, -f1)" "web01"
+    printf '\xef\xbb\xbfweb03\n' | mu --pool p.csv add - --quiet
+    assert_eq "$(sed -n 4p p.csv | cut -d, -f1)" "web03"
+    mu --pool p.csv take 3 -o t.txt --quiet
+    { printf '\xef\xbb\xbf'; cat t.txt; } > bom.txt
+    rc=0
+    out="$(mu --pool p.csv "done" bom.txt 2>&1)" || rc=$?
+    assert_status "$rc" 0
+    assert_not_contains "$out" "UNKNOWN"
+    assert_contains "$out" "completed 3 item(s)"
+}
+
+t_a_name_that_is_not_utf8_is_refused_by_file_and_line() {
+    # A ticket was read as strict UTF-8 with nothing to catch it: one
+    # stray byte was a UnicodeDecodeError traceback.  Swapping the byte
+    # for a placeholder, as a log is read, would be worse here -- the
+    # name would be one the pool does not hold -- so a name that is not
+    # UTF-8 is refused, before the pool is touched.  In a comment the
+    # same byte costs nothing.
+    cd "$TEST_TMPDIR"
+    mu --pool p.csv add web01 web02 --quiet
+    mu --pool p.csv take 2 -o t.txt --quiet
+    before="$(cat p.csv)"
+    { cat t.txt; printf 'web\xff03\n'; } > bad.txt
+    rc=0
+    out="$(mu --pool p.csv "done" bad.txt 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_not_contains "$out" "Traceback"
+    assert_contains "$out" "bad.txt, line $(wc -l < bad.txt | tr -d ' ')"
+    assert_contains "$out" "not UTF-8"
+    assert_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "1"
+    assert_eq "$(cat p.csv)" "$before"
+    assert_no_file p.csv.lock
+
+    printf 'web\xff04\n' > src.txt
+    rc=0; out="$(mu --pool p.csv add src.txt 2>&1)" || rc=$?
+    assert_status "$rc" 2
+    assert_contains "$out" "src.txt, line 1"
+    rc=0; out="$(printf 'web05\nweb\xff06\n' | mu --pool p.csv add - 2>&1)" \
+        || rc=$?
+    assert_status "$rc" 2
+    assert_not_contains "$out" "Traceback"
+    assert_contains "$out" "standard input, line 2"
+    assert_eq "$(cat p.csv)" "$before"
+
+    { cat t.txt; printf '# checked by Ren\xe9\n'; } > note.txt
+    rc=0
+    out="$(mu --pool p.csv "done" note.txt 2>&1)" || rc=$?
+    assert_status "$rc" 0
+    assert_contains "$out" "completed 2 item(s)"
+    printf 'web07  # Ren\xe9 asked for it\n' > src2.txt
+    mu --pool p.csv add src2.txt --quiet
+    assert_contains "$(cat p.csv)" "web07,available"
+}
+
+t_a_lock_that_is_not_text_is_not_a_traceback() {
+    # The lock is read back before it is removed, to see that it is still
+    # ours.  Whatever took its place need not be UTF-8, and reading it as
+    # such raised out of the release, past the pool that had been written.
+    cd "$TEST_TMPDIR"
+    "$PY" - "$BINNACLE_DIR" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import muster
+lock = muster.PoolLock("p.csv", 1, 600, quiet=True)
+with lock:
+    with open("p.csv.lock", "wb") as fh:
+        fh.write(b"\xff\xfe somebody else\n")
+EOF
+    assert_status $? 0
+    # Not ours any more, so it is left for whoever it belongs to.
+    assert_file_exists p.csv.lock
+}
+
 run_test "no path argument may be the pool"  t_no_path_argument_may_be_the_pool
 run_test "a normal ticket path still works"  t_a_normal_ticket_path_still_works
 run_test "space, comma or newline delimits"  t_items_may_be_delimited_by_space_comma_or_newline
@@ -910,4 +1006,8 @@ run_test "a non-numeric variable is refused" t_a_variable_that_is_not_a_number_i
 run_test "release --item without --as works" t_release_by_name_without_as_is_your_own
 run_test "take --item is all or nothing"     t_take_by_name_is_all_or_nothing
 run_test "an interrupt exits 130, pool intact" t_an_interrupt_exits_130_and_leaves_the_pool_alone
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
+run_test "a BOM is not part of a name"        t_a_byte_order_mark_is_not_part_of_a_name
+run_test "a name not UTF-8 is refused"        t_a_name_that_is_not_utf8_is_refused_by_file_and_line
+run_test "a lock that is not text is no crash" t_a_lock_that_is_not_text_is_not_a_traceback
 finish

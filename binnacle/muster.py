@@ -57,7 +57,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-VERSION = "0.18.2"
+VERSION = "0.19.0"
 PROG = os.path.basename(sys.argv[0]) or "muster.py"
 
 DEFAULT_POOL = "muster.csv"
@@ -98,6 +98,32 @@ def _stdio_safe():
             setattr(sys, name, io.TextIOWrapper(
                 stream.buffer, encoding=stream.encoding,
                 errors="backslashreplace", line_buffering=True))
+
+
+def _reader_gone():
+    """Whatever was reading standard output has stopped (``| head``).
+
+    Nothing more can reach it, so stdout goes to /dev/null: what is still
+    buffered has somewhere to go, and the interpreter's own flush at exit
+    does not report the closed pipe a second time and exit 120 over it.
+    """
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _flush_stdout():
+    """Write out what standard output is still holding, so that a reader
+    who has gone is found by main() and not by the interpreter on its way
+    out.  Only that is raised: anything else wrong with stdout (a full
+    disk) is the interpreter's to report, as it was."""
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def die(msg, code=2):
@@ -475,7 +501,8 @@ class PoolLock(object):
         if not self.held:
             return False
         try:
-            with io.open(self.path, encoding="utf-8") as fh:
+            with io.open(self.path, encoding="utf-8-sig",
+                         errors="replace") as fh:
                 if fh.readline().strip() != self.token:
                     # Ours was broken and somebody else owns this file
                     # now.  Deleting it would hand the pool to a third.
@@ -642,22 +669,64 @@ def render_ticket(items, pool, holder, lease_id, expires_ts):
     return "\n".join(out) + "\n"
 
 
+COMMENT_BYTES_RE = re.compile(br"(?:^|\s)#")
+
+
+def read_names(path, stdin=False):
+    """The text of a ticket or of a list of items, or with STDIN of
+    standard input (`add -`).
+
+    A byte order mark at the head of it is dropped, as every file read
+    here has one dropped: Notepad puts one there, and it would otherwise
+    be the first character of the first name, or hide a ticket's first
+    line from the `#` that makes it a comment.
+
+    A byte that is not UTF-8 costs one character where it is in a
+    comment, the bargain the other tools make for a whole file.  In an
+    item's name it is refused, by file and line, before the pool is
+    touched: these files are names and nothing else, and a name with a
+    character swapped for a placeholder is the name of something else --
+    `done` would report it unknown and complete the rest of the ticket,
+    `add` would put an item in the pool that nobody wrote.
+    """
+    try:
+        if stdin:
+            stream = getattr(sys.stdin, "buffer", None)
+            data = stream.read() if stream is not None \
+                else sys.stdin.read().encode("utf-8", "surrogateescape")
+        else:
+            with io.open(path, "rb") as fh:
+                data = fh.read()
+    except OSError as exc:
+        die("cannot read %s: %s" % (path, exc))
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    out = []
+    for lineno, raw in enumerate(data.split(b"\n"), 1):
+        m = COMMENT_BYTES_RE.search(raw)
+        names = raw[:m.start()] if m else raw
+        try:
+            names.decode("utf-8")
+        except UnicodeDecodeError:
+            die("%s, line %d: an item name that is not UTF-8: %s"
+                % ("standard input" if stdin else path, lineno,
+                   names.decode("utf-8", "backslashreplace").strip()))
+        out.append(raw.decode("utf-8", "replace"))
+    return "\n".join(out)
+
+
 def read_ticket(path):
     """(items, lease_id) from a ticket -- or from a plain list of names."""
     lease = ""
     items = []
-    try:
-        with io.open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.rstrip("\n").rstrip("\r")
-                if line.startswith("#"):
-                    m = TICKET_LEASE_RE.match(line)
-                    if m:
-                        lease = m.group(1)
-                    continue
-                items.extend(names_in(line))
-    except OSError as exc:
-        die("cannot read %s: %s" % (path, exc))
+    for line in read_names(path).split("\n"):
+        line = line.rstrip("\r")
+        if line.startswith("#"):
+            m = TICKET_LEASE_RE.match(line)
+            if m:
+                lease = m.group(1)
+            continue
+        items.extend(names_in(line))
     return items, lease
 
 
@@ -733,14 +802,8 @@ def cmd_add(args):
     names = []
     for source in args.source:
         not_the_pool(source, args, "that source")
-        if source == "-":
-            names.extend(names_in(sys.stdin.read(), True))
-        elif os.path.isfile(source):
-            try:
-                with io.open(source, encoding="utf-8", errors="replace") as fh:
-                    names.extend(names_in(fh.read(), True))
-            except OSError as exc:
-                die("cannot read %s: %s" % (source, exc))
+        if source == "-" or os.path.isfile(source):
+            names.extend(names_in(read_names(source, source == "-"), True))
         elif os.path.isdir(source):
             die("%s is a directory, not a list of items" % source)
         else:
@@ -1395,17 +1458,24 @@ def main(argv=None):
     block, so a Ctrl-C, or a reader that stopped reading (``| head``), has
     to end the run here rather than in a traceback."""
     try:
-        return _main(argv)
+        try:
+            status = _main(argv)
+        except SystemExit:
+            # A refusal, or --help: its status stands, and a reader who
+            # has gone by then is no more to it than that.
+            try:
+                _flush_stdout()
+            except BrokenPipeError:
+                _reader_gone()
+            raise
+        # A report short enough to be in the buffer still: found here.
+        _flush_stdout()
+        return status
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
         return 130
     except BrokenPipeError:
-        # Nothing more can reach the reader.  stdout goes to /dev/null so
-        # the interpreter's own flush at exit does not complain as well.
-        try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
+        _reader_gone()
         return 0
 
 

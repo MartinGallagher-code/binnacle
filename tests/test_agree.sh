@@ -1305,6 +1305,20 @@ t_a_variable_that_is_not_a_number_is_refused_by_name() {
 }
 
 echo "agree"
+
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `agree help | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    out="$(to_a_closed_pipe "$PY" "$AG" help)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$AG" --version)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$AG" hosts -S 'node[01-40]')"
+    assert_eq "$out" "status=0"
+}
+
 run_test "top-level flags survive defaulting"  t_top_level_flags_survive_verb_defaulting
 run_test "ranges expand"                       t_ranges_expand
 run_test "a range on both sides pairs up"      t_a_range_on_both_sides_pairs_up_in_order
@@ -1371,4 +1385,5 @@ run_test "exit 124 is not a timeout"          t_a_command_that_exits_124_itself_
 run_test "a flag replaces AGREE_SERVERS"      t_a_flag_replaces_agree_servers
 run_test "a tie names no side to fix"         t_a_tie_names_no_side_to_fix
 run_test "a non-numeric variable is refused"  t_a_variable_that_is_not_a_number_is_refused_by_name
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

@@ -5,6 +5,8 @@
 #   assert_eq/contains/not_contains/status/file_exists/no_file/between
 #   fail MSG                fail a case with a reason, for what no assert_ covers
 #   wait_for_file FILE [TEXT]   until FILE is there (and holds TEXT), or fail
+#   to_a_closed_pipe CMD...     run CMD with nobody reading its stdout; prints
+#                           what it said on stderr, then status=N
 #   install_fake_ssh        an ssh+scp pair that run "remote" commands locally
 #                           (FAKE_SSH_DETACH=1: apart from the client, as
 #                           OpenSSH runs them)
@@ -172,6 +174,27 @@ wait_for_file() {
         i=$((i + 1))
     done
     _fail "waited 30 s for ${2:+\"$2\" in }$1"
+}
+
+# to_a_closed_pipe CMD... -- run CMD with its standard output a pipe whose
+# reader has already gone, and print what CMD wrote to stderr followed by
+# a line `status=N`.  `CMD | head -1` is the same thing only when CMD
+# loses the race, and a short answer that fits the pipe never finds out;
+# here every write comes after the close, whatever its size.  It runs
+# without PYTHONUNBUFFERED, which a CI image may set and a login shell
+# does not: unbuffered, a write fails where it is made, and the flush
+# Python does on its way out -- the half this is for -- never happens.
+to_a_closed_pipe() {
+    env -u PYTHONUNBUFFERED "$PY" -c '
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.Popen(sys.argv[1:], stdout=w, stderr=subprocess.PIPE)
+os.close(w)
+err = p.communicate()[1]
+sys.stdout.write(err.decode("utf-8", "replace"))
+print("status=%d" % p.returncode)
+' "$@"
 }
 
 # -- fake ssh / scp ---------------------------------------------------------

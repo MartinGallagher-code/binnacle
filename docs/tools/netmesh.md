@@ -502,6 +502,12 @@ started stays ignored, so `nohup netmesh run ...` outlives its terminal as
 it was asked to. The other verbs start nothing of their own to stop and are
 simply ended by either signal.
 
+Standard output closed while a verb is at work
+(`netmesh check a b | head -3`) stops it as a Ctrl-C does, without a word,
+there being nobody left to say it to: `check` cleans its hosts, `run` stops
+its command and its agents, any other verb ends where it had got to, and
+the exit status is 0.
+
 The command after `--` is stopped with SIGTERM, and with SIGKILL five
 seconds later if it has not gone; so is every process descended from it,
 which netmesh finds in `/proc` before it stops the command, so a script

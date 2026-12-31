@@ -805,6 +805,98 @@ sys.exit(0 if blank else 1)" "$TEST_TMPDIR/s.csv" \
         || fail "the sample spanning the reset should carry no disk or net figure"
 }
 
+# One /proc/diskstats holding a disk of every kind of name, each row busy
+# for MS of the second between two reads (0 where not named), and what the
+# sampler then calls the busiest: the name, then every name it counted.
+#   busiest_disk SYSROOT NAME=MS...
+busiest_disk() {
+    "$PY" - "$DU" "$TEST_TMPDIR/proc" "$@" <<'EOF'
+import importlib.util, io, os, sys
+spec = importlib.util.spec_from_file_location("du", sys.argv[1])
+du = importlib.util.module_from_spec(spec); spec.loader.exec_module(du)
+du.PROC, du.SYS = sys.argv[2], sys.argv[3]
+busy = dict((a.split("=")[0], int(a.split("=")[1])) for a in sys.argv[4:])
+names = ["sda", "sda1", "nvme0n1", "nvme0n1p1", "nvme0n10", "nvme0n10p2",
+         "nvme1c1n1", "mmcblk0", "mmcblk0p1", "mmcblk0boot0", "dm-0",
+         "loop0", "md0", "md0p1", "bcache0", "ubda1"]
+names += sorted(set(busy) - set(names))
+
+
+def write(moved):
+    # major minor name reads merged sectors ms writes merged sectors ms
+    # inflight io_ms weighted_ms
+    with io.open(os.path.join(du.PROC, "diskstats"), "w") as f:
+        for n in names:
+            ms = 1000 + (busy.get(n, 0) if moved else 0)
+            f.write(u"   0 0 %s %d 0 %d 0 0 0 0 0 0 %d %d\n"
+                    % (n, ms, ms, ms, ms))
+
+
+if not os.path.isdir(du.PROC):
+    os.makedirs(du.PROC)
+write(False)
+prev = du.snapshot(False)
+write(True)
+cur = du.snapshot(False)
+cur["t"] = prev["t"] + 1.0
+print(du.derive(prev, cur, 1.0, "h")["disk"], " ".join(sorted(cur["disk"])))
+EOF
+}
+
+t_the_busiest_disk_is_a_disk_not_one_of_its_partitions() {
+    # A partition's line in diskstats is its disk's I/O over again, so only
+    # the disk is counted. The test for one knew sda1 and took nvme0n1p1
+    # and mmcblk0p1 for disks: the partition was counted beside its disk
+    # and, the busier of the two by a tick, named instead of it.
+    local out
+    out="$(busiest_disk "$TEST_TMPDIR/nosys" sda=50 sda1=50 nvme0n1=100 nvme0n1p1=300)"
+    assert_eq "${out%% *}" "nvme0n1"
+    # Every name counted, with no /sys to ask: no partition, nothing built
+    # on other disks (dm-0, md0), no one path of a multipath namespace.
+    assert_eq "${out#* }" "bcache0 mmcblk0 mmcblk0boot0 nvme0n1 nvme0n10 sda ubda1"
+}
+
+t_the_tenth_nvme_namespace_is_a_disk() {
+    # nvme0n10 is a namespace of its own. Read as "nvme0n1" and a partition
+    # number, it was left out, and the busiest disk on the box was whichever
+    # came second -- here its own partition, which was not left out.
+    local out
+    out="$(busiest_disk "$TEST_TMPDIR/nosys" sda=50 sda1=50 nvme0n10=300 nvme0n10p2=300)"
+    assert_eq "${out%% *}" "nvme0n10"
+}
+
+t_an_mmc_partition_is_not_the_busiest_disk() {
+    local out
+    out="$(busiest_disk "$TEST_TMPDIR/nosys" sda=50 sda1=50 mmcblk0=100 mmcblk0p1=300)"
+    assert_eq "${out%% *}" "mmcblk0"
+    # The card's boot area is no partition of it: a device of its own,
+    # whose I/O is counted nowhere else.
+    out="$(busiest_disk "$TEST_TMPDIR/nosys" sda=50 mmcblk0boot0=300)"
+    assert_eq "${out%% *}" "mmcblk0boot0"
+}
+
+t_a_raid_or_mapped_device_is_not_counted_over_its_disks() {
+    # An md array or a device-mapper volume is the disks under it seen
+    # again; the disk that is at its limit is the one to name.
+    local out
+    out="$(busiest_disk "$TEST_TMPDIR/nosys" sda=200 sda1=200 md0=300 md0p1=300 dm-0=300 nvme1c1n1=300)"
+    assert_eq "${out%% *}" "sda"
+}
+
+t_sys_says_what_a_name_cannot() {
+    # Where /sys has the device it is believed over the name: "partition"
+    # marks a partition whatever it is called, and a device that lists
+    # others under "slaves" is built on them.
+    local s="$TEST_TMPDIR/sys/class/block" out
+    mkdir -p "$s/sda" "$s/ubda1" "$s/bcache0/slaves/sda" "$s/weird9p9/slaves"
+    : > "$s/ubda1/partition"
+    out="$(busiest_disk "$TEST_TMPDIR/sys" sda=100 ubda1=300 bcache0=300 weird9p9=50)"
+    assert_eq "${out%% *}" "sda"
+    # weird9p9 is in /sys as a disk with nothing under it, so it is one,
+    # though its name alone would have made it a partition.
+    assert_eq "${out#* }" "mmcblk0 mmcblk0boot0 nvme0n1 nvme0n10 sda weird9p9"
+}
+
 t_going_quiet_for_a_moment_is_not_the_limit_moving() {
     # SHIFTED means the *kind* of limit changed -- cpu-bound early,
     # io-bound late -- and its advice is to benchmark the phases apart.
@@ -1024,6 +1116,39 @@ t_min_severity_hides_findings_not_the_verdict() {
     assert_not_contains "$out" "looks untrustworthy"
     assert_contains "$(du_ --from-samples "$TEST_TMPDIR/s.csv" \
                          --min-severity critical --csv)" "WARMUP,WARN"
+}
+
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `during --rules | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0.
+    out="$(to_a_closed_pipe "$PY" "$DU" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$DU" --version)"
+    assert_eq "$out" "status=0"
+    # ...and --exit-code is no exception: nobody is left to read what
+    # the 10 would have been about.
+    long_warmup "$TEST_TMPDIR/s.csv"
+    rc=0; du_ --from-samples "$TEST_TMPDIR/s.csv" --exit-code >/dev/null || rc=$?
+    assert_status "$rc" 10
+    out="$(to_a_closed_pipe "$PY" "$DU" --from-samples "$TEST_TMPDIR/s.csv" \
+             --exit-code)"
+    assert_eq "$out" "status=0"
+}
+
+t_a_reader_that_has_gone_does_not_cost_the_command_its_status() {
+    # during is a prefix: `during -- make bench | head` under pipefail
+    # has to fail exactly when make did.  The command has run to its end
+    # by the time the report finds nobody reading -- the marker is the
+    # last thing it does -- and its status is still what during exits
+    # with, --exit-code or not.
+    cd "$TEST_TMPDIR"
+    out="$(to_a_closed_pipe "$PY" "$DU" --interval 0.05 --exit-code -- \
+             sh -c 'sleep 0.5; echo done > marker; exit 7')"
+    assert_not_contains "$out" "Traceback"
+    assert_not_contains "$out" "BrokenPipeError"
+    assert_contains "$out" "status=7"
+    assert_eq "$(cat marker)" "done"
 }
 
 run_test "no ceiling means not the bottleneck" t_a_run_at_no_ceiling_says_the_box_was_not_the_bottleneck
@@ -1357,6 +1482,11 @@ run_test "a link carrying yours is not"        t_a_link_carrying_what_you_sent_i
 run_test "intruder severity scales"            t_the_intruder_severity_scales_with_how_much_was_not_yours
 run_test "no expectation says why it skipped"  t_without_an_expectation_the_link_check_says_why_it_skipped
 run_test "a reset device leaves it blank"     t_a_device_whose_counters_reset_leaves_the_row_blank
+run_test "the busiest disk is not a partition" t_the_busiest_disk_is_a_disk_not_one_of_its_partitions
+run_test "nvme0n10 is a disk"                 t_the_tenth_nvme_namespace_is_a_disk
+run_test "an mmc partition is not a disk"     t_an_mmc_partition_is_not_the_busiest_disk
+run_test "raid is not counted over its disks" t_a_raid_or_mapped_device_is_not_counted_over_its_disks
+run_test "/sys says what a name cannot"       t_sys_says_what_a_name_cannot
 run_test "a quiet sample is not a shift"      t_going_quiet_for_a_moment_is_not_the_limit_moving
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 run_test "a numa node of 0 does not crash" t_a_recorded_numa_node_of_zero_does_not_crash
@@ -1369,4 +1499,6 @@ run_test "a long warmup leads the verdict"    t_a_long_warmup_is_a_reason_not_to
 run_test "--min-severity keeps the verdict"   t_min_severity_hides_findings_not_the_verdict
 run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
 run_test "one stray sample is the limit moving" t_one_sample_in_a_second_bound_state_is_the_limit_moving
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
+run_test "no reader, the command's status stands" t_a_reader_that_has_gone_does_not_cost_the_command_its_status
 finish

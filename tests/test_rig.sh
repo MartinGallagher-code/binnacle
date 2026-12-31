@@ -586,6 +586,18 @@ t_version_matches_the_house_format() {
     assert_contains "$out" "License: GPL-3.0-or-later"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `rig app.conf -n -- mytool | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    printf 'jobs=20\n' > "$TEST_TMPDIR/app.conf"
+    out="$(to_a_closed_pipe "$PY" "$RG" "$TEST_TMPDIR/app.conf" -n -- mytool)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$RG" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "the four rules make the command"    t_the_four_rules_make_the_command_line
 run_test "a name twice is two flags"          t_a_name_written_twice_is_two_flags
 run_test "quotes take a value as it is"       t_quotes_take_a_value_as_it_stands
@@ -628,4 +640,5 @@ run_test "--init: a described default"       t_init_leaves_a_default_that_is_not
 run_test "--init: choices from the list"     t_init_takes_choices_from_the_second_description
 run_test "--init: an argument stays one"     t_init_keeps_an_argument_a_flag_takes
 run_test "--help names RIG_TEST_KEYS"        t_help_names_the_environment_it_reads
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

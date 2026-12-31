@@ -50,7 +50,7 @@ docstring — verbs included, so one page is the quick reference for the
 package **as installed** rather than as documented somewhere else: usage,
 options and exit codes, with a link to each tool's full manual.
 `binnacle help | less` is the intended reading, and a closed pipe is not an
-error.
+error, here or in any of the tools.
 
 ## Why the version column is per-tool
 

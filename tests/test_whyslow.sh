@@ -348,6 +348,27 @@ t_help_states_the_real_top_default() {
     assert_not_contains "$out" "evidence block (5)"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `why-slow --rules | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    out="$(to_a_closed_pipe "$PY" "$WS" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$WS" --version)"
+    assert_eq "$out" "status=0"
+    # --exit-code is no exception: the status that says CRITICAL to a
+    # script says it to nobody once the reader has gone, and `| head`
+    # under pipefail must not fail for having been given enough.
+    facts_json "$TEST_TMPDIR/f.json" mem.pswpin_per_s=14200 \
+        mem.pswpout_per_s=9800 mem.available_pct=0.6
+    rc=0; ws --from-facts "$TEST_TMPDIR/f.json" --exit-code >/dev/null || rc=$?
+    assert_status "$rc" 20
+    out="$(to_a_closed_pipe "$PY" "$WS" --from-facts "$TEST_TMPDIR/f.json" \
+             --exit-code)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "healthy box says so"                t_healthy_box_says_so
 run_test "swap outranks cpu in the verdict"   t_swap_outranks_cpu_in_verdict
 run_test "oom kill is critical"               t_oom_is_critical
@@ -472,7 +493,45 @@ t_a_disk_whose_counters_reset_is_not_the_busiest() {
     assert_not_contains "$out" '": -'
 }
 
+t_the_busiest_disk_is_a_disk_not_one_of_its_partitions() {
+    # A partition's line in diskstats is its disk's I/O over again. The
+    # test for one knew sda1 but took nvme0n1p1 and mmcblk0p1 for disks,
+    # and took the tenth NVMe namespace, nvme0n10, for a partition of the
+    # first: here that left the busiest disk out and named its partition.
+    # An md array, like a device-mapper volume, is the disks under it.
+    local n add v
+    disks() {
+        for n in sda sda1 nvme0n1 nvme0n1p1 nvme0n10 nvme0n10p2 nvme1c1n1 \
+                 mmcblk0 mmcblk0p1 mmcblk0boot0 dm-0 loop0 md0 md0p1; do
+            add=0
+            case " $1 " in *" $n "*) add="$2";; esac
+            v=$((1000 + add))
+            printf '   0 0 %s %s 0 %s 0 0 0 0 0 0 %s %s\n' "$n" "$v" "$v" "$v" "$v"
+        done > "$TEST_TMPDIR/proc/diskstats.new"
+        mv "$TEST_TMPDIR/proc/diskstats.new" "$TEST_TMPDIR/proc/diskstats"
+    }
+    mkdir -p "$TEST_TMPDIR/proc"
+    printf 'cpu  100 0 20 500 5 0 2 10 0 0\ncpu0 100 0 20 500 5 0 2 10 0 0\nctxt 100\nprocesses 5\nprocs_running 1\nprocs_blocked 0\n' \
+        > "$TEST_TMPDIR/proc/stat"
+    printf '0.40 0.30 0.20 1/210 9999\n' > "$TEST_TMPDIR/proc/loadavg"
+    printf 'MemTotal: 1000000 kB\nMemAvailable: 900000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n' \
+        > "$TEST_TMPDIR/proc/meminfo"
+    printf '10 0\n' > "$TEST_TMPDIR/proc/uptime"
+    disks "" 0
+    ( sleep 0.4
+      disks "nvme0n10 nvme0n10p2 nvme0n1p1 mmcblk0p1 md0 md0p1 dm-0 nvme1c1n1" 300 ) &
+    out="$(ws --proc-root "$TEST_TMPDIR/proc" --sys-root "$TEST_TMPDIR/nosys" \
+             --interval 1 --no-exec --facts)"
+    wait
+    assert_contains "$out" '"disk.busiest": "nvme0n10"'
+    assert_eq "$(printf '%s' "$out" | "$PY" -c '
+import json, sys
+print(" ".join(sorted(json.load(sys.stdin)["disk.all"])))')" \
+        "mmcblk0 mmcblk0boot0 nvme0n1 nvme0n10 sda"
+}
+
 run_test "a reset disk is not the busiest"    t_a_disk_whose_counters_reset_is_not_the_busiest
+run_test "the busiest disk is not a partition" t_the_busiest_disk_is_a_disk_not_one_of_its_partitions
 run_test "a counter reset is unknown"          t_a_counter_reset_is_unknown_not_negative
 run_test "a dash is stdout, not a file"      t_a_dash_is_stdout_not_a_file
 run_test "--help states the real --top default" t_help_states_the_real_top_default
@@ -670,4 +729,5 @@ run_test "the verdict keeps its acronyms"     t_the_generic_verdict_keeps_its_ac
 run_test "a long title keeps out of detail"   t_a_long_title_keeps_out_of_its_detail
 run_test "kernel thermal lines are judged"    t_kernel_thermal_lines_are_judged
 run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

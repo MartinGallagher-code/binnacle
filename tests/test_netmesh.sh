@@ -2868,6 +2868,98 @@ print("ok" if len(cells) == 2 and max(cells) < 2.0 else "bad: %s" % cells)' \
     done
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `netmesh help | head` ended in a BrokenPipeError traceback and
+    # status 1.
+    out="$(to_a_closed_pipe "$PY" "$NM" help)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$NM" --version)"
+    assert_eq "$out" "status=0"
+    cd "$TEST_TMPDIR"
+    out="$(to_a_closed_pipe "$PY" "$NM" gen a=127.0.0.1 b=127.0.0.2 \
+             --mesh m.csv)"
+    assert_eq "$out" "status=0"
+}
+
+t_a_reader_that_leaves_mid_check_still_has_its_hosts_cleaned() {
+    # The progress lines go to stdout, so `netmesh check a b | head -3`
+    # closes it while the agents are probing.  The next line written was
+    # a BrokenPipeError, and the clean that should have followed died of
+    # the same one: agents left probing and a directory left on every
+    # host.  A reader that has gone stops the verb as a Ctrl-C does, and
+    # what was started is tidied all the same.
+    cd "$TEST_TMPDIR"
+    nmport="$(port_pair)"
+    out="$(TMPDIR="$TEST_TMPDIR" env -u PYTHONUNBUFFERED "$PY" - "$PY" "$NM" \
+             check a=127.0.0.1:"$nmport" b=127.0.0.1:"$((nmport + 1))" \
+             --include-self --for 2 --interval 1 --no-pmtu \
+             --remote-dir "$TEST_TMPDIR/rd" <<'EOF'
+import os, subprocess, sys
+
+def agents():
+    want = (" agent --mesh ", os.environ["TEST_TMPDIR"])
+    n = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                line = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except (IOError, OSError):
+            continue
+        if want[0] in line and want[1] in line and "netmesh.py" in line:
+            n += 1
+    return n
+
+p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE)
+seen = False
+while True:
+    line = p.stdout.readline()
+    if not line:
+        break
+    if b"probing for" in line:
+        seen = True
+        break
+print("probing=%d" % seen)
+print("agents_then=%d" % agents())
+p.stdout.close()
+err = p.stderr.read().decode("utf-8", "replace")
+print("rc=%d" % p.wait())
+print("left=%d" % agents())
+sys.stdout.write(err)
+EOF
+)"
+    assert_contains "$out" "probing=1"
+    assert_contains "$out" "rc=0"
+    assert_contains "$out" "left=0"
+    assert_not_contains "$out" "Traceback"
+    assert_not_contains "$out" "BrokenPipeError"
+    assert_no_file "$TEST_TMPDIR/rd"
+    assert_eq "$(find "$TEST_TMPDIR" -maxdepth 1 -name 'netmesh-*' | wc -l | tr -d ' ')" "0"
+}
+
+t_a_server_list_on_stdin_loses_its_byte_order_mark() {
+    # `gen --servers -` read a BOM that came down the pipe as part of the
+    # first host's name, where a file's was dropped: the mesh was written
+    # for a host called <BOM>a, which nothing resolves.
+    cd "$TEST_TMPDIR"
+    printf '\xef\xbb\xbfa=127.0.0.1\nb=127.0.0.2\n' \
+        | nm gen --servers - --mesh m.csv >/dev/null
+    assert_status $? 0
+    od -An -c m.csv | grep -q "357 273 277" \
+        && fail "the BOM is in the mesh"
+    assert_contains "$(grep -v '^#' m.csv)" "
+a=127.0.0.1,"
+    # A byte that is not UTF-8 costs a character, as it does in a file,
+    # and not the run.
+    out="$(printf 'a=127.0.0.1  # caf\xe9\nb=127.0.0.2\n' \
+             | nm gen --servers - --mesh m2.csv 2>&1)"
+    assert_status $? 0
+    assert_not_contains "$out" "Traceback"
+    return 0
+}
+
 run_test "cli basics and generated help"       t_cli_basics
 run_test "mesh file round trip"                t_mesh_round_trip
 run_test "mesh errors name the cell"           t_mesh_errors_name_the_cell
@@ -2976,4 +3068,7 @@ run_test "a host left out is named, not lost"  t_a_host_with_nothing_in_the_wind
 run_test "a run too short to trim says so"     t_a_run_too_short_to_trim_says_so
 run_test "old reports are cut by the clocks"   t_reports_with_no_sequence_numbers_are_cut_by_the_clocks
 run_test "real agents, a clock out, no loss"   t_real_agents_a_minute_apart_on_the_clock_read_no_loss
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
+run_test "a reader gone mid-check: hosts cleaned" t_a_reader_that_leaves_mid_check_still_has_its_hosts_cleaned
+run_test "a BOM on stdin is not a host's name"    t_a_server_list_on_stdin_loses_its_byte_order_mark
 finish

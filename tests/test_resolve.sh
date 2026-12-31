@@ -450,6 +450,17 @@ t_a_dash_is_stdout_not_a_file() {
     assert_no_file "$TEST_TMPDIR/-"
 }
 
+t_a_reader_that_has_gone_is_not_a_traceback() {
+    # `resolve --rules | head` ended in a BrokenPipeError traceback and
+    # status 1.  A reader that stops reading is ordinary: nothing on
+    # stderr and status 0, whether the answer outgrew the buffer, and the
+    # write failed, or sat in it until the exit, where the flush did.
+    out="$(to_a_closed_pipe "$PY" "$RS" --rules)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$RS" --version)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "healthy dns says so"                 t_healthy_dns_says_so
 run_test "dead resolver outranks its slowness" t_dead_first_resolver_outranks_the_slowness_it_causes
 run_test "first dead server is worse"          t_a_dead_first_server_is_worse_than_a_dead_second
@@ -607,4 +618,5 @@ run_test "a short name walks the search list" t_a_short_name_is_tried_with_the_s
 run_test "the search walk asks every type"    t_the_search_walk_asks_every_type
 run_test "small times, long titles read well" t_small_times_and_long_titles_read_cleanly
 run_test "--help says what it exits with" t_help_says_what_the_exit_statuses_are
+run_test "a reader that has gone is no traceback" t_a_reader_that_has_gone_is_not_a_traceback
 finish

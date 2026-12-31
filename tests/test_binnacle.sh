@@ -427,6 +427,17 @@ t_no_file_named_dash_is_tracked() {
     assert_eq "$dashes" ""
 }
 
+t_a_short_answer_to_a_reader_that_has_gone_is_quiet() {
+    # A write that fails was already caught.  An answer short enough to
+    # sit in the buffer was not: Python found the closed pipe itself, on
+    # its way out, said "Exception ignored ... BrokenPipeError" and
+    # exited 120.
+    out="$(to_a_closed_pipe "$PY" "$BN" --version)"
+    assert_eq "$out" "status=0"
+    out="$(to_a_closed_pipe "$PY" "$BN" help)"
+    assert_eq "$out" "status=0"
+}
+
 run_test "lists every installed tool"         t_lists_every_installed_tool
 run_test "names a version for each tool"      t_names_a_version_for_each_tool
 run_test "says when they all agree"           t_says_when_they_all_agree
@@ -467,4 +478,5 @@ run_test "copy refuses names and --all"       t_copy_refuses_names_and_all_toget
 run_test "copy refuses a missing dir"         t_copy_refuses_a_directory_that_is_not_one
 run_test "copy's flags belong to copy"        t_copy_flags_belong_to_copy
 run_test "no file named - is tracked"        t_no_file_named_dash_is_tracked
+run_test "a short answer to no reader is quiet"  t_a_short_answer_to_a_reader_that_has_gone_is_quiet
 finish
